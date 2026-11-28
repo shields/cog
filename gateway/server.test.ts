@@ -38,6 +38,7 @@ import {
   existsSync,
   mkdtempSync,
   mkdirSync,
+  readdirSync,
   readFileSync,
   rmSync,
   symlinkSync,
@@ -4470,6 +4471,287 @@ for (const [name, pool] of [
     assert.equal(stub.requests.length, 0);
   });
 }
+
+async function startedAgain(
+  gateway: Gateway,
+  state: State,
+  auth: AppAuth,
+): Promise<Gateway> {
+  await gateway.stop();
+  const next = new Gateway(state, auth, gateway.options);
+  defer(() => next.stop());
+  await next.start();
+  return next;
+}
+
+async function poolAnswer(socket: string): Promise<{
+  state: string;
+  current: string | null;
+  accounts: { name: string; hold: string | null; buckets: unknown[] }[];
+}> {
+  const reply = await claude(socket, "GET", "/__cog__/pool");
+  assert.equal(reply.status, 200);
+  const answer = JSON.parse(reply.body.toString()) as {
+    now: number;
+    state: string;
+    current: string | null;
+    accounts: { name: string; hold: string | null; buckets: unknown[] }[];
+  };
+  return {
+    state: answer.state,
+    current: answer.current,
+    accounts: answer.accounts,
+  };
+}
+
+function rejected(reset: number): string[] {
+  return [
+    "anthropic-ratelimit-unified-status",
+    "rejected",
+    "anthropic-ratelimit-unified-reset",
+    String(reset),
+  ];
+}
+
+test("a gateway that starts again has the holds and readings that the last one saved, and the database holds no token", async () => {
+  const reset = Math.floor(Date.now() / 1000) + 3600;
+  let count = 0;
+  const stub = await startModelStub((_request, response, entry) => {
+    count += 1;
+    const first = count === 1;
+    void entry.ended.then(() => {
+      response
+        .writeHead(
+          first ? 429 : 200,
+          first
+            ? rejected(reset)
+            : [
+                "anthropic-ratelimit-unified-7d-utilization",
+                "0.25",
+                "anthropic-ratelimit-unified-7d-reset",
+                String(reset),
+              ],
+        )
+        .end("{}");
+    });
+  });
+  captureStderr();
+  const { root, socket, instance, state, auth, gateway } = await startGateway({
+    models: { anthropic: stub.origin, pool: bothAccounts },
+  });
+  const post = (): Promise<ModelReply> =>
+    claude(socket, "POST", "/v1/messages", poolHeaders, "{}");
+  const preferred = firstAccount(instance.id);
+  assert.equal((await post()).status, 429);
+  assert.equal((await post()).status, 200);
+  const before = await poolAnswer(socket);
+  assert.deepEqual(
+    before.accounts.map(({ name, hold, buckets }) => [
+      name === preferred,
+      hold,
+      buckets.length,
+    ]),
+    Object.keys(bothAccounts).map((name) =>
+      name === preferred ? [true, "limit", 0] : [false, null, 1],
+    ),
+  );
+  assert.notEqual(before.current, preferred);
+  await startedAgain(gateway, state, auth);
+  assert.deepEqual(await poolAnswer(socket), before);
+  assert.equal((await post()).status, 200);
+  assert.deepEqual(stub.requests.map(tokenSeen), [
+    preferred,
+    before.current,
+    before.current,
+  ]);
+  const files = readdirSync(path.join(root, "state"));
+  assert.ok(files.includes("state.sqlite"));
+  for (const file of files) {
+    noSecrets(readFileSync(path.join(root, "state", file)).toString("latin1"));
+  }
+});
+
+test("saved state is not given to a token that changed while the gateway was down, is kept while the pool is unusable, and is deleted with the last account", async () => {
+  const reset = Math.floor(Date.now() / 1000) + 3600;
+  const stub = await startModelStub((_request, response, entry) => {
+    void entry.ended.then(() => {
+      response.writeHead(429, rejected(reset)).end("{}");
+    });
+  });
+  captureStderr();
+  const { root, socket, instance, state, auth, gateway, poolDirectory } =
+    await startGateway({
+      models: { anthropic: stub.origin, pool: bothAccounts },
+    });
+  const adminSocket = path.join(root, "admin.sock");
+  const names = Object.keys(bothAccounts);
+  const preferred = firstAccount(instance.id);
+  const other = names.find((name) => name !== preferred);
+  assert.ok(preferred !== undefined && other !== undefined);
+  const post = (): Promise<ModelReply> =>
+    claude(socket, "POST", "/v1/messages", poolHeaders, "{}");
+  assert.equal((await post()).status, 429);
+  assert.equal((await post()).status, 429);
+  const holds = async (): Promise<(string | null)[]> =>
+    (await poolAnswer(socket)).accounts.map(({ hold }) => hold);
+  assert.deepEqual(await holds(), ["limit", "limit"]);
+  await gateway.stop();
+  writePool(poolDirectory, { [other]: "sk-ant-oat01-made-up-rotated-token" });
+  const second = await startedAgain(gateway, state, auth);
+  const expected = names.map((name) => (name === preferred ? "limit" : null));
+  assert.deepEqual(await holds(), expected);
+  assert.deepEqual(
+    state.poolAccounts().map(({ name, heldUntil }) => [name, heldUntil > 0]),
+    names.map((name) => [name, name === preferred]),
+  );
+
+  const stray = path.join(poolDirectory, "stray");
+  writeFileSync(stray, "not a token\n", { mode: 0o600 });
+  assert.equal(await requestSync(adminSocket), 200);
+  assert.equal((await poolAnswer(socket)).state, "unusable");
+  assert.equal(state.poolAccounts().length, 2);
+  await startedAgain(second, state, auth);
+  assert.equal((await poolAnswer(socket)).state, "unusable");
+  assert.equal(state.poolAccounts().length, 2);
+  rmSync(stray);
+  assert.equal(await requestSync(adminSocket), 200);
+  assert.deepEqual(await holds(), expected);
+
+  for (const name of names) {
+    rmSync(path.join(poolDirectory, name));
+  }
+  assert.equal(await requestSync(adminSocket), 200);
+  assert.equal((await poolAnswer(socket)).state, "unusable");
+  assert.deepEqual(state.poolAccounts(), []);
+});
+
+test("a response that outlives a reload is not saved as the state of the token that the name now holds", async () => {
+  const release = signal();
+  const reset = Math.floor(Date.now() / 1000) + 3600;
+  const stub = await startModelStub((_request, response) => {
+    void release.promise.then(() => {
+      response.writeHead(429, rejected(reset)).end("{}");
+    });
+  });
+  captureStderr();
+  const { root, socket, state, poolDirectory } = await startGateway({
+    models: { anthropic: stub.origin, pool: { alpha: tokens.alpha } },
+  });
+  const slow = claude(socket, "POST", "/v1/messages", poolHeaders, "{}");
+  await within("the request at the provider", stub.firstChunk);
+  const first = state.poolAccounts();
+  assert.deepEqual(
+    first.map(({ name, heldUntil }) => [name, heldUntil]),
+    [["alpha", 0]],
+  );
+  writePool(poolDirectory, { alpha: tokens.bravo });
+  assert.equal(await requestSync(path.join(root, "admin.sock")), 200);
+  const reloaded = state.poolAccounts();
+  assert.notEqual(reloaded[0]?.fingerprint, first[0]?.fingerprint);
+  release.resolve();
+  assert.equal((await slow).status, 429);
+  assert.deepEqual(state.poolAccounts(), reloaded);
+  assert.deepEqual((await poolAnswer(socket)).accounts, [
+    { name: "alpha", held: false, heldUntil: null, hold: null, buckets: [] },
+  ]);
+});
+
+test("a failure to save the pool's state does not fail the request, and writes one line for each change of the failure", async () => {
+  const stub = await startModelStub();
+  const stderr = captureStderr();
+  const { socket, state } = await startGateway({
+    models: { anthropic: stub.origin },
+  });
+  const save = state.savePoolAccount.bind(state);
+  let failure: Error | null = null;
+  const saving = spyOn(state, "savePoolAccount").mockImplementation(
+    (account) => {
+      if (failure) {
+        throw failure;
+      }
+      save(account);
+    },
+  );
+  const post = async (
+    headers: Record<string, string> = poolHeaders,
+  ): Promise<void> => {
+    const reply = await claude(socket, "POST", "/v1/messages", headers, "{}");
+    assert.equal(reply.status, 200);
+  };
+  const lines = (): string[] =>
+    stderr.filter((line) => line.includes("was not saved"));
+  await post();
+  await post({});
+  assert.equal(saving.mock.calls.length, 1);
+  assert.deepEqual(lines(), []);
+  failure = new Error("the disk is full");
+  await post();
+  await post();
+  const full =
+    "cog: the state of the Claude pool was not saved: Error: the disk is full\n";
+  assert.deepEqual(lines(), [full]);
+  failure = new Error("the database is locked");
+  await post();
+  const locked =
+    "cog: the state of the Claude pool was not saved: Error: the database is locked\n";
+  assert.deepEqual(lines(), [full, locked]);
+  failure = null;
+  await post();
+  failure = new Error("the database is locked");
+  await post();
+  assert.deepEqual(lines(), [full, locked, locked]);
+  assert.equal(saving.mock.calls.length, 6);
+  assert.equal(stub.requests.length, 7);
+});
+
+test("a response to a request sent before a reload made the pool unusable is still saved", async () => {
+  const release = signal();
+  const reset = Math.floor(Date.now() / 1000) + 3600;
+  const stub = await startModelStub((_request, response) => {
+    void release.promise.then(() => {
+      response.writeHead(429, rejected(reset)).end("{}");
+    });
+  });
+  captureStderr();
+  const { root, socket, state, poolDirectory } = await startGateway({
+    models: { anthropic: stub.origin, pool: { alpha: tokens.alpha } },
+  });
+  const slow = claude(socket, "POST", "/v1/messages", poolHeaders, "{}");
+  await within("the request at the provider", stub.firstChunk);
+  writeFileSync(path.join(poolDirectory, "stray"), "not a token\n", {
+    mode: 0o600,
+  });
+  assert.equal(await requestSync(path.join(root, "admin.sock")), 200);
+  assert.equal((await poolAnswer(socket)).state, "unusable");
+  release.resolve();
+  assert.equal((await slow).status, 429);
+  assert.deepEqual(
+    state.poolAccounts().map(({ name, heldUntil }) => [name, heldUntil > 0]),
+    [["alpha", true]],
+  );
+});
+
+test("a failure to rewrite the pool's saved state at a reload answers 503, and the listeners are still refreshed", async () => {
+  const stderr = captureStderr();
+  const { root, socket, state, poolDirectory } = await startGateway({
+    models: {},
+  });
+  const added = path.join(path.dirname(socket), "added.sock");
+  state.register("lima:added", added, "tester");
+  writePool(poolDirectory, { bravo: tokens.bravo });
+  spyOn(state, "replacePoolAccounts").mockImplementation(() => {
+    throw new Error("the disk is full");
+  });
+  assert.equal(await requestSync(path.join(root, "admin.sock")), 503);
+  assert.ok(
+    stderr.includes("cog: listener sync failed: Error: the disk is full\n"),
+  );
+  assert.equal(await accepting(added), true);
+  assert.deepEqual(
+    (await poolAnswer(socket)).accounts.map(({ name }) => name),
+    ["alpha", "bravo"],
+  );
+});
 
 test("only the exact pool target is answered locally, and Fireworks does not serve it", async () => {
   captureStderr();

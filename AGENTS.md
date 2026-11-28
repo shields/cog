@@ -187,12 +187,29 @@
   rejected. A 401 holds the account for ten minutes; a guest picks the path and
   headers of the request that draws one, so a hold only steers VMs, never
   refuses one. A 2xx clears it, but a held account is chosen only when every
-  account is held, so otherwise the hold lasts its ten minutes. Each VM has its
-  own upstream keep-alive agent for each scheme in use (both model hosts share
-  the https one, since Node keys connections by host and port) and none is
-  shared between VMs. An agent closes a socket that has been idle for 30
-  seconds, since one that the network dropped while the Mac slept would fail the
-  next request, which cannot be sent again when it has a body.
+  account is held, so otherwise the hold lasts its ten minutes. The holds, their
+  causes and the readings are also in the `pool_accounts` table of the state
+  database, one row per account name with a SHA-256 of the token behind a fixed
+  prefix (`fingerprint` in `gateway/pool.ts`), never a token. `Gateway.loadPool`
+  gives each account the state of the pool in memory when its name and token
+  are unchanged, or else the row with its name and fingerprint, and then
+  replaces the table with the new pool's state; an unusable pool leaves the
+  table alone and a pool with no account empties it. A failure to read or
+  rewrite the table at a load fails the start, and a sync answers 503 after it
+  has refreshed the listeners and the Mac's proxy. A restored time that has
+  passed or lies more than eight days ahead is dropped, and a row that
+  `restore` cannot read is ignored with one stderr line. After each pooled
+  response `Gateway.savePoolAccount` writes that account's row from the pool in
+  use (the last usable one while the pool is unusable), which after a reload
+  may not be the pool that the request was sent under. A failed save writes one
+  stderr line per change of its message and the response goes on, since the
+  caller is a listener that nothing catches a throw from. `heldAt` is not saved,
+  since no request outlives the process. Each VM has its own upstream keep-alive
+  agent for each scheme in use (both model hosts share the https one, since Node
+  keys connections by host and port) and none is shared between VMs. An agent
+  closes a socket that has been idle for 30 seconds, since one that the network
+  dropped while the Mac slept would fail the next request, which cannot be sent
+  again when it has a body.
   `modelHosts` in `gateway/models.ts` is the table of model hosts (host,
   upstream, audit operation, where `Bearer cog` is resolved), and the server
   dispatches on the `Host` header through it. `api.fireworks.ai` follows the

@@ -16,6 +16,7 @@ import { randomUUID } from "node:crypto";
 import { chmodSync, mkdirSync } from "node:fs";
 import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
+import type { SavedAccount } from "./pool.ts";
 import {
   normalizeRepository,
   parseGrants,
@@ -143,6 +144,13 @@ export class State {
       );
       CREATE INDEX IF NOT EXISTS access_logs_instance_time ON access_logs(instance_id, created_at);
       CREATE INDEX IF NOT EXISTS access_logs_created ON access_logs(created_at);
+      CREATE TABLE IF NOT EXISTS pool_accounts (
+        name TEXT PRIMARY KEY,
+        fingerprint TEXT NOT NULL,
+        held_until INTEGER NOT NULL,
+        cause TEXT NOT NULL,
+        buckets TEXT NOT NULL
+      );
     `);
   }
 
@@ -518,6 +526,42 @@ export class State {
       newRevision: Number(row.new_revision),
       changes: JSON.parse(row.changes as string) as Record<string, unknown>,
     }));
+  }
+
+  poolAccounts(): SavedAccount[] {
+    const rows = this.db
+      .prepare(
+        "SELECT name, fingerprint, held_until, cause, buckets FROM pool_accounts ORDER BY name",
+      )
+      .all() as unknown as Record<string, unknown>[];
+    return rows.map((row) => ({
+      name: String(row.name),
+      fingerprint: String(row.fingerprint),
+      heldUntil: Number(row.held_until),
+      cause: String(row.cause),
+      buckets: String(row.buckets),
+    }));
+  }
+
+  savePoolAccount(account: SavedAccount): void {
+    this.db
+      .prepare("INSERT OR REPLACE INTO pool_accounts VALUES (?, ?, ?, ?, ?)")
+      .run(
+        account.name,
+        account.fingerprint,
+        account.heldUntil,
+        account.cause,
+        account.buckets,
+      );
+  }
+
+  replacePoolAccounts(accounts: readonly SavedAccount[]): void {
+    this.transaction(() => {
+      this.db.exec("DELETE FROM pool_accounts");
+      for (const account of accounts) {
+        this.savePoolAccount(account);
+      }
+    });
   }
 
   prune(now = Date.now()): void {

@@ -35,6 +35,15 @@ export interface AccountSnapshot {
   buckets: { bucket: string; utilization: number; expires: number }[];
 }
 
+// `buckets` is JSON that only this file writes and reads.
+export interface SavedAccount {
+  name: string;
+  fingerprint: string;
+  heldUntil: number;
+  cause: string;
+  buckets: string;
+}
+
 export const unconfiguredReason = "the Claude pool is not configured";
 
 export const accountName = /^[a-z0-9][a-z0-9-]{0,31}$/u;
@@ -153,6 +162,7 @@ const nearLimit = 0.9;
 const hour = 3_600_000;
 const eightDays = 8 * 86_400_000;
 const unifiedBucket = /^anthropic-ratelimit-unified-([a-z0-9_]+)-utilization$/u;
+const bucketName = /^[a-z0-9_]+$/u;
 const decimal = /^[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:e[+-]?\d+)?$/iu;
 const epochSeconds = /^[0-9]{1,15}$/u;
 
@@ -188,13 +198,88 @@ function resetTime(value: string | undefined, now: number): number | null {
   return at > now && at - now <= eightDays ? at : null;
 }
 
+function believable(at: number, now: number): boolean {
+  return at > now && at - now <= eightDays;
+}
+
+// The saved state tells one token of a name from the next without holding
+// either. The prefix keeps the digest from matching one that anything else
+// makes of the same token.
+function fingerprint(token: string): string {
+  return createHash("sha256")
+    .update(`cog pool account\0${token}`)
+    .digest("hex");
+}
+
+function unexpired(state: Runtime, now: number): AccountSnapshot["buckets"] {
+  return [...state.buckets]
+    .filter(([, bucket]) => bucket.expires > now)
+    .map(([bucket, { utilization, expires }]) => ({
+      bucket,
+      utilization,
+      expires,
+    }));
+}
+
+// A time that the clock of an earlier run put more than eight days ahead is
+// dropped, as one from the provider is: saved, it would outlast every restart.
+function restore(saved: SavedAccount, now: number): Runtime | null {
+  let entries: unknown;
+  try {
+    entries = JSON.parse(saved.buckets);
+  } catch {
+    return null;
+  }
+  if (
+    !Array.isArray(entries) ||
+    !Number.isSafeInteger(saved.heldUntil) ||
+    saved.heldUntil < 0 ||
+    (saved.cause !== "limit" && saved.cause !== "refused")
+  ) {
+    return null;
+  }
+  const buckets = new Map<string, Bucket>();
+  for (const entry of entries as unknown[]) {
+    if (typeof entry !== "object" || entry === null) {
+      return null;
+    }
+    const { bucket, utilization, expires } = entry as Record<string, unknown>;
+    if (
+      typeof bucket !== "string" ||
+      !bucketName.test(bucket) ||
+      typeof utilization !== "number" ||
+      !Number.isFinite(utilization) ||
+      typeof expires !== "number" ||
+      !Number.isSafeInteger(expires)
+    ) {
+      return null;
+    }
+    if (believable(expires, now)) {
+      buckets.set(bucket, { utilization, expires });
+    }
+  }
+  return {
+    heldAt: 0,
+    heldUntil: believable(saved.heldUntil, now) ? saved.heldUntil : 0,
+    cause: saved.cause,
+    buckets,
+  };
+}
+
 export class AccountPool {
   private readonly accounts: Account[];
   private readonly runtime = new Map<string, Runtime>();
+  private readonly fingerprints = new Map<string, string>();
 
-  constructor(accounts: readonly Account[], previous: AccountPool | null) {
+  constructor(
+    accounts: readonly Account[],
+    previous: AccountPool | null,
+    saved: { accounts: readonly SavedAccount[]; now: number } | null = null,
+  ) {
     this.accounts = accounts.map(({ name, token }) => ({ name, token }));
     for (const { name, token } of this.accounts) {
+      const mark = fingerprint(token);
+      this.fingerprints.set(name, mark);
       const kept = previous?.accounts.some(
         (account) => account.name === name && account.token === token,
       )
@@ -202,9 +287,35 @@ export class AccountPool {
         : undefined;
       this.runtime.set(
         name,
-        kept ?? { heldAt: 0, heldUntil: 0, cause: "limit", buckets: new Map() },
+        kept ??
+          this.restored(name, mark, saved) ?? {
+            heldAt: 0,
+            heldUntil: 0,
+            cause: "limit",
+            buckets: new Map(),
+          },
       );
     }
+  }
+
+  private restored(
+    name: string,
+    mark: string,
+    saved: { accounts: readonly SavedAccount[]; now: number } | null,
+  ): Runtime | null {
+    const row = saved?.accounts.find(
+      (account) => account.name === name && account.fingerprint === mark,
+    );
+    if (saved === null || row === undefined) {
+      return null;
+    }
+    const state = restore(row, saved.now);
+    if (state === null) {
+      process.stderr.write(
+        `cog: the saved state of Claude pool account ${name} cannot be read and is ignored\n`,
+      );
+    }
+    return state;
   }
 
   private state(name: string): Runtime {
@@ -326,14 +437,29 @@ export class AccountPool {
         held: state.heldUntil > now,
         heldUntil: state.heldUntil > now ? state.heldUntil : null,
         hold: state.heldUntil > now ? state.cause : null,
-        buckets: [...state.buckets]
-          .filter(([, bucket]) => bucket.expires > now)
-          .map(([bucket, { utilization, expires }]) => ({
-            bucket,
-            utilization,
-            expires,
-          })),
+        buckets: unexpired(state, now),
       };
     });
+  }
+
+  savedAccount(name: string, now: number): SavedAccount | null {
+    const state = this.runtime.get(name);
+    const mark = this.fingerprints.get(name);
+    if (state === undefined || mark === undefined) {
+      return null;
+    }
+    return {
+      name,
+      fingerprint: mark,
+      heldUntil: state.heldUntil > now ? state.heldUntil : 0,
+      cause: state.cause,
+      buckets: JSON.stringify(unexpired(state, now)),
+    };
+  }
+
+  saved(now: number): SavedAccount[] {
+    return this.accounts.flatMap(
+      ({ name }) => this.savedAccount(name, now) ?? [],
+    );
   }
 }

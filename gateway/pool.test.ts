@@ -32,6 +32,7 @@ import {
   unconfiguredReason,
   type Account,
   type PoolLoad,
+  type SavedAccount,
 } from "./pool.ts";
 
 afterEach(() => {
@@ -1189,4 +1190,322 @@ test("a snapshot lists each account with its hold and its unexpired buckets, and
     assert.ok(!text.includes(marker));
     assert.ok(!text.includes("sk-ant"));
   }
+});
+
+function fingerprintOf(name: string): string {
+  return createHash("sha256")
+    .update(`cog pool account\0${tokenOf(name)}`)
+    .digest("hex");
+}
+
+function busyTrio(): AccountPool {
+  const pool = trioPool();
+  pool.observe(
+    "alpha",
+    429,
+    [
+      "anthropic-ratelimit-unified-status",
+      "rejected",
+      "anthropic-ratelimit-unified-reset",
+      epoch(start + 2 * hour),
+      ...utilization("1", epoch(start + 2 * hour), "7d"),
+    ],
+    start,
+  );
+  pool.observe(
+    "bravo",
+    200,
+    [
+      ...utilization("0.5", epoch(start + hour)),
+      ...utilization("0.95", epoch(start + 2 * hour), "7d_oi"),
+    ],
+    start,
+  );
+  pool.observe("charlie", 401, [], start);
+  return pool;
+}
+
+test("what is saved of a pool names each account, its token's fingerprint, its hold and its unexpired readings, and never a token", () => {
+  captureStderr();
+  const pool = busyTrio();
+  const saved = pool.saved(start + second);
+  assert.deepEqual(saved, [
+    {
+      name: "alpha",
+      fingerprint: fingerprintOf("alpha"),
+      heldUntil: start + 2 * hour,
+      cause: "limit",
+      buckets: JSON.stringify([
+        { bucket: "7d", utilization: 1, expires: start + 2 * hour },
+      ]),
+    },
+    {
+      name: "bravo",
+      fingerprint: fingerprintOf("bravo"),
+      heldUntil: 0,
+      cause: "limit",
+      buckets: JSON.stringify([
+        { bucket: "5h", utilization: 0.5, expires: start + hour },
+        { bucket: "7d_oi", utilization: 0.95, expires: start + 2 * hour },
+      ]),
+    },
+    {
+      name: "charlie",
+      fingerprint: fingerprintOf("charlie"),
+      heldUntil: start + 10 * 60 * second,
+      cause: "refused",
+      buckets: "[]",
+    },
+  ]);
+  assert.deepEqual(pool.savedAccount("bravo", start + second), saved[1]);
+  assert.equal(pool.savedAccount("gone", start), null);
+  assert.equal(pool.savedAccount("toString", start), null);
+  const later = pool.saved(start + hour);
+  assert.equal(later[1]?.buckets.includes("5h"), false);
+  assert.equal(later[2]?.heldUntil, 0);
+  for (const rows of [saved, later, pool.saved(start + day)]) {
+    const text = JSON.stringify(rows);
+    assert.ok(!text.includes(marker));
+    assert.ok(!text.includes("sk-ant"));
+    for (const name of trio) {
+      assert.ok(
+        !text.includes(
+          createHash("sha256").update(tokenOf(name)).digest("hex"),
+        ),
+      );
+    }
+  }
+});
+
+test("a pool made from saved state has the holds, their causes and the readings of the pool that saved it", () => {
+  const lines = captureStderr();
+  const before = busyTrio();
+  lines.length = 0;
+  const now = start + second;
+  const after = new AccountPool(makeAccounts(...trio), null, {
+    accounts: before.saved(now),
+    now,
+  });
+  assert.deepEqual(after.snapshot(now), before.snapshot(now));
+  assert.deepEqual(after.saved(now), before.saved(now));
+  for (const vm of vms) {
+    assert.equal(after.choose(vm, now).name, before.choose(vm, now).name);
+  }
+  assert.deepEqual(lines, []);
+});
+
+test("a restored hold is released by a 2xx, as one made in this run is", () => {
+  captureStderr();
+  const now = start + second;
+  const pool = new AccountPool(makeAccounts(...trio), null, {
+    accounts: busyTrio().saved(now),
+    now,
+  });
+  assert.equal(pool.snapshot(now)[0]?.held, true);
+  pool.observe("alpha", 200, [], now);
+  assert.equal(pool.snapshot(now)[0]?.held, false);
+});
+
+test("saved state is for one name and one token, and the state of the pool in memory comes first", () => {
+  captureStderr();
+  const before = busyTrio();
+  const now = start + second;
+  const saved = before.saved(now);
+  const fresh = (name: string): unknown => ({
+    name,
+    held: false,
+    heldUntil: null,
+    hold: null,
+    buckets: [],
+  });
+  const rotated = new AccountPool(
+    [
+      { name: "alpha", token: "sk-ant-oat01-rotated" },
+      { name: "bravo", token: tokenOf("bravo") },
+    ],
+    null,
+    { accounts: saved, now },
+  );
+  assert.deepEqual(rotated.snapshot(now), [
+    fresh("alpha"),
+    before.snapshot(now)[1],
+  ]);
+  const renamed = new AccountPool(
+    [{ name: "delta", token: tokenOf("alpha") }],
+    null,
+    { accounts: saved, now },
+  );
+  assert.deepEqual(renamed.snapshot(now), [fresh("delta")]);
+  const memory = new AccountPool(makeAccounts("alpha"), null);
+  memory.observe("alpha", 200, utilization("0.25", epoch(start + hour)), start);
+  const reloaded = new AccountPool(makeAccounts(...trio), memory, {
+    accounts: saved,
+    now,
+  });
+  assert.deepEqual(reloaded.snapshot(now)[0], memory.snapshot(now)[0]);
+  assert.deepEqual(reloaded.snapshot(now)[1], before.snapshot(now)[1]);
+  assert.deepEqual(new AccountPool(makeAccounts("alpha"), null).snapshot(now), [
+    fresh("alpha"),
+  ]);
+});
+
+function savedRow(changes: Partial<SavedAccount> = {}): SavedAccount {
+  return {
+    name: "alpha",
+    fingerprint: fingerprintOf("alpha"),
+    heldUntil: 0,
+    cause: "limit",
+    buckets: "[]",
+    ...changes,
+  };
+}
+
+function restoredFrom(row: SavedAccount, now: number): AccountPool {
+  return new AccountPool(makeAccounts("alpha"), null, { accounts: [row], now });
+}
+
+test("a saved time that has passed, or that lies more than eight days ahead, is dropped", () => {
+  const lines = captureStderr();
+  const reading = (expires: number): string =>
+    JSON.stringify([
+      { bucket: "5h", utilization: 0.5, expires },
+      { bucket: "7d", utilization: 0.25, expires: start + hour },
+    ]);
+  for (const [at, believed] of [
+    [start, false],
+    [start + 1, true],
+    [start + 8 * day, true],
+    [start + 8 * day + 1, false],
+  ] as const) {
+    const held = restoredFrom(savedRow({ heldUntil: at }), start);
+    assert.deepEqual(
+      held.snapshot(start)[0],
+      {
+        name: "alpha",
+        held: believed,
+        heldUntil: believed ? at : null,
+        hold: believed ? "limit" : null,
+        buckets: [],
+      },
+      String(at - start),
+    );
+    assert.equal(held.saved(start)[0]?.heldUntil, believed ? at : 0);
+    const read = restoredFrom(savedRow({ buckets: reading(at) }), start);
+    assert.deepEqual(
+      read.snapshot(start)[0]?.buckets.map(({ bucket }) => bucket),
+      believed ? ["5h", "7d"] : ["7d"],
+      String(at - start),
+    );
+    // Asked at a time before the saved one, so that only the restoring can
+    // have dropped the bucket.
+    assert.deepEqual(
+      read.snapshot(0)[0]?.buckets.map(({ bucket }) => bucket),
+      believed ? ["5h", "7d"] : ["7d"],
+      String(at - start),
+    );
+  }
+  assert.deepEqual(lines, []);
+});
+
+test("a saved row that the gateway could not have written is ignored whole, with one line that names the account", () => {
+  const good = { bucket: "5h", utilization: 0.5, expires: start + hour };
+  const rows: [string, Partial<SavedAccount>][] = [
+    ["not JSON", { buckets: "[" }],
+    ["an object", { buckets: "{}" }],
+    ["null", { buckets: "null" }],
+    ["a number for a bucket", { buckets: "[1]" }],
+    ["null for a bucket", { buckets: "[null]" }],
+    ["no bucket name", { buckets: JSON.stringify([{ ...good, bucket: 5 }]) }],
+    [
+      "a name of another alphabet",
+      {
+        buckets: JSON.stringify([{ ...good, bucket: "5H" }]),
+      },
+    ],
+    ["an empty name", { buckets: JSON.stringify([{ ...good, bucket: "" }]) }],
+    [
+      "a text utilization",
+      {
+        buckets: JSON.stringify([{ ...good, utilization: "0.5" }]),
+      },
+    ],
+    [
+      "a missing utilization",
+      {
+        buckets: JSON.stringify([{ ...good, utilization: null }]),
+      },
+    ],
+    [
+      "an infinite utilization",
+      {
+        buckets: `[{"bucket":"5h","utilization":1e999,"expires":${String(start + hour)}}]`,
+      },
+    ],
+    [
+      "a text time",
+      {
+        buckets: JSON.stringify([{ ...good, expires: String(start + hour) }]),
+      },
+    ],
+    [
+      "a fractional time",
+      {
+        buckets: JSON.stringify([{ ...good, expires: start + hour + 0.5 }]),
+      },
+    ],
+    [
+      "a bad bucket after a good one",
+      {
+        buckets: JSON.stringify([
+          good,
+          { ...good, bucket: "7d", expires: null },
+        ]),
+      },
+    ],
+    ["an unknown cause", { cause: "other" }],
+    ["an empty cause", { cause: "" }],
+    ["a fractional hold", { heldUntil: start + hour + 0.5 }],
+    ["a negative hold", { heldUntil: -1 }],
+    ["a hold that is not a number", { heldUntil: NaN }],
+  ];
+  for (const [what, changes] of rows) {
+    const lines = captureStderr();
+    const pool = restoredFrom(
+      savedRow({
+        heldUntil: start + hour,
+        buckets: JSON.stringify([good]),
+        ...changes,
+      }),
+      start,
+    );
+    assert.deepEqual(
+      pool.snapshot(start),
+      [
+        {
+          name: "alpha",
+          held: false,
+          heldUntil: null,
+          hold: null,
+          buckets: [],
+        },
+      ],
+      what,
+    );
+    assert.deepEqual(
+      lines,
+      [
+        "cog: the saved state of Claude pool account alpha cannot be read and is ignored\n",
+      ],
+      what,
+    );
+    process.stderr.write = original;
+  }
+  const lines = captureStderr();
+  const kept = restoredFrom(
+    savedRow({ heldUntil: start + hour, buckets: JSON.stringify([good]) }),
+    start,
+  );
+  assert.equal(kept.snapshot(start)[0]?.held, true);
+  assert.deepEqual(kept.snapshot(start)[0]?.buckets, [good]);
+  assert.deepEqual(lines, []);
 });

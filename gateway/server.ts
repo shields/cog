@@ -356,6 +356,7 @@ export class Gateway {
   private pool: AccountPool | null = null;
   private lastPool: AccountPool | null = null;
   private poolReason: string | null = null;
+  private poolSaveFailure: string | null = null;
   private fireworksReason: string | null = null;
   private proxy: ConnectProxy | null = null;
   private proxyReason: string | null = null;
@@ -399,12 +400,18 @@ export class Gateway {
       this.options.pool === undefined
         ? { usable: false as const, reason: unconfiguredReason }
         : loadPool(this.options.pool);
+    const now = Date.now();
     this.pool = loaded.usable
-      ? new AccountPool(loaded.accounts, this.lastPool)
+      ? new AccountPool(loaded.accounts, this.lastPool, {
+          accounts: this.state.poolAccounts(),
+          now,
+        })
       : null;
     const reason = loaded.usable ? null : loaded.reason;
-    // An operator who removed every account expects its tokens to be gone.
-    if (this.pool !== null || reason === unconfiguredReason) {
+    // An operator who removed every account expects its tokens to be gone,
+    // and what was saved about them too.
+    const settled = this.pool !== null || reason === unconfiguredReason;
+    if (settled) {
       this.lastPool = this.pool;
     }
     if (
@@ -415,6 +422,33 @@ export class Gateway {
       process.stderr.write(`cog: Claude pool unavailable: ${reason}\n`);
     }
     this.poolReason = reason;
+    if (settled) {
+      this.state.replacePoolAccounts(this.pool?.saved(now) ?? []);
+    }
+  }
+
+  // What is saved is the state of the pool in use, or of the last usable one
+  // while the pool is unusable, not of the pool that the response's request was
+  // sent under: after a reload that pool's account of this name may hold
+  // another token. A failure here must not reach the caller, which is a
+  // listener that nothing catches a throw from.
+  private savePoolAccount(name: string): void {
+    const saved = (this.pool ?? this.lastPool)?.savedAccount(name, Date.now());
+    if (saved === null || saved === undefined) {
+      return;
+    }
+    try {
+      this.state.savePoolAccount(saved);
+      this.poolSaveFailure = null;
+    } catch (error) {
+      const failure = String(error);
+      if (failure !== this.poolSaveFailure) {
+        process.stderr.write(
+          `cog: the state of the Claude pool was not saved: ${failure}\n`,
+        );
+      }
+      this.poolSaveFailure = failure;
+    }
   }
 
   // stop() closes servers only once open() has settled, so open() fails at
@@ -693,8 +727,13 @@ export class Gateway {
 
   private async sync(response: ServerResponse): Promise<void> {
     try {
-      this.loadPool();
-      await this.refresh();
+      // A failure to read or rewrite the pool's saved state answers 503, but
+      // must not keep the listeners and the Mac's proxy from being refreshed.
+      try {
+        this.loadPool();
+      } finally {
+        await this.refresh();
+      }
       response
         .writeHead(200, { "content-type": "application/json" })
         .end('{"ok":true}');
@@ -1226,6 +1265,7 @@ export class Gateway {
             Date.now(),
             started,
           );
+          this.savePoolAccount(credential.account.name);
         }
         return modelResponseHeaders(upstreamResponse.rawHeaders);
       },

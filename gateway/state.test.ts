@@ -596,3 +596,56 @@ test("the Mac can be disabled and registered again as a new instance", () => {
     rmSync(directory, { recursive: true, force: true });
   }
 });
+
+test("the saved pool accounts are read in name order, replaced one by one or all together, and outlive the handle that wrote them", () => {
+  const directory = mkdtempSync(path.join(tmpdir(), "cog-state-"));
+  const row = (
+    name: string,
+    heldUntil = 0,
+  ): {
+    name: string;
+    fingerprint: string;
+    heldUntil: number;
+    cause: string;
+    buckets: string;
+  } => ({
+    name,
+    fingerprint: `mark-${name}`,
+    heldUntil,
+    cause: "limit",
+    buckets: "[]",
+  });
+  let state = new State(directory);
+  try {
+    assert.deepEqual(state.poolAccounts(), []);
+    state.savePoolAccount(row("bravo"));
+    state.savePoolAccount(row("alpha", 5));
+    assert.deepEqual(state.poolAccounts(), [row("alpha", 5), row("bravo")]);
+    const changed = {
+      name: "alpha",
+      fingerprint: "another",
+      heldUntil: 1_796_000_000_000,
+      cause: "refused",
+      buckets: '[{"bucket":"7d","utilization":0.5,"expires":1796000000000}]',
+    };
+    state.savePoolAccount(changed);
+    assert.deepEqual(state.poolAccounts(), [changed, row("bravo")]);
+    state.close();
+    state = new State(directory);
+    assert.deepEqual(state.poolAccounts(), [changed, row("bravo")]);
+    state.replacePoolAccounts([row("charlie"), row("bravo", 7)]);
+    assert.deepEqual(state.poolAccounts(), [row("bravo", 7), row("charlie")]);
+    assert.throws(() => {
+      state.replacePoolAccounts([
+        row("delta"),
+        { ...row("echo"), fingerprint: null as unknown as string },
+      ]);
+    });
+    assert.deepEqual(state.poolAccounts(), [row("bravo", 7), row("charlie")]);
+    state.replacePoolAccounts([]);
+    assert.deepEqual(state.poolAccounts(), []);
+  } finally {
+    state.close();
+    rmSync(directory, { recursive: true, force: true });
+  }
+});

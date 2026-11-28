@@ -525,6 +525,16 @@ every account is held and a request then succeeds on it. Use only the
 inference-only token that `claude setup-token` makes, because the gateway
 forwards any path with it.
 
+The gateway saves each account's hold and readings in its state database after
+every pooled response, so a restarted gateway knows which accounts are spent.
+A saved row is for one name and one token. It holds a SHA-256 digest of the
+token behind a fixed prefix, never the token, and an account whose token was
+replaced starts with nothing. Removing the last account deletes every row. When
+a save fails, the gateway writes a line to its log and the request goes on, so
+a restart then finds the state as of the last save. A failure to read or rewrite
+the rows when the gateway reloads the pool fails that reload instead, which the
+command that asked for it reports.
+
 Nothing in cog keeps a program that runs as you from reading the pool's files.
 On the Mac, Claude Code's sandbox keeps the commands it runs from reading
 `~/.config/secrets`, through `sandbox.filesystem.denyRead` in dotfiles'
