@@ -4753,6 +4753,71 @@ test("a failure to rewrite the pool's saved state at a reload answers 503, and t
   );
 });
 
+test("a failure to read the pool's saved state at a reload answers 503, the pool of the directory is in use all the same, and the next reload rewrites the rows", async () => {
+  const stderr = captureStderr();
+  const { root, socket, state, poolDirectory } = await startGateway({
+    models: {},
+  });
+  const adminSocket = path.join(root, "admin.sock");
+  const added = path.join(path.dirname(socket), "added.sock");
+  state.register("lima:added", added, "tester");
+  writePool(poolDirectory, { bravo: tokens.bravo });
+  rmSync(path.join(poolDirectory, "alpha"));
+  const reading = spyOn(state, "poolAccounts").mockImplementation(() => {
+    throw new Error("the database is damaged");
+  });
+  const rewriting = spyOn(state, "replacePoolAccounts");
+  assert.equal(await requestSync(adminSocket), 503);
+  assert.ok(
+    stderr.includes(
+      "cog: listener sync failed: Error: the database is damaged\n",
+    ),
+  );
+  assert.equal(rewriting.mock.calls.length, 0);
+  assert.equal(await accepting(added), true);
+  assert.deepEqual(
+    (await poolAnswer(socket)).accounts.map(({ name }) => name),
+    ["bravo"],
+  );
+  reading.mockRestore();
+  assert.deepEqual(
+    state.poolAccounts().map(({ name }) => name),
+    ["alpha"],
+  );
+  assert.equal(await requestSync(adminSocket), 200);
+  assert.deepEqual(
+    state.poolAccounts().map(({ name }) => name),
+    ["bravo"],
+  );
+});
+
+test("a gateway that cannot read the pool's saved state does not start", async () => {
+  captureStderr();
+  const { state, auth, gateway } = await startGateway({ models: {} });
+  await gateway.stop();
+  spyOn(state, "poolAccounts").mockImplementation(() => {
+    throw new Error("the database is damaged");
+  });
+  const next = new Gateway(state, auth, gateway.options);
+  defer(() => next.stop());
+  await assert.rejects(next.start(), /the database is damaged/u);
+});
+
+test("a sync whose pool state and listener refresh both fail reports both failures", async () => {
+  const stderr = captureStderr();
+  const { root, state, gateway } = await startGateway({ models: {} });
+  spyOn(state, "replacePoolAccounts").mockImplementation(() => {
+    throw new Error("the disk is full");
+  });
+  spyOn(gateway, "refresh").mockRejectedValue(new Error("no listener"));
+  assert.equal(await requestSync(path.join(root, "admin.sock")), 503);
+  assert.ok(
+    stderr.includes(
+      "cog: listener sync failed: AggregateError: Error: the disk is full; Error: no listener\n",
+    ),
+  );
+});
+
 test("only the exact pool target is answered locally, and Fireworks does not serve it", async () => {
   captureStderr();
   const stub = await startModelStub();

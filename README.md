@@ -532,8 +532,9 @@ token behind a fixed prefix, never the token, and an account whose token was
 replaced starts with nothing. Removing the last account deletes every row. When
 a save fails, the gateway writes a line to its log and the request goes on, so
 a restart then finds the state as of the last save. A failure to read or rewrite
-the rows when the gateway reloads the pool fails that reload instead, which the
-command that asked for it reports.
+the rows when the gateway reloads the pool is reported by the command that asked
+for it, although the accounts in the directory are in use all the same; the rows
+are rewritten at the next reload that succeeds.
 
 Nothing in cog keeps a program that runs as you from reading the pool's files.
 On the Mac, Claude Code's sandbox keeps the commands it runs from reading

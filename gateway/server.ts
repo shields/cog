@@ -55,6 +55,7 @@ import {
   unconfiguredReason,
   type Account,
   type AccountSnapshot,
+  type SavedAccount,
 } from "./pool.ts";
 import {
   ConnectProxy,
@@ -401,9 +402,21 @@ export class Gateway {
         ? { usable: false as const, reason: unconfiguredReason }
         : loadPool(this.options.pool);
     const now = Date.now();
+    // The pool in the directory is in use even when what was saved about it
+    // cannot be read, so that the token of a removed account stops being lent;
+    // the failure is thrown once that pool is in place.
+    let saved: SavedAccount[] = [];
+    let unread: { error: unknown } | null = null;
+    if (loaded.usable) {
+      try {
+        saved = this.state.poolAccounts();
+      } catch (error) {
+        unread = { error };
+      }
+    }
     this.pool = loaded.usable
       ? new AccountPool(loaded.accounts, this.lastPool, {
-          accounts: this.state.poolAccounts(),
+          accounts: saved,
           now,
         })
       : null;
@@ -422,6 +435,9 @@ export class Gateway {
       process.stderr.write(`cog: Claude pool unavailable: ${reason}\n`);
     }
     this.poolReason = reason;
+    if (unread !== null) {
+      throw unread.error;
+    }
     if (settled) {
       this.state.replacePoolAccounts(this.pool?.saved(now) ?? []);
     }
@@ -728,11 +744,24 @@ export class Gateway {
   private async sync(response: ServerResponse): Promise<void> {
     try {
       // A failure to read or rewrite the pool's saved state answers 503, but
-      // must not keep the listeners and the Mac's proxy from being refreshed.
+      // must not keep the listeners and the Mac's proxy from being refreshed,
+      // and neither failure may hide the other.
+      const failures: unknown[] = [];
       try {
         this.loadPool();
-      } finally {
+      } catch (error) {
+        failures.push(error);
+      }
+      try {
         await this.refresh();
+      } catch (error) {
+        failures.push(error);
+      }
+      if (failures.length === 1) {
+        throw failures[0];
+      }
+      if (failures.length > 1) {
+        throw new AggregateError(failures, failures.map(String).join("; "));
       }
       response
         .writeHead(200, { "content-type": "application/json" })

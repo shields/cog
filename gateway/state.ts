@@ -534,9 +534,11 @@ export class State {
   }
 
   poolAccounts(): SavedAccount[] {
+    // An integer that no JavaScript number holds would fail the whole read; as
+    // a REAL it reaches restore(), which ignores that row.
     const rows = this.db
       .prepare(
-        "SELECT name, fingerprint, held_until, cause, buckets FROM pool_accounts ORDER BY name",
+        "SELECT name, fingerprint, CAST(held_until AS REAL) AS held_until, cause, buckets FROM pool_accounts ORDER BY name",
       )
       .all() as unknown as Record<string, unknown>[];
     return rows.map((row) => ({

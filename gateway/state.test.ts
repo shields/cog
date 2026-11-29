@@ -678,3 +678,27 @@ test("an error for which SQLite has already ended the transaction is the one rep
     rmSync(directory, { recursive: true, force: true });
   }
 });
+
+test("a saved hold that no safe integer holds is still read, and the next rewrite replaces the row", () => {
+  const directory = mkdtempSync(path.join(tmpdir(), "cog-state-"));
+  const state = new State(directory);
+  try {
+    state.db.exec(
+      "INSERT INTO pool_accounts VALUES ('alpha', 'mark-alpha', 4611686018427387904, 'limit', '[]'), ('bravo', 'mark-bravo', 7, 'limit', '[]')",
+    );
+    assert.deepEqual(
+      state
+        .poolAccounts()
+        .map(({ name, heldUntil }) => [name, Number.isSafeInteger(heldUntil)]),
+      [
+        ["alpha", false],
+        ["bravo", true],
+      ],
+    );
+    state.replacePoolAccounts([]);
+    assert.deepEqual(state.poolAccounts(), []);
+  } finally {
+    state.close();
+    rmSync(directory, { recursive: true, force: true });
+  }
+});

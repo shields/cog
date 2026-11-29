@@ -1422,6 +1422,12 @@ test("a saved row that the gateway could not have written is ignored whole, with
         buckets: JSON.stringify([{ ...good, bucket: "5H" }]),
       },
     ],
+    [
+      "a name that starts with another character",
+      {
+        buckets: JSON.stringify([{ ...good, bucket: "-5h" }]),
+      },
+    ],
     ["an empty name", { buckets: JSON.stringify([{ ...good, bucket: "" }]) }],
     [
       "a text utilization",
@@ -1467,6 +1473,7 @@ test("a saved row that the gateway could not have written is ignored whole, with
     ["a fractional hold", { heldUntil: start + hour + 0.5 }],
     ["a negative hold", { heldUntil: -1 }],
     ["a hold that is not a number", { heldUntil: NaN }],
+    ["a hold that no safe integer holds", { heldUntil: 2 ** 62 }],
   ];
   for (const [what, changes] of rows) {
     const lines = captureStderr();
