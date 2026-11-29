@@ -165,7 +165,12 @@ export class State {
       this.db.exec("COMMIT");
       return result;
     } catch (error) {
-      this.db.exec("ROLLBACK");
+      // SQLite has already ended the transaction for some errors (a full
+      // disk, RAISE(ROLLBACK)), and a ROLLBACK then fails and would replace
+      // the error that says why.
+      if (this.db.isTransaction) {
+        this.db.exec("ROLLBACK");
+      }
       throw error;
     }
   }

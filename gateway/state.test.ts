@@ -649,3 +649,32 @@ test("the saved pool accounts are read in name order, replaced one by one or all
     rmSync(directory, { recursive: true, force: true });
   }
 });
+
+test("an error for which SQLite has already ended the transaction is the one reported, and the next transaction works", () => {
+  const directory = mkdtempSync(path.join(tmpdir(), "cog-state-"));
+  const row = (name: string): Parameters<State["savePoolAccount"]>[0] => ({
+    name,
+    fingerprint: `mark-${name}`,
+    heldUntil: 0,
+    cause: "limit",
+    buckets: "[]",
+  });
+  const state = new State(directory);
+  try {
+    state.savePoolAccount(row("alpha"));
+    state.db.exec(
+      "CREATE TRIGGER full BEFORE INSERT ON pool_accounts BEGIN SELECT RAISE(ROLLBACK, 'disk is full'); END",
+    );
+    assert.throws(() => {
+      state.replacePoolAccounts([row("bravo")]);
+    }, /disk is full/u);
+    assert.equal(state.db.isTransaction, false);
+    assert.deepEqual(state.poolAccounts(), [row("alpha")]);
+    state.db.exec("DROP TRIGGER full");
+    state.replacePoolAccounts([row("bravo")]);
+    assert.deepEqual(state.poolAccounts(), [row("bravo")]);
+  } finally {
+    state.close();
+    rmSync(directory, { recursive: true, force: true });
+  }
+});
