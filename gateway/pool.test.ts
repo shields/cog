@@ -580,7 +580,14 @@ test("a bucket without a usable reset lasts one hour", () => {
     const row = pool.snapshot(start).find((entry) => entry.name === first);
     assert.deepEqual(
       row?.buckets,
-      [{ bucket: "5h", utilization: 0.95, expires: start + hour }],
+      [
+        {
+          bucket: "5h",
+          utilization: 0.95,
+          expires: start + hour,
+          estimated: true,
+        },
+      ],
       name,
     );
   }
@@ -669,7 +676,14 @@ test("only headers that fit the bucket pattern count, in any case of name, and t
   );
   assert.deepEqual(
     pool.snapshot(start).find(({ name }) => name === first)?.buckets,
-    [{ bucket: "7d", utilization: 0.95, expires: start + hour }],
+    [
+      {
+        bucket: "7d",
+        utilization: 0.95,
+        expires: start + hour,
+        estimated: false,
+      },
+    ],
   );
 });
 
@@ -970,6 +984,7 @@ test("a 2xx clears a hold, a 403 changes nothing, and other statuses leave a hol
       held: false,
       heldUntil: null,
       hold: null,
+      holdEstimated: null,
       buckets: [],
     },
   );
@@ -1084,6 +1099,7 @@ test("a reload keeps the state of an account whose name and token are unchanged 
     held: false,
     heldUntil: null,
     hold: null,
+    holdEstimated: null,
     buckets: [],
   });
   assert.equal(state.has("delta"), false);
@@ -1153,6 +1169,7 @@ test("a snapshot lists each account with its hold and its unexpired buckets, and
       held: true,
       heldUntil: start + hour,
       hold: "limit",
+      holdEstimated: false,
       buckets: [],
     },
     {
@@ -1160,9 +1177,20 @@ test("a snapshot lists each account with its hold and its unexpired buckets, and
       held: false,
       heldUntil: null,
       hold: null,
+      holdEstimated: null,
       buckets: [
-        { bucket: "5h", utilization: 0.5, expires: start + hour },
-        { bucket: "7d", utilization: 0.7, expires: start + 2 * hour },
+        {
+          bucket: "5h",
+          utilization: 0.5,
+          expires: start + hour,
+          estimated: false,
+        },
+        {
+          bucket: "7d",
+          utilization: 0.7,
+          expires: start + 2 * hour,
+          estimated: false,
+        },
       ],
     },
     {
@@ -1170,20 +1198,43 @@ test("a snapshot lists each account with its hold and its unexpired buckets, and
       held: true,
       heldUntil: start + 10 * 60 * second,
       hold: "refused",
+      holdEstimated: true,
       buckets: [],
     },
   ]);
   const now = start + hour + second;
   assert.deepEqual(pool.snapshot(now), [
-    { name: "alpha", held: false, heldUntil: null, hold: null, buckets: [] },
+    {
+      name: "alpha",
+      held: false,
+      heldUntil: null,
+      hold: null,
+      holdEstimated: null,
+      buckets: [],
+    },
     {
       name: "bravo",
       held: false,
       heldUntil: null,
       hold: null,
-      buckets: [{ bucket: "7d", utilization: 0.7, expires: start + 2 * hour }],
+      holdEstimated: null,
+      buckets: [
+        {
+          bucket: "7d",
+          utilization: 0.7,
+          expires: start + 2 * hour,
+          estimated: false,
+        },
+      ],
     },
-    { name: "charlie", held: false, heldUntil: null, hold: null, buckets: [] },
+    {
+      name: "charlie",
+      held: false,
+      heldUntil: null,
+      hold: null,
+      holdEstimated: null,
+      buckets: [],
+    },
   ]);
   for (const at of [start, now, start + day]) {
     const text = JSON.stringify(pool.snapshot(at));
@@ -1234,25 +1285,43 @@ test("what is saved of a pool names each account, its token's fingerprint, its h
       name: "alpha",
       fingerprint: fingerprintOf("alpha"),
       heldUntil: start + 2 * hour,
+      holdEstimated: 0,
       cause: "limit",
       buckets: JSON.stringify([
-        { bucket: "7d", utilization: 1, expires: start + 2 * hour },
+        {
+          bucket: "7d",
+          utilization: 1,
+          expires: start + 2 * hour,
+          estimated: false,
+        },
       ]),
     },
     {
       name: "bravo",
       fingerprint: fingerprintOf("bravo"),
       heldUntil: 0,
+      holdEstimated: 0,
       cause: "limit",
       buckets: JSON.stringify([
-        { bucket: "5h", utilization: 0.5, expires: start + hour },
-        { bucket: "7d_oi", utilization: 0.95, expires: start + 2 * hour },
+        {
+          bucket: "5h",
+          utilization: 0.5,
+          expires: start + hour,
+          estimated: false,
+        },
+        {
+          bucket: "7d_oi",
+          utilization: 0.95,
+          expires: start + 2 * hour,
+          estimated: false,
+        },
       ]),
     },
     {
       name: "charlie",
       fingerprint: fingerprintOf("charlie"),
       heldUntil: start + 10 * 60 * second,
+      holdEstimated: 1,
       cause: "refused",
       buckets: "[]",
     },
@@ -1263,6 +1332,7 @@ test("what is saved of a pool names each account, its token's fingerprint, its h
   const later = pool.saved(start + hour);
   assert.equal(later[1]?.buckets.includes("5h"), false);
   assert.equal(later[2]?.heldUntil, 0);
+  assert.equal(later[2].holdEstimated, 0);
   for (const rows of [saved, later, pool.saved(start + day)]) {
     const text = JSON.stringify(rows);
     assert.ok(!text.includes(marker));
@@ -1316,6 +1386,7 @@ test("saved state is for one name and one token, and the state of the pool in me
     held: false,
     heldUntil: null,
     hold: null,
+    holdEstimated: null,
     buckets: [],
   });
   const rotated = new AccountPool(
@@ -1354,6 +1425,7 @@ function savedRow(changes: Partial<SavedAccount> = {}): SavedAccount {
     name: "alpha",
     fingerprint: fingerprintOf("alpha"),
     heldUntil: 0,
+    holdEstimated: 0,
     cause: "limit",
     buckets: "[]",
     ...changes,
@@ -1385,6 +1457,7 @@ test("a saved time that has passed, or that lies more than eight days ahead, is 
         held: believed,
         heldUntil: believed ? at : null,
         hold: believed ? "limit" : null,
+        holdEstimated: believed ? false : null,
         buckets: [],
       },
       String(at - start),
@@ -1408,7 +1481,12 @@ test("a saved time that has passed, or that lies more than eight days ahead, is 
 });
 
 test("a saved row that the gateway could not have written is ignored whole, with one line that names the account", () => {
-  const good = { bucket: "5h", utilization: 0.5, expires: start + hour };
+  const good = {
+    bucket: "5h",
+    utilization: 0.5,
+    expires: start + hour,
+    estimated: false,
+  };
   const rows: [string, Partial<SavedAccount>][] = [
     ["not JSON", { buckets: "[" }],
     ["an object", { buckets: "{}" }],
@@ -1474,6 +1552,31 @@ test("a saved row that the gateway could not have written is ignored whole, with
     ["a negative hold", { heldUntil: -1 }],
     ["a hold that is not a number", { heldUntil: NaN }],
     ["a hold that no safe integer holds", { heldUntil: 2 ** 62 }],
+    ["a hold flag of 2", { holdEstimated: 2 }],
+    ["a negative hold flag", { holdEstimated: -1 }],
+    ["a fractional hold flag", { holdEstimated: 0.5 }],
+    ["a hold flag that is not a number", { holdEstimated: NaN }],
+    [
+      "a text reading flag",
+      { buckets: JSON.stringify([{ ...good, estimated: "false" }]) },
+    ],
+    [
+      "a numeric reading flag",
+      { buckets: JSON.stringify([{ ...good, estimated: 0 }]) },
+    ],
+    [
+      "a null reading flag",
+      { buckets: JSON.stringify([{ ...good, estimated: null }]) },
+    ],
+    [
+      "a bad reading flag after a good one",
+      {
+        buckets: JSON.stringify([
+          good,
+          { ...good, bucket: "7d", estimated: 1 },
+        ]),
+      },
+    ],
   ];
   for (const [what, changes] of rows) {
     const lines = captureStderr();
@@ -1493,6 +1596,7 @@ test("a saved row that the gateway could not have written is ignored whole, with
           held: false,
           heldUntil: null,
           hold: null,
+          holdEstimated: null,
           buckets: [],
         },
       ],
@@ -1515,4 +1619,178 @@ test("a saved row that the gateway could not have written is ignored whole, with
   assert.equal(kept.snapshot(start)[0]?.held, true);
   assert.deepEqual(kept.snapshot(start)[0]?.buckets, [good]);
   assert.deepEqual(lines, []);
+});
+
+test("a saved reading without the estimate flag restores as an estimate, and one with it keeps it", () => {
+  const lines = captureStderr();
+  const entry = { utilization: 0.5, expires: start + hour };
+  const restored = restoredFrom(
+    savedRow({
+      buckets: JSON.stringify([
+        { bucket: "5h", ...entry },
+        { bucket: "7d", ...entry, estimated: false },
+        { bucket: "7d_oi", ...entry, estimated: true },
+      ]),
+    }),
+    start,
+  );
+  assert.deepEqual(
+    restored
+      .snapshot(start)[0]
+      ?.buckets.map(({ bucket, estimated }) => [bucket, estimated]),
+    [
+      ["5h", true],
+      ["7d", false],
+      ["7d_oi", true],
+    ],
+  );
+  assert.deepEqual(lines, []);
+});
+
+test("the estimate flags of a hold and of its readings survive a save and a restore", () => {
+  captureStderr();
+  const now = start + second;
+  const stamped = (held: boolean): AccountPool => {
+    const pool = new AccountPool(makeAccounts("alpha"), null);
+    pool.observe(
+      "alpha",
+      429,
+      [
+        "anthropic-ratelimit-unified-status",
+        "rejected",
+        ...(held
+          ? ["anthropic-ratelimit-unified-reset", epoch(start + 2 * hour)]
+          : []),
+        ...utilization("0.5", epoch(start + hour)),
+        ...utilization("0.6", "soon", "7d"),
+      ],
+      start,
+    );
+    return pool;
+  };
+  for (const exact of [true, false]) {
+    const before = stamped(exact);
+    const [row] = before.saved(now);
+    assert.ok(row);
+    assert.equal(row.holdEstimated, exact ? 0 : 1);
+    const after = restoredFrom(row, now);
+    assert.equal(after.snapshot(now)[0]?.holdEstimated, !exact);
+    assert.deepEqual(
+      after
+        .snapshot(now)[0]
+        ?.buckets.map(({ bucket, estimated }) => [bucket, estimated]),
+      [
+        ["5h", false],
+        ["7d", true],
+      ],
+    );
+    assert.deepEqual(after.snapshot(now), before.snapshot(now));
+    assert.deepEqual(after.saved(now), before.saved(now));
+  }
+});
+
+test("the estimate flags say which times are the gateway's own stand-ins", () => {
+  captureStderr();
+  const first = order("vm-7", trio)[0] ?? "";
+  const row = (pool: AccountPool, now: number) =>
+    pool.snapshot(now).find(({ name }) => name === first);
+  const rejected = (reset?: number): string[] => [
+    "anthropic-ratelimit-unified-status",
+    "rejected",
+    ...(reset === undefined
+      ? []
+      : ["anthropic-ratelimit-unified-reset", epoch(reset)]),
+  ];
+
+  const reading = trioPool();
+  reading.observe(
+    first,
+    200,
+    [
+      ...utilization("0.5", epoch(start + hour)),
+      ...utilization("0.6", "soon", "7d"),
+    ],
+    start,
+  );
+  assert.deepEqual(
+    row(reading, start)?.buckets.map(({ bucket, estimated }) => [
+      bucket,
+      estimated,
+    ]),
+    [
+      ["5h", false],
+      ["7d", true],
+    ],
+  );
+
+  const believed = trioPool();
+  believed.observe(first, 429, rejected(start + hour), start);
+  assert.equal(row(believed, start)?.holdEstimated, false);
+  assert.equal(row(believed, start + hour)?.holdEstimated, null);
+
+  const standIn = trioPool();
+  standIn.observe(first, 429, rejected(), start);
+  assert.equal(row(standIn, start)?.holdEstimated, true);
+
+  const kept = trioPool();
+  kept.observe(first, 429, rejected(start + hour), start);
+  kept.observe(first, 429, rejected(), start + second);
+  assert.equal(row(kept, start + second)?.heldUntil, start + hour);
+  assert.equal(row(kept, start + second)?.holdEstimated, false);
+
+  const reloaded = new AccountPool(makeAccounts(...trio), standIn);
+  assert.equal(row(reloaded, start)?.holdEstimated, true);
+
+  const stoodDuring401 = trioPool();
+  stoodDuring401.observe(first, 401, [], start);
+  stoodDuring401.observe(first, 429, rejected(), start + second);
+  assert.equal(row(stoodDuring401, start + second)?.hold, "refused");
+  assert.equal(row(stoodDuring401, start + second)?.holdEstimated, true);
+
+  const stood = trioPool();
+  stood.observe(first, 429, rejected(), start);
+  stood.observe(first, 429, rejected(), start + second);
+  assert.equal(row(stood, start + 2 * second)?.holdEstimated, true);
+  stood.observe(first, 429, rejected(start + 2 * hour), start + 3 * second);
+  assert.equal(row(stood, start + 3 * second)?.holdEstimated, false);
+
+  const confirmed = trioPool();
+  confirmed.observe(first, 429, rejected(), start);
+  confirmed.observe(
+    first,
+    429,
+    rejected(start + 5 * 60 * second),
+    start + second,
+  );
+  assert.equal(
+    row(confirmed, start + second)?.heldUntil,
+    start + 5 * 60 * second,
+  );
+  assert.equal(row(confirmed, start + second)?.holdEstimated, false);
+
+  const refused = trioPool();
+  refused.observe(first, 401, [], start);
+  assert.equal(row(refused, start)?.holdEstimated, true);
+
+  const confirmedRefusal = trioPool();
+  confirmedRefusal.observe(first, 401, [], start);
+  confirmedRefusal.observe(
+    first,
+    429,
+    rejected(start + 10 * 60 * second),
+    start + second,
+  );
+  assert.equal(row(confirmedRefusal, start + second)?.hold, "limit");
+  assert.equal(row(confirmedRefusal, start + second)?.holdEstimated, false);
+
+  const duringLimit = trioPool();
+  duringLimit.observe(first, 429, rejected(start + 3 * hour), start);
+  duringLimit.observe(first, 401, [], start + second);
+  assert.equal(row(duringLimit, start + second)?.hold, "limit");
+  assert.equal(row(duringLimit, start + second)?.holdEstimated, false);
+
+  const afterShort = trioPool();
+  afterShort.observe(first, 429, rejected(start + 5 * 60 * second), start);
+  afterShort.observe(first, 401, [], start + second);
+  assert.equal(row(afterShort, start + second)?.holdEstimated, true);
 });

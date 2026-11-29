@@ -151,6 +151,13 @@ export class State {
         cause TEXT NOT NULL,
         buckets TEXT NOT NULL
       );
+      -- Not a column of pool_accounts: install.sh's rollback can restore a
+      -- build that inserts into it without naming its columns.
+      CREATE TABLE IF NOT EXISTS pool_hold_estimates (
+        name TEXT PRIMARY KEY,
+        held_until INTEGER NOT NULL,
+        estimated INTEGER NOT NULL
+      );
     `);
   }
 
@@ -534,17 +541,32 @@ export class State {
   }
 
   poolAccounts(): SavedAccount[] {
-    // An integer that no JavaScript number holds would fail the whole read; as
-    // a REAL it reaches restore(), which ignores that row.
+    // An integer that no JavaScript number holds would fail the whole read, so
+    // held_until is read as a REAL and an estimate that is not 0 or 1 as -1;
+    // restore() ignores a row with either. An estimate is for the end of the
+    // hold it was saved with, so a row that another build rewrote has none and
+    // reads as 1.
     const rows = this.db
       .prepare(
-        "SELECT name, fingerprint, CAST(held_until AS REAL) AS held_until, cause, buckets FROM pool_accounts ORDER BY name",
+        `SELECT p.name AS name, p.fingerprint AS fingerprint,
+          CAST(p.held_until AS REAL) AS held_until,
+          CASE
+            WHEN e.name IS NULL THEN 1
+            WHEN e.estimated IN (0, 1) THEN e.estimated
+            ELSE -1
+          END AS hold_estimated,
+          p.cause AS cause, p.buckets AS buckets
+        FROM pool_accounts p
+        LEFT JOIN pool_hold_estimates e
+          ON e.name = p.name AND e.held_until = p.held_until
+        ORDER BY p.name`,
       )
       .all() as unknown as Record<string, unknown>[];
     return rows.map((row) => ({
       name: String(row.name),
       fingerprint: String(row.fingerprint),
       heldUntil: Number(row.held_until),
+      holdEstimated: Number(row.hold_estimated),
       cause: String(row.cause),
       buckets: String(row.buckets),
     }));
@@ -560,11 +582,16 @@ export class State {
         account.cause,
         account.buckets,
       );
+    this.db
+      .prepare("INSERT OR REPLACE INTO pool_hold_estimates VALUES (?, ?, ?)")
+      .run(account.name, account.heldUntil, account.holdEstimated);
   }
 
   replacePoolAccounts(accounts: readonly SavedAccount[]): void {
     this.transaction(() => {
-      this.db.exec("DELETE FROM pool_accounts");
+      this.db.exec(
+        "DELETE FROM pool_accounts; DELETE FROM pool_hold_estimates",
+      );
       for (const account of accounts) {
         this.savePoolAccount(account);
       }

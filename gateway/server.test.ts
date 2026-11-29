@@ -4394,6 +4394,7 @@ test("the pool path answers the accounts' readings and holds and the account thi
             held: true,
             heldUntil: reset * 1000,
             hold: "limit",
+            holdEstimated: false,
             buckets: [],
           }
         : {
@@ -4401,9 +4402,20 @@ test("the pool path answers the accounts' readings and holds and the account thi
             held: false,
             heldUntil: null,
             hold: null,
+            holdEstimated: null,
             buckets: [
-              { bucket: "5h", utilization: 0.25, expires: reset * 1000 },
-              { bucket: "7d_oi", utilization: 0.5, expires: later * 1000 },
+              {
+                bucket: "5h",
+                utilization: 0.25,
+                expires: reset * 1000,
+                estimated: false,
+              },
+              {
+                bucket: "7d_oi",
+                utilization: 0.5,
+                expires: later * 1000,
+                estimated: false,
+              },
             ],
           },
     ),
@@ -4427,10 +4439,18 @@ test("the pool path answers the accounts' readings and holds and the account thi
       held: false,
       heldUntil: null,
       hold: null,
+      holdEstimated: null,
       buckets:
         name === preferred
           ? []
-          : [{ bucket: "7d_oi", utilization: 0.5, expires: later * 1000 }],
+          : [
+              {
+                bucket: "7d_oi",
+                utilization: 0.5,
+                expires: later * 1000,
+                estimated: false,
+              },
+            ],
     })),
   });
 });
@@ -4665,7 +4685,14 @@ test("a response that outlives a reload is not saved as the state of the token t
   assert.equal((await slow).status, 429);
   assert.deepEqual(state.poolAccounts(), reloaded);
   assert.deepEqual((await poolAnswer(socket)).accounts, [
-    { name: "alpha", held: false, heldUntil: null, hold: null, buckets: [] },
+    {
+      name: "alpha",
+      held: false,
+      heldUntil: null,
+      hold: null,
+      holdEstimated: null,
+      buckets: [],
+    },
   ]);
 });
 
@@ -5930,7 +5957,13 @@ interface PoolAnswer {
       held: boolean;
       heldUntil: number | null;
       hold: string | null;
-      buckets: { bucket: string; utilization: number; expires: number }[];
+      holdEstimated: boolean | null;
+      buckets: {
+        bucket: string;
+        utilization: number;
+        expires: number;
+        estimated: boolean;
+      }[];
     }[];
   };
 }
@@ -5992,6 +6025,7 @@ for (const [name, pool, state, reason] of poolStates) {
               held: false,
               heldUntil: null,
               hold: null,
+              holdEstimated: null,
               buckets: [],
             },
             {
@@ -5999,6 +6033,7 @@ for (const [name, pool, state, reason] of poolStates) {
               held: false,
               heldUntil: null,
               hold: null,
+              holdEstimated: null,
               buckets: [],
             },
           ]
@@ -6061,7 +6096,15 @@ test("GET /pool shows a utilization reading and a hold that a pooled response ca
       held: false,
       heldUntil: null,
       hold: null,
-      buckets: [{ bucket: "5h", utilization: 0.25, expires: reset * 1000 }],
+      holdEstimated: null,
+      buckets: [
+        {
+          bucket: "5h",
+          utilization: 0.25,
+          expires: reset * 1000,
+          estimated: false,
+        },
+      ],
     },
   ]);
   rejecting = true;
@@ -6072,6 +6115,7 @@ test("GET /pool shows a utilization reading and a hold that a pooled response ca
   assert.equal(account.held, true);
   assert.equal(account.heldUntil, reset * 1000);
   assert.equal(account.hold, "limit");
+  assert.equal(account.holdEstimated, false);
   noSecrets(reading.text, held.text);
 });
 

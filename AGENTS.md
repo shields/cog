@@ -154,7 +154,13 @@
   the server answers with no audit row and no stderr line, since a status line
   asks every half minute for every session: `{state, now, current, accounts}`
   from `AccountPool.choose(instance, now)` and `snapshot(now)`, or `unusable`
-  with no reason when `this.pool` is null. Other methods and a query string go
+  with no reason when `this.pool` is null. Each bucket carries `estimated` (its
+  `expires` is the hour that stands in for a missing or unusable reset) and each
+  account `holdEstimated` (its `heldUntil` is a stand-in: the five minutes for a
+  rejection with no usable reset, or a 401's ten; null when not held); a hold
+  that a stand-in does not move keeps its flag. `Control.pool` takes an account
+  without `holdEstimated` for one from an older gateway, and a bucket whose
+  `estimated` is not a boolean for invalid. Other methods and a query string go
   upstream as for the health path. The Fireworks host sends this path upstream
   too, though it answers the health path itself.
   The same server answers `api.anthropic.com` and `api.fireworks.ai`, the
@@ -192,13 +198,21 @@
   account is held, so otherwise the hold lasts its ten minutes. The holds, their
   causes and the readings are also in the `pool_accounts` table of the state
   database, one row per account name with a SHA-256 of the token behind a fixed
-  prefix (`fingerprint` in `gateway/pool.ts`), never a token. `Gateway.loadPool`
-  gives each account the state of the pool in memory when its name and token
-  are unchanged, or else the row with its name and fingerprint, and then
-  replaces the table with the new pool's state; an unusable pool leaves the
-  table alone and a pool with no account empties it. A failure to read or
-  rewrite the table at a load fails the start, and a sync answers 503 after it
-  has refreshed the listeners and the Mac's proxy. The pool that the directory
+  prefix (`fingerprint` in `gateway/pool.ts`), never a token. Each entry of the
+  row's `buckets` JSON carries `estimated`. The hold's `holdEstimated` (0 or 1)
+  is in `pool_hold_estimates`, one row per name with the `held_until` it goes
+  with, and not a column of `pool_accounts`: install.sh's rollback can restore a
+  build that inserts into that table without naming columns, which a sixth
+  column would make fail. A row whose `held_until` has no estimate (one that
+  such a build wrote, say) reads as 1, and `restore` counts a reading with no
+  `estimated` as true; an estimate other than 0 or 1 or a non-boolean
+  `estimated` makes the row unreadable. `Gateway.loadPool` gives each account
+  the state of the pool in memory when its name and token are unchanged, or else
+  the row with its name and fingerprint, and then replaces the table, estimates
+  included, with the new pool's state; an unusable pool leaves the table alone
+  and a pool with no account empties it. A failure to read or rewrite the table
+  at a load fails the start, and a sync answers 503 after it has refreshed the
+  listeners and the Mac's proxy. The pool that the directory
   holds is in use all the same: after a failed read an account that the pool in
   memory lacks starts with no saved state, and the table is left for the next
   load that succeeds. A sync that fails twice reports both failures. A restored

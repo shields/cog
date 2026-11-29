@@ -187,6 +187,7 @@ function fixture(options: Options = {}) {
                   held: false,
                   heldUntil: null,
                   hold: null,
+                  holdEstimated: null,
                   buckets: [],
                 })),
               }
@@ -906,9 +907,20 @@ test("status prints one line for each account with times in UTC", async () => {
           held: true,
           heldUntil: noon,
           hold: "limit",
+          holdEstimated: false,
           buckets: [
-            { bucket: "5h", utilization: 0.424, expires: noon + 3_600_000 },
-            { bucket: "7d", utilization: 1, expires: noon + 86_400_000 },
+            {
+              bucket: "5h",
+              utilization: 0.424,
+              expires: noon + 3_600_000,
+              estimated: false,
+            },
+            {
+              bucket: "7d",
+              utilization: 1,
+              expires: noon + 86_400_000,
+              estimated: false,
+            },
           ],
         },
         {
@@ -916,6 +928,7 @@ test("status prints one line for each account with times in UTC", async () => {
           held: false,
           heldUntil: null,
           hold: null,
+          holdEstimated: null,
           buckets: [],
         },
         {
@@ -923,6 +936,7 @@ test("status prints one line for each account with times in UTC", async () => {
           held: true,
           heldUntil: noon,
           hold: "refused",
+          holdEstimated: true,
           buckets: [],
         },
       ],
@@ -1045,7 +1059,14 @@ test("rename never opens the token file", async () => {
       state: "usable",
       reason: null,
       accounts: [
-        { name: "work", held: false, heldUntil: null, hold: null, buckets: [] },
+        {
+          name: "work",
+          held: false,
+          heldUntil: null,
+          hold: null,
+          holdEstimated: null,
+          buckets: [],
+        },
       ],
     },
   });
@@ -2369,6 +2390,7 @@ test("status prints the Claude lines unchanged and then one line for each Codex 
           held: false,
           heldUntil: null,
           hold: null,
+          holdEstimated: null,
           buckets: [],
         },
       ],

@@ -430,7 +430,15 @@ const usableAnswer = {
       held: true,
       heldUntil: 1_800_000_000_000,
       hold: "limit",
-      buckets: [{ bucket: "5h", utilization: 0.5, expires: 1_800_000_001_000 }],
+      holdEstimated: false,
+      buckets: [
+        {
+          bucket: "5h",
+          utilization: 0.5,
+          expires: 1_800_000_001_000,
+          estimated: false,
+        },
+      ],
     },
   ],
 };
@@ -469,6 +477,7 @@ test("pool returns the answer of the daemon", async () => {
         held: true,
         heldUntil: 1_800_000_600_000,
         hold: "refused",
+        holdEstimated: true,
         buckets: [],
       },
       {
@@ -476,6 +485,7 @@ test("pool returns the answer of the daemon", async () => {
         held: false,
         heldUntil: null,
         hold: null,
+        holdEstimated: null,
         buckets: [],
       },
     ],
@@ -576,6 +586,58 @@ const malformed: [string, string, RegExp][] = [
     /invalid pool account/,
   ],
   [
+    "an account with no estimate of its hold",
+    JSON.stringify({
+      ...usableAnswer,
+      accounts: [{ ...usableAnswer.accounts[0], holdEstimated: undefined }],
+    }),
+    /the running gateway is older than this cog; run \.\/install\.sh/,
+  ],
+  [
+    "a hold estimate that is a string",
+    JSON.stringify({
+      ...usableAnswer,
+      accounts: [{ ...usableAnswer.accounts[0], holdEstimated: "yes" }],
+    }),
+    /invalid pool account/,
+  ],
+  [
+    "a hold with no estimate flag",
+    JSON.stringify({
+      ...usableAnswer,
+      accounts: [{ ...usableAnswer.accounts[0], holdEstimated: null }],
+    }),
+    /invalid pool account/,
+  ],
+  [
+    "an estimate flag with no hold",
+    JSON.stringify({
+      ...usableAnswer,
+      accounts: [
+        {
+          ...usableAnswer.accounts[0],
+          held: false,
+          heldUntil: null,
+          hold: null,
+        },
+      ],
+    }),
+    /invalid pool account/,
+  ],
+  [
+    "a bucket with an estimate flag that is not a boolean",
+    JSON.stringify({
+      ...usableAnswer,
+      accounts: [
+        {
+          ...usableAnswer.accounts[0],
+          buckets: [{ ...usableAnswer.accounts[0]?.buckets[0], estimated: 1 }],
+        },
+      ],
+    }),
+    /invalid pool bucket/,
+  ],
+  [
     "a hold with a cause that is not one of the two",
     JSON.stringify({
       ...usableAnswer,
@@ -603,7 +665,14 @@ const malformed: [string, string, RegExp][] = [
     "a cause with no hold",
     JSON.stringify({
       ...usableAnswer,
-      accounts: [{ ...usableAnswer.accounts[0], held: false, heldUntil: null }],
+      accounts: [
+        {
+          ...usableAnswer.accounts[0],
+          held: false,
+          heldUntil: null,
+          holdEstimated: null,
+        },
+      ],
     }),
     /invalid pool account/,
   ],
@@ -619,7 +688,14 @@ const malformed: [string, string, RegExp][] = [
     "an end with no hold",
     JSON.stringify({
       ...usableAnswer,
-      accounts: [{ ...usableAnswer.accounts[0], held: false, hold: null }],
+      accounts: [
+        {
+          ...usableAnswer.accounts[0],
+          held: false,
+          hold: null,
+          holdEstimated: null,
+        },
+      ],
     }),
     /invalid pool account/,
   ],
@@ -646,7 +722,14 @@ const malformed: [string, string, RegExp][] = [
       accounts: [
         {
           ...usableAnswer.accounts[0],
-          buckets: [{ bucket: "5h", utilization: "0.5", expires: 1 }],
+          buckets: [
+            {
+              bucket: "5h",
+              utilization: "0.5",
+              expires: 1,
+              estimated: false,
+            },
+          ],
         },
       ],
     }),
@@ -659,7 +742,14 @@ const malformed: [string, string, RegExp][] = [
       accounts: [
         {
           ...usableAnswer.accounts[0],
-          buckets: [{ bucket: "5h", utilization: 0.5, expires: "soon" }],
+          buckets: [
+            {
+              bucket: "5h",
+              utilization: 0.5,
+              expires: "soon",
+              estimated: false,
+            },
+          ],
         },
       ],
     }),

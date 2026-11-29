@@ -257,7 +257,7 @@ function finite(value: unknown): value is number {
 }
 
 function parseAccount(value: unknown): AccountSnapshot {
-  if (isRecord(value) && !("hold" in value)) {
+  if (isRecord(value) && !("hold" in value && "holdEstimated" in value)) {
     throw new Error(olderGateway);
   }
   if (
@@ -271,10 +271,17 @@ function parseAccount(value: unknown): AccountSnapshot {
       value.hold === "limit" ||
       value.hold === "refused"
     ) ||
+    !(
+      value.holdEstimated === null || typeof value.holdEstimated === "boolean"
+    ) ||
     !Array.isArray(value.buckets) ||
     !(value.held
-      ? value.heldUntil !== null && value.hold !== null
-      : value.heldUntil === null && value.hold === null)
+      ? value.heldUntil !== null &&
+        value.hold !== null &&
+        value.holdEstimated !== null
+      : value.heldUntil === null &&
+        value.hold === null &&
+        value.holdEstimated === null)
   ) {
     throw new Error("the gateway answered with an invalid pool account");
   }
@@ -283,7 +290,8 @@ function parseAccount(value: unknown): AccountSnapshot {
       !isRecord(bucket) ||
       typeof bucket.bucket !== "string" ||
       !finite(bucket.utilization) ||
-      !finite(bucket.expires)
+      !finite(bucket.expires) ||
+      typeof bucket.estimated !== "boolean"
     ) {
       throw new Error("the gateway answered with an invalid pool bucket");
     }
@@ -291,6 +299,7 @@ function parseAccount(value: unknown): AccountSnapshot {
       bucket: bucket.bucket,
       utilization: bucket.utilization,
       expires: bucket.expires,
+      estimated: bucket.estimated,
     };
   });
   return {
@@ -298,6 +307,7 @@ function parseAccount(value: unknown): AccountSnapshot {
     held: value.held,
     heldUntil: value.heldUntil,
     hold: value.hold,
+    holdEstimated: value.holdEstimated,
     buckets,
   };
 }

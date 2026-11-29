@@ -606,12 +606,14 @@ test("the saved pool accounts are read in name order, replaced one by one or all
     name: string;
     fingerprint: string;
     heldUntil: number;
+    holdEstimated: number;
     cause: string;
     buckets: string;
   } => ({
     name,
     fingerprint: `mark-${name}`,
     heldUntil,
+    holdEstimated: 0,
     cause: "limit",
     buckets: "[]",
   });
@@ -625,8 +627,10 @@ test("the saved pool accounts are read in name order, replaced one by one or all
       name: "alpha",
       fingerprint: "another",
       heldUntil: 1_796_000_000_000,
+      holdEstimated: 1,
       cause: "refused",
-      buckets: '[{"bucket":"7d","utilization":0.5,"expires":1796000000000}]',
+      buckets:
+        '[{"bucket":"7d","utilization":0.5,"expires":1796000000000,"estimated":false}]',
     };
     state.savePoolAccount(changed);
     assert.deepEqual(state.poolAccounts(), [changed, row("bravo")]);
@@ -650,12 +654,144 @@ test("the saved pool accounts are read in name order, replaced one by one or all
   }
 });
 
+test("saved pool accounts that have no stored estimate read as estimated, and the table stays as an earlier build inserts into it", () => {
+  const directory = mkdtempSync(path.join(tmpdir(), "cog-state-"));
+  try {
+    const old = new DatabaseSync(path.join(directory, "state.sqlite"));
+    try {
+      old.exec(`
+        CREATE TABLE pool_accounts (
+          name TEXT PRIMARY KEY,
+          fingerprint TEXT NOT NULL,
+          held_until INTEGER NOT NULL,
+          cause TEXT NOT NULL,
+          buckets TEXT NOT NULL
+        );
+        INSERT INTO pool_accounts VALUES ('alpha', 'mark-alpha', 5, 'limit', '[]'), ('bravo', 'mark-bravo', 0, 'refused', '[]');
+      `);
+    } finally {
+      old.close();
+    }
+    const row = (
+      name: string,
+      heldUntil: number,
+      holdEstimated: number,
+      cause: string,
+    ) => ({
+      name,
+      fingerprint: `mark-${name}`,
+      heldUntil,
+      holdEstimated,
+      cause,
+      buckets: "[]",
+    });
+    const earlierInsert = (state: State, heldUntil: number): void => {
+      state.db
+        .prepare("INSERT OR REPLACE INTO pool_accounts VALUES (?, ?, ?, ?, ?)")
+        .run("alpha", "mark-alpha", heldUntil, "limit", "[]");
+    };
+    for (let opening = 0; opening < 2; opening += 1) {
+      const state = new State(directory);
+      try {
+        assert.deepEqual(state.poolAccounts(), [
+          row("alpha", 5, 1, "limit"),
+          row("bravo", 0, 1, "refused"),
+        ]);
+        assert.deepEqual(
+          state.db
+            .prepare("SELECT name FROM pragma_table_info('pool_accounts')")
+            .all()
+            .map((column) => column.name),
+          ["name", "fingerprint", "held_until", "cause", "buckets"],
+        );
+        earlierInsert(state, 5);
+      } finally {
+        state.close();
+      }
+    }
+    const state = new State(directory);
+    try {
+      state.savePoolAccount(row("alpha", 5, 0, "limit"));
+      assert.equal(state.poolAccounts()[0]?.holdEstimated, 0);
+      earlierInsert(state, 9);
+      assert.deepEqual(state.poolAccounts()[0], row("alpha", 9, 1, "limit"));
+    } finally {
+      state.close();
+    }
+  } finally {
+    rmSync(directory, { recursive: true, force: true });
+  }
+});
+
+test("a stored estimate that is not 0 or 1 is still read, as one that no saved row has", () => {
+  const directory = mkdtempSync(path.join(tmpdir(), "cog-state-"));
+  const state = new State(directory);
+  try {
+    state.db.exec(`
+      INSERT INTO pool_accounts VALUES
+        ('a-huge', 'm', 7, 'limit', '[]'), ('b-two', 'm', 7, 'limit', '[]'),
+        ('c-half', 'm', 7, 'limit', '[]'), ('d-blank', 'm', 7, 'limit', '[]'),
+        ('e-text', 'm', 7, 'limit', '[]'), ('f-blob', 'm', 7, 'limit', '[]'),
+        ('g-zero', 'm', 7, 'limit', '[]'), ('h-one', 'm', 7, 'limit', '[]'),
+        ('i-none', 'm', 7, 'limit', '[]'), ('j-other-end', 'm', 7, 'limit', '[]');
+      INSERT INTO pool_hold_estimates VALUES
+        ('a-huge', 7, 4611686018427387904), ('b-two', 7, 2), ('c-half', 7, 0.5),
+        ('d-blank', 7, ''), ('e-text', 7, 'abc'), ('f-blob', 7, x'00'),
+        ('g-zero', 7, 0), ('h-one', 7, 1), ('j-other-end', 8, 0);
+    `);
+    assert.deepEqual(
+      state
+        .poolAccounts()
+        .map(({ name, holdEstimated }) => [name, holdEstimated]),
+      [
+        ["a-huge", -1],
+        ["b-two", -1],
+        ["c-half", -1],
+        ["d-blank", -1],
+        ["e-text", -1],
+        ["f-blob", -1],
+        ["g-zero", 0],
+        ["h-one", 1],
+        ["i-none", 1],
+        ["j-other-end", 1],
+      ],
+    );
+    state.replacePoolAccounts([]);
+    assert.deepEqual(state.poolAccounts(), []);
+    assert.equal(
+      state.db.prepare("SELECT count(*) AS n FROM pool_hold_estimates").get()
+        ?.n,
+      0,
+    );
+  } finally {
+    state.close();
+    rmSync(directory, { recursive: true, force: true });
+  }
+});
+
+test("opening an up-to-date database waits for no write lock", () => {
+  const directory = mkdtempSync(path.join(tmpdir(), "cog-state-"));
+  try {
+    new State(directory).close();
+    const writer = new DatabaseSync(path.join(directory, "state.sqlite"));
+    try {
+      writer.exec("BEGIN IMMEDIATE");
+      new State(directory).close();
+    } finally {
+      writer.close();
+    }
+  } finally {
+    rmSync(directory, { recursive: true, force: true });
+  }
+});
+
 test("an error for which SQLite has already ended the transaction is the one reported, and the next transaction works", () => {
   const directory = mkdtempSync(path.join(tmpdir(), "cog-state-"));
   const row = (name: string): Parameters<State["savePoolAccount"]>[0] => ({
     name,
     fingerprint: `mark-${name}`,
     heldUntil: 0,
+    holdEstimated: 0,
     cause: "limit",
     buckets: "[]",
   });

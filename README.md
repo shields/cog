@@ -533,12 +533,17 @@ The gateway saves each account's hold and readings in its state database after
 every pooled response, so a restarted gateway knows which accounts are spent.
 A saved row is for one name and one token. It holds a SHA-256 digest of the
 token behind a fixed prefix, never the token, and an account whose token was
-replaced starts with nothing. Removing the last account deletes every row. When
-a save fails, the gateway writes a line to its log and the request goes on, so
-a restart then finds the state as of the last save. A failure to read or rewrite
-the rows when the gateway reloads the pool is reported by the command that asked
-for it, although the accounts in the directory are in use all the same; the rows
-are rewritten at the next reload that succeeds.
+replaced starts with nothing. The row also keeps whether the hold's end is the
+gateway's own stand-in and, for each reading, whether its time is. A hold or a
+reading saved by an older gateway, which kept no such flag, counts as a
+stand-in, so a hold that lasts through an upgrade reports `holdEstimated` true,
+even when it ends at the provider's reset, until it ends or the provider
+rejects the account again with a reset. Removing the last account deletes every
+row. When a save fails, the gateway writes a line to its log and the request
+goes on, so a restart then finds the state as of the last save. A failure to
+read or rewrite the rows when the gateway reloads the pool is reported by the
+command that asked for it, although the accounts in the directory are in use
+all the same; the rows are rewritten at the next reload that succeeds.
 
 Nothing in cog keeps a program that runs as you from reading the pool's files.
 On the Mac, Claude Code's sandbox keeps the commands it runs from reading
@@ -1166,10 +1171,17 @@ one object, with every time in milliseconds since the epoch:
   use.
 - `accounts`: for each account its `name`, `held`, `heldUntil` (or null),
   `hold` (`limit` for a request that the rate limit rejected, `refused` for a
-  401, or null) and `buckets`. A bucket has `bucket` (the middle of the header
-  name `anthropic-ratelimit-unified-BUCKET-utilization`: `5h`, `7d`, `7d_oi`),
-  `utilization` (a fraction that can be more than one) and `expires` (the
-  window's reset, or an hour after the reading when the provider gave none).
+  401, or null), `holdEstimated` and `buckets`. `heldUntil` is the provider's
+  reset for a `limit` hold that came with one, so `holdEstimated` is false
+  then, unless an older gateway saved the hold ("The Claude pool" says why). It
+  is true when the gateway chose the end itself (five minutes for a rejection
+  with no usable reset, ten for a 401), and null when the account is not held.
+  A bucket has `bucket` (the middle of the header name
+  `anthropic-ratelimit-unified-BUCKET-utilization`: `5h`, `7d`, `7d_oi`),
+  `utilization` (a fraction that can be more than one), `expires` (the
+  window's reset, or an hour after the reading when the provider gave no usable
+  one) and `estimated` (true when `expires` is that hour, so no window is known
+  to begin then).
 
 No token, path or error text appears, but any program in a VM can read every
 account's name and how full it is. A request that a program in a VM sends can

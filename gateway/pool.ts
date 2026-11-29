@@ -32,7 +32,13 @@ export interface AccountSnapshot {
   held: boolean;
   heldUntil: number | null;
   hold: HoldCause | null;
-  buckets: { bucket: string; utilization: number; expires: number }[];
+  holdEstimated: boolean | null;
+  buckets: {
+    bucket: string;
+    utilization: number;
+    expires: number;
+    estimated: boolean;
+  }[];
 }
 
 // `buckets` is JSON that only this file writes and reads.
@@ -40,6 +46,7 @@ export interface SavedAccount {
   name: string;
   fingerprint: string;
   heldUntil: number;
+  holdEstimated: number;
   cause: string;
   buckets: string;
 }
@@ -169,11 +176,13 @@ const epochSeconds = /^[0-9]{1,15}$/u;
 interface Bucket {
   utilization: number;
   expires: number;
+  estimated: boolean;
 }
 
 interface Runtime {
   heldAt: number;
   heldUntil: number;
+  holdEstimated: boolean;
   cause: HoldCause;
   buckets: Map<string, Bucket>;
 }
@@ -214,10 +223,11 @@ function fingerprint(token: string): string {
 function unexpired(state: Runtime, now: number): AccountSnapshot["buckets"] {
   return [...state.buckets]
     .filter(([, bucket]) => bucket.expires > now)
-    .map(([bucket, { utilization, expires }]) => ({
+    .map(([bucket, { utilization, expires, estimated }]) => ({
       bucket,
       utilization,
       expires,
+      estimated,
     }));
 }
 
@@ -234,6 +244,7 @@ function restore(saved: SavedAccount, now: number): Runtime | null {
     !Array.isArray(entries) ||
     !Number.isSafeInteger(saved.heldUntil) ||
     saved.heldUntil < 0 ||
+    (saved.holdEstimated !== 0 && saved.holdEstimated !== 1) ||
     (saved.cause !== "limit" && saved.cause !== "refused")
   ) {
     return null;
@@ -243,9 +254,13 @@ function restore(saved: SavedAccount, now: number): Runtime | null {
     if (typeof entry !== "object" || entry === null) {
       return null;
     }
-    const { bucket, utilization, expires } = entry as Record<string, unknown>;
+    const { bucket, utilization, expires, estimated } = entry as Record<
+      string,
+      unknown
+    >;
     if (
       typeof bucket !== "string" ||
+      (estimated !== undefined && typeof estimated !== "boolean") ||
       !bucketName.test(bucket) ||
       typeof utilization !== "number" ||
       !Number.isFinite(utilization) ||
@@ -255,12 +270,18 @@ function restore(saved: SavedAccount, now: number): Runtime | null {
       return null;
     }
     if (believable(expires, now)) {
-      buckets.set(bucket, { utilization, expires });
+      // A reading saved without the flag may have a stand-in expiry.
+      buckets.set(bucket, {
+        utilization,
+        expires,
+        estimated: estimated ?? true,
+      });
     }
   }
   return {
     heldAt: 0,
     heldUntil: believable(saved.heldUntil, now) ? saved.heldUntil : 0,
+    holdEstimated: saved.holdEstimated === 1,
     cause: saved.cause,
     buckets,
   };
@@ -291,6 +312,7 @@ export class AccountPool {
           this.restored(name, mark, saved) ?? {
             heldAt: 0,
             heldUntil: 0,
+            holdEstimated: false,
             cause: "limit",
             buckets: new Map(),
           },
@@ -381,16 +403,14 @@ export class AccountPool {
       }
       const utilization = Number(value);
       if (Number.isFinite(utilization)) {
+        const reset = resetTime(
+          headerValue(headers, `anthropic-ratelimit-unified-${bucket}-reset`),
+          now,
+        );
         state.buckets.set(bucket, {
           utilization,
-          expires:
-            resetTime(
-              headerValue(
-                headers,
-                `anthropic-ratelimit-unified-${bucket}-reset`,
-              ),
-              now,
-            ) ?? now + hour,
+          expires: reset ?? now + hour,
+          estimated: reset === null,
         });
       }
     }
@@ -404,14 +424,18 @@ export class AccountPool {
       headerValue(headers, "anthropic-ratelimit-unified-status") === "rejected"
     ) {
       state.heldAt = now;
-      const until =
-        resetTime(
-          headerValue(headers, "anthropic-ratelimit-unified-reset"),
-          now,
-        ) ?? Math.max(state.heldUntil, now + 300_000);
+      const reset = resetTime(
+        headerValue(headers, "anthropic-ratelimit-unified-reset"),
+        now,
+      );
+      const until = reset ?? Math.max(state.heldUntil, now + 300_000);
       if (until !== state.heldUntil) {
         state.cause = "limit";
         state.heldUntil = until;
+        state.holdEstimated = reset === null;
+      } else if (reset !== null) {
+        state.cause = "limit";
+        state.holdEstimated = false;
       }
     } else if (status === 401) {
       // The request's path and headers are the guest's, so a 401 may not cut
@@ -425,6 +449,7 @@ export class AccountPool {
       if (now + 600_000 > state.heldUntil) {
         state.cause = "refused";
         state.heldUntil = now + 600_000;
+        state.holdEstimated = true;
       }
     }
   }
@@ -437,6 +462,7 @@ export class AccountPool {
         held: state.heldUntil > now,
         heldUntil: state.heldUntil > now ? state.heldUntil : null,
         hold: state.heldUntil > now ? state.cause : null,
+        holdEstimated: state.heldUntil > now ? state.holdEstimated : null,
         buckets: unexpired(state, now),
       };
     });
@@ -452,6 +478,7 @@ export class AccountPool {
       name,
       fingerprint: mark,
       heldUntil: state.heldUntil > now ? state.heldUntil : 0,
+      holdEstimated: state.heldUntil > now && state.holdEstimated ? 1 : 0,
       cause: state.cause,
       buckets: JSON.stringify(unexpired(state, now)),
     };
