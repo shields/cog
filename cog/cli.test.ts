@@ -650,7 +650,7 @@ test("help prints the usage to stdout and exits 0", () => {
     assert.match(result.stdout, /cog gateway serve\|health\n/);
     assert.match(
       result.stdout,
-      /cog account add claude NAME \| rm claude NAME \| rename claude OLD NEW \| list \| status/,
+      /cog account add claude\|codex NAME \| rm claude\|codex NAME \| rename claude\|codex OLD NEW \| list \| status/,
     );
     assert.match(result.stdout, /cog-base/);
   }
@@ -690,12 +690,12 @@ test("lifecycle verbs reject invalid arguments before using a VM", () => {
     [["grant"], "usage: cog grant NAME [OWNER/REPO] [--profile read|cog]"],
     [
       ["account"],
-      "usage: cog account add claude NAME | rm claude NAME | rename claude OLD NEW | list | status",
+      "usage: cog account add claude|codex NAME | rm claude|codex NAME | rename claude|codex OLD NEW | list | status",
     ],
     [["account", "add", "claude", "Bad"], /^cog: the account name must be/],
     [
       ["account", "add", "work"],
-      'unknown provider "work"; claude is the only provider',
+      'unknown provider "work"; claude and codex are the providers',
     ],
     [["rm"], "usage: cog rm NAME"],
     [["list", "x"], "usage: cog list"],

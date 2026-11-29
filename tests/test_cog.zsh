@@ -699,7 +699,7 @@ assert_contains "help names --no-codex" "--no-codex" "$OUT"
 assert_contains "help says where Codex keeps its login" 'cli_auth_credentials_store = "file"' "$OUT"
 assert_eq "help does not list claude-token" 0 "$(grep -c 'cog claude-token' <<<"$OUT" || true)"
 assert_contains "help says the VM holds only a placeholder" "holds only a placeholder" "$OUT"
-assert_contains "help lists account" "cog account add claude NAME | rm claude NAME | rename claude OLD NEW | list | status" "$OUT"
+assert_contains "help lists account" "cog account add claude|codex NAME | rm claude|codex NAME | rename claude|codex OLD NEW | list | status" "$OUT"
 assert_contains "help names the Fireworks key file" ".config/secrets/FIREWORKS_API_KEY" "$OUT"
 assert_contains "help describes the Mac gateway" "Credentials" "$OUT"
 run_cog

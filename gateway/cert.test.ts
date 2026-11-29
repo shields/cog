@@ -117,7 +117,7 @@ function assertConsistent(certificates: Certificates): void {
   );
   assert.equal(
     leaf.subjectAltName,
-    "DNS:github.com, DNS:api.github.com, DNS:api.anthropic.com, DNS:api.fireworks.ai",
+    "DNS:github.com, DNS:api.github.com, DNS:api.anthropic.com, DNS:api.fireworks.ai, DNS:chatgpt.com",
   );
   assert.deepEqual(leaf.keyUsage, [serverAuth]);
   assert.equal(leaf.publicKey.asymmetricKeyDetails?.modulusLength, 3072);
@@ -351,6 +351,7 @@ const everyName = [
   "api.github.com",
   "api.anthropic.com",
   "api.fireworks.ai",
+  "chatgpt.com",
 ];
 
 test("a leaf with more than half of its year left is reused", () => {
@@ -380,6 +381,8 @@ for (const names of [
   ["github.com", "api.github.com", "other.example"],
   ["github.com", "api.github.com", "api.anthropic.com"],
   ["github.com", "api.github.com", "api.fireworks.ai"],
+  ["github.com", "api.github.com", "api.anthropic.com", "api.fireworks.ai"],
+  ["github.com", "api.github.com", "chatgpt.com"],
   ["github.com", "api.anthropic.com"],
   ["api.github.com", "api.anthropic.com"],
   ["other.example"],
@@ -424,6 +427,7 @@ test("a leaf that names more than the required hosts is kept as it is", () => {
       "api.github.com",
       "api.anthropic.com",
       "api.fireworks.ai",
+      "chatgpt.com",
       "other.example",
       "extra.example",
     ]);

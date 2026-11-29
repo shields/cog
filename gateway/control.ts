@@ -21,6 +21,7 @@ import path from "node:path";
 import YAML from "yaml";
 import { AppAuth, defaultApiUrl, type DeviceCodePrompt } from "./auth.ts";
 import { ensureCertificates, type Certificates } from "./cert.ts";
+import type { AccountState, Window } from "./codex.ts";
 import { accountName, type AccountSnapshot } from "./pool.ts";
 import { proxyPort, type ProxyStatus } from "./proxy.ts";
 import {
@@ -47,6 +48,7 @@ export interface Locations {
   secrets: string;
   admin: string;
   pool: string;
+  codexPool: string;
   proxy: string;
   proxyCa: string;
 }
@@ -61,6 +63,7 @@ export function locations(env: Env): Locations {
       secrets: path.join(root, "secrets"),
       admin: path.join(root, "state", "admin.sock"),
       pool: path.join(root, "secrets", "claude-pool"),
+      codexPool: path.join(root, "secrets", "codex-pool"),
       proxy: path.join(root, "secrets", "proxy-url"),
       proxyCa: path.join(root, "state", "ca.pem"),
     };
@@ -77,6 +80,7 @@ export function locations(env: Env): Locations {
     secrets,
     admin: path.join(state, "admin.sock"),
     pool: path.join(secrets, "claude-pool"),
+    codexPool: path.join(secrets, "codex-pool"),
     proxy: path.join(secrets, "proxy-url"),
     proxyCa: path.join(state, "ca.pem"),
   };
@@ -176,16 +180,22 @@ const poolAnswerLimit = 1_048_576;
 const fireworksKeyAnswerLimit = 4096;
 const proxyAnswerLimit = 4096;
 const acknowledgementLimit = 4096;
+const adminTimeout = 10_000;
+// A Codex removal or rename is answered after the refreshes that the store
+// queued before it (45 seconds each at most), and a removal then revokes (10
+// seconds at most), so the answer can come long after adminTimeout.
+const queuedAdminTimeout = 180_000;
 
 async function adminRequest(
   socket: string,
   route: string,
   method: string,
   limit: number,
+  timeout = adminTimeout,
 ): Promise<string> {
   return await new Promise<string>((resolve, reject) => {
     const request = http.request(
-      { socketPath: socket, path: route, method, timeout: 10_000 },
+      { socketPath: socket, path: route, method, timeout },
       (response) => {
         const chunks: Buffer[] = [];
         let size = 0;
@@ -396,6 +406,148 @@ function parseProxyStatus(text: string): ProxyStatus {
   return { state, reason: null };
 }
 
+export interface CodexStatus {
+  state: "none" | "usable" | "unusable";
+  reason: string | null;
+  accounts: AccountState[];
+}
+
+export type CodexRemoval =
+  | { result: "unknown" }
+  | { result: "removed"; revoke: "revoked" | "failed" | "not attempted" }
+  | { result: "failed"; message: string };
+
+export type CodexRename =
+  | { result: "renamed" | "unknown" | "exists" | "invalid" }
+  | { result: "failed"; message: string };
+
+function nullableNumber(value: unknown): value is number | null {
+  return value === null || finite(value);
+}
+
+function nullableString(value: unknown): value is string | null {
+  return value === null || typeof value === "string";
+}
+
+function parseWindow(value: unknown): Window | null {
+  if (value === null) {
+    return null;
+  }
+  if (
+    !isRecord(value) ||
+    !finite(value.usedPercent) ||
+    !nullableNumber(value.windowMinutes) ||
+    !nullableNumber(value.resetsAt)
+  ) {
+    throw new Error("the gateway answered with an invalid Codex reading");
+  }
+  return {
+    usedPercent: value.usedPercent,
+    windowMinutes: value.windowMinutes,
+    resetsAt: value.resetsAt,
+  };
+}
+
+function parseCodexAccount(value: unknown): AccountState {
+  if (
+    !isRecord(value) ||
+    typeof value.name !== "string" ||
+    !accountName.test(value.name) ||
+    typeof value.inUse !== "boolean" ||
+    !nullableString(value.unusable) ||
+    !nullableNumber(value.expires) ||
+    !nullableString(value.refreshFailure) ||
+    !nullableString(value.saveFailure) ||
+    !nullableNumber(value.refusedSince) ||
+    !Array.isArray(value.readings)
+  ) {
+    throw new Error("the gateway answered with an invalid Codex account");
+  }
+  return {
+    name: value.name,
+    inUse: value.inUse,
+    unusable: value.unusable,
+    expires: value.expires,
+    refreshFailure: value.refreshFailure,
+    saveFailure: value.saveFailure,
+    refusedSince: value.refusedSince,
+    readings: value.readings.map((reading: unknown) => {
+      if (
+        !isRecord(reading) ||
+        typeof reading.limit !== "string" ||
+        !finite(reading.readAt)
+      ) {
+        throw new Error("the gateway answered with an invalid Codex reading");
+      }
+      return {
+        limit: reading.limit,
+        primary: parseWindow(reading.primary),
+        secondary: parseWindow(reading.secondary),
+        readAt: reading.readAt,
+      };
+    }),
+  };
+}
+
+function parseCodexStatus(text: string): CodexStatus {
+  let raw: unknown;
+  try {
+    raw = JSON.parse(text);
+  } catch {
+    throw new Error("the gateway answered with invalid JSON");
+  }
+  if (
+    !isRecord(raw) ||
+    (raw.state !== "none" &&
+      raw.state !== "usable" &&
+      raw.state !== "unusable") ||
+    !Array.isArray(raw.accounts)
+  ) {
+    throw new Error("the gateway answered with an invalid Codex state");
+  }
+  const { state } = raw;
+  const reason: unknown = raw.reason;
+  const accounts = raw.accounts.map((account: unknown) =>
+    parseCodexAccount(account),
+  );
+  if (state === "unusable") {
+    if (typeof reason !== "string" || reason === "") {
+      throw new Error("the gateway answered with an invalid Codex reason");
+    }
+    return { state, reason, accounts };
+  }
+  if (reason !== null) {
+    throw new Error("the gateway answered with an invalid Codex reason");
+  }
+  return { state, reason: null, accounts };
+}
+
+function parseCodexResult(
+  text: string,
+  results: readonly string[],
+): { result: string; revoke?: unknown; message?: unknown } {
+  let raw: unknown;
+  try {
+    raw = JSON.parse(text);
+  } catch {
+    throw new Error("the gateway answered with invalid JSON");
+  }
+  if (
+    !isRecord(raw) ||
+    typeof raw.result !== "string" ||
+    !(raw.result === "failed" || results.includes(raw.result))
+  ) {
+    throw new Error("the gateway answered with an invalid Codex result");
+  }
+  if (
+    raw.result === "failed" &&
+    (typeof raw.message !== "string" || raw.message === "")
+  ) {
+    throw new Error("the gateway answered with an invalid Codex result");
+  }
+  return raw as { result: string; revoke?: unknown; message?: unknown };
+}
+
 export const socketName = /^github-[0-9a-f-]+\.sock$/;
 
 export type LogRow =
@@ -517,6 +669,56 @@ export class Control {
         proxyAnswerLimit,
       ),
     );
+  }
+
+  async codex(): Promise<CodexStatus> {
+    return parseCodexStatus(
+      await adminRequest(this.location.admin, "/codex", "GET", poolAnswerLimit),
+    );
+  }
+
+  async codexRemove(name: string): Promise<CodexRemoval> {
+    const answer = parseCodexResult(
+      await adminRequest(
+        this.location.admin,
+        `/codex/remove/${name}`,
+        "POST",
+        acknowledgementLimit,
+        queuedAdminTimeout,
+      ),
+      ["unknown", "removed"],
+    );
+    if (answer.result === "removed") {
+      if (
+        answer.revoke !== "revoked" &&
+        answer.revoke !== "failed" &&
+        answer.revoke !== "not attempted"
+      ) {
+        throw new Error("the gateway answered with an invalid Codex result");
+      }
+      return { result: "removed", revoke: answer.revoke };
+    }
+    return answer.result === "failed"
+      ? { result: "failed", message: answer.message as string }
+      : { result: "unknown" };
+  }
+
+  async codexRename(from: string, to: string): Promise<CodexRename> {
+    const answer = parseCodexResult(
+      await adminRequest(
+        this.location.admin,
+        `/codex/rename/${from}/${to}`,
+        "POST",
+        acknowledgementLimit,
+        queuedAdminTimeout,
+      ),
+      ["renamed", "unknown", "exists", "invalid"],
+    );
+    return answer.result === "failed"
+      ? { result: "failed", message: answer.message as string }
+      : {
+          result: answer.result as "renamed" | "unknown" | "exists" | "invalid",
+        };
   }
 
   async sync(): Promise<void> {

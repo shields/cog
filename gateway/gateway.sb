@@ -72,6 +72,15 @@
 (allow file-read*
   (subpath (string-append (param "SECRETS") "/claude-pool")))
 
+;; The Codex logins: one record per account, and the temporary that
+;; gateway/codex.ts writes before it renames the temporary into place. The
+;; directory is listed and fsynced; the CLI makes it. The `.codex-login-*`
+;; directories belong to the CLI alone.
+(allow file-read*
+  (literal (string-append (param "SECRETS") "/codex-pool")))
+(allow file-read* file-write*
+  (regex (string-append "^" (regex-quote (param "SECRETS")) "/codex-pool/[a-z0-9-]+\\.json(\\.[0-9]+\\.[0-9]+\\.tmp)?$")))
+
 ;; The key is read for each request and never written.
 (allow file-read*
   (literal (param "FIREWORKS_KEY")))
@@ -108,9 +117,14 @@
   (global-name "com.apple.SystemConfiguration.DNSConfiguration"))
 
 ;; A version 1 profile leaves some operations allowed under (deny default), and
-;; system.sb allows others. Nothing here needs link or clone, NVRAM, IOKit,
+;; system.sb allows others. Nothing here needs link or clone (but for the rename
+;; of a Codex account, below), NVRAM, IOKit,
 ;; notifications, or any view of other processes except its own.
 (deny file-link file-clone)
+;; A rename of a Codex account links the old record to the new name, which
+;; fails rather than replace one. The check covers both names.
+(allow file-link
+  (regex (string-append "^" (regex-quote (param "SECRETS")) "/codex-pool/[a-z0-9-]+\\.json$")))
 (deny nvram* iokit-get-properties iokit-open-service darwin-notification-post)
 (deny mach-lookup (global-name "com.apple.system.notification_center"))
 ;; Bun does not start without the pidinfo of its own process.

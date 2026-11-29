@@ -33,7 +33,12 @@ import {
 import os from "node:os";
 import path from "node:path";
 import { onTestFinished, test } from "bun:test";
-import type { PoolStatus } from "../gateway/control.ts";
+import type {
+  CodexRemoval,
+  CodexRename,
+  CodexStatus,
+  PoolStatus,
+} from "../gateway/control.ts";
 import { compareCodeUnits } from "../gateway/policy.ts";
 import { loadPool, unconfiguredReason } from "../gateway/pool.ts";
 import {
@@ -77,7 +82,7 @@ function capture(pool = ""): Captured {
     },
     link: (existing, created) => {
       captured.onLink?.();
-      if (pool !== "") {
+      if (pool !== "" && existsSync(pool)) {
         captured.linked.push({
           names: readdirSync(pool).toSorted(compareCodeUnits),
           usable: loadPool(pool).usable,
@@ -104,6 +109,9 @@ interface Options {
   syncFails?: boolean;
   statusFails?: boolean;
   status?: PoolStatus;
+  codex?: CodexStatus | Error;
+  removal?: CodexRemoval | Error;
+  renaming?: CodexRename | Error;
 }
 
 function fixture(options: Options = {}) {
@@ -125,6 +133,7 @@ function fixture(options: Options = {}) {
         secrets: path.join(root, "secrets"),
         admin: path.join(root, "state", "admin.sock"),
         pool,
+        codexPool: path.join(root, "secrets", "codex-pool"),
         proxy: path.join(root, "secrets", "proxy-url"),
         proxyCa: path.join(root, "state", "ca.pem"),
       },
@@ -133,6 +142,31 @@ function fixture(options: Options = {}) {
         return options.syncFails
           ? Promise.reject(new Error("gateway administration failed"))
           : Promise.resolve();
+      },
+      codex: () => {
+        calls.push("codex");
+        const answer = options.codex ?? {
+          state: "none",
+          reason: null,
+          accounts: [],
+        };
+        return answer instanceof Error
+          ? Promise.reject(answer)
+          : Promise.resolve<CodexStatus>(answer);
+      },
+      codexRemove: (name: string) => {
+        calls.push(`remove ${name}`);
+        const answer = options.removal ?? { result: "unknown" };
+        return answer instanceof Error
+          ? Promise.reject(answer)
+          : Promise.resolve<CodexRemoval>(answer);
+      },
+      codexRename: (from: string, to: string) => {
+        calls.push(`rename ${from} ${to}`);
+        const answer = options.renaming ?? { result: "unknown" };
+        return answer instanceof Error
+          ? Promise.reject(answer)
+          : Promise.resolve<CodexRename>(answer);
       },
       pool: () => {
         calls.push("pool");
@@ -261,7 +295,7 @@ test.each(["", "Work", "-a", ".hidden", "a/b", "a b", "a".repeat(33), "a_b"])(
 test.each([
   [
     [],
-    /^usage: cog account add claude NAME \| rm claude NAME \| rename claude OLD NEW \| list \| status$/,
+    /^usage: cog account add claude\|codex NAME \| rm claude\|codex NAME \| rename claude\|codex OLD NEW \| list \| status$/,
   ],
   [["add", "claude"], /^usage: cog account/],
   [["add", "claude", "a", "b"], /^usage: cog account/],
@@ -910,7 +944,7 @@ test("status of a pool that is not configured says how to add an account and suc
   assert.deepEqual(out, [
     "the Claude pool is not configured; add an account with: cog account add claude NAME\n",
   ]);
-  assert.deepEqual(calls, ["pool"]);
+  assert.deepEqual(calls, ["pool", "codex"]);
 });
 
 test("status of a pool that is unusable fails with the reason", async () => {
@@ -938,25 +972,37 @@ test("status fails when the gateway cannot be asked", async () => {
 });
 
 test.each([
-  [["add", "work"], 'unknown provider "work"; claude is the only provider'],
-  [["rm", "alpha"], 'unknown provider "alpha"; claude is the only provider'],
+  [
+    ["add", "work"],
+    'unknown provider "work"; claude and codex are the providers',
+  ],
+  [
+    ["rm", "alpha"],
+    'unknown provider "alpha"; claude and codex are the providers',
+  ],
   [
     ["rename", "alpha", "work"],
-    'unknown provider "alpha"; claude is the only provider',
+    'unknown provider "alpha"; claude and codex are the providers',
   ],
   [
     ["add", "openai", "work"],
-    'unknown provider "openai"; claude is the only provider',
+    'unknown provider "openai"; claude and codex are the providers',
   ],
-  [["rm", "Claude", "alpha"], "unknown provider; claude is the only provider"],
+  [
+    ["rm", "Claude", "alpha"],
+    "unknown provider; claude and codex are the providers",
+  ],
   [
     ["rename", "openai", "alpha", "work"],
-    'unknown provider "openai"; claude is the only provider',
+    'unknown provider "openai"; claude and codex are the providers',
   ],
-  [["add", typed, "work"], "unknown provider; claude is the only provider"],
+  [
+    ["add", typed, "work"],
+    "unknown provider; claude and codex are the providers",
+  ],
   [
     ["rename", typed, "alpha", "work"],
-    "unknown provider; claude is the only provider",
+    "unknown provider; claude and codex are the providers",
   ],
 ] as const)("%j names a provider that is not claude", async (args, message) => {
   const { pool, context, io, calls, prompts } = fixture();
@@ -1380,4 +1426,997 @@ test("rename ends as interrupted over a failure and removes its handlers", async
   assert.deepEqual(readdirSync(pool), ["alpha"]);
   assert.deepEqual(calls, []);
   assert.deepEqual(listeners(), before);
+});
+
+const codexAccessId = "codex-made-up-account-id";
+const codexRefresh = "codex-made-up-refresh-part";
+
+function jwt(claims: Record<string, unknown>): string {
+  const part = (value: unknown): string =>
+    Buffer.from(JSON.stringify(value)).toString("base64url");
+  return `${part({ alg: "none" })}.${part(claims)}.codex-made-up-signature`;
+}
+
+function accessFor(plan: string | null, exp = 4_102_444_800): string {
+  return jwt({
+    exp,
+    ...(plan === null
+      ? {}
+      : { "https://api.openai.com/auth": { chatgpt_plan_type: plan } }),
+  });
+}
+
+interface StubOptions {
+  tokens?: Record<string, unknown>;
+  auth?: string;
+  exit?: number;
+  link?: boolean;
+  wait?: boolean;
+  skip?: boolean;
+}
+
+function stubCodex(root: string, options: StubOptions = {}) {
+  const bin = path.join(root, "bin");
+  mkdirSync(bin, { recursive: true });
+  const seen = path.join(root, "seen.json");
+  const ready = path.join(root, "ready");
+  const tokens = options.tokens ?? {
+    id_token: "codex-made-up-id-part",
+    access_token: accessFor("plus"),
+    refresh_token: codexRefresh,
+    account_id: codexAccessId,
+  };
+  const auth = options.auth ?? JSON.stringify({ tokens });
+  writeFileSync(
+    path.join(bin, "codex"),
+    `#!${process.execPath}
+import { appendFileSync, lstatSync, readFileSync, symlinkSync, writeFileSync } from "node:fs";
+const home = process.env.CODEX_HOME;
+writeFileSync(${JSON.stringify(seen)}, JSON.stringify({
+  argv: process.argv.slice(2),
+  env: Object.keys(process.env).sort(),
+  values: { HOME: process.env.HOME, TERM: process.env.TERM },
+  home,
+  homeMode: lstatSync(home).mode & 0o777,
+  config: readFileSync(home + "/config.toml", "utf8"),
+}));
+if (${String(options.skip === true)}) process.exit(${String(options.exit ?? 0)});
+if (${String(options.link === true)}) {
+  writeFileSync(${JSON.stringify(path.join(root, "elsewhere"))}, ${JSON.stringify(auth)});
+  symlinkSync(${JSON.stringify(path.join(root, "elsewhere"))}, home + "/auth.json");
+} else {
+  writeFileSync(home + "/auth.json", ${JSON.stringify(auth)});
+}
+if (${String(options.wait === true)}) {
+  writeFileSync(${JSON.stringify(ready)}, "");
+  await new Promise((resolve) => setTimeout(resolve, 20000));
+}
+process.exit(${String(options.exit ?? 0)});
+`,
+    { mode: 0o700 },
+  );
+  const previous = process.env.PATH;
+  const term = process.env.TERM;
+  onTestFinished(() => {
+    process.env.PATH = previous;
+    if (term === undefined) {
+      delete process.env.TERM;
+    } else {
+      process.env.TERM = term;
+    }
+  });
+  process.env.PATH = `${bin}:${previous ?? ""}`;
+  process.env.TERM = "xterm-made-up";
+  return {
+    seen: (): {
+      argv: string[];
+      env: string[];
+      values: Record<string, string>;
+      home: string;
+      homeMode: number;
+      config: string;
+    } =>
+      JSON.parse(readFileSync(seen, "utf8")) as ReturnType<
+        ReturnType<typeof stubCodex>["seen"]
+      >,
+    ran: () => existsSync(seen),
+    ready,
+  };
+}
+
+function noCodexSecrets(...shown: string[]): void {
+  const text = shown.join("\n");
+  for (const part of [codexAccessId, codexRefresh, "made-up", "eyJ"]) {
+    assert.ok(!text.includes(part), "a login is shown");
+  }
+}
+
+function usableCodex(count: number): CodexStatus {
+  return {
+    state: "usable",
+    reason: null,
+    accounts: Array.from({ length: count }, (_, index) => ({
+      name: `n${String(index)}`,
+      inUse: index === 0,
+      unusable: null,
+      expires: null,
+      refreshFailure: null,
+      saveFailure: null,
+      refusedSince: null,
+      readings: [],
+    })),
+  };
+}
+
+function loginDirectories(root: string): string[] {
+  const secrets = path.join(root, "secrets");
+  return existsSync(secrets)
+    ? readdirSync(secrets).filter((name) => name.startsWith(".codex-login-"))
+    : [];
+}
+
+test.each(
+  [0o000, 0o022, 0o077].map(
+    (mask) => [mask.toString(8).padStart(3, "0"), mask] as const,
+  ),
+)(
+  "add codex runs codex login in a private directory with exactly four variables and saves a mode 600 record under umask %s",
+  async (_label, mask) => {
+    const { root, context, io, calls } = fixture({ codex: usableCodex(1) });
+    const stub = stubCodex(root);
+    await withUmask(mask, () =>
+      accountCommand(["add", "codex", "work"], context, io),
+    );
+    const seen = stub.seen();
+    assert.deepEqual(seen.argv, ["login"]);
+    assert.deepEqual(seen.env, ["CODEX_HOME", "HOME", "PATH", "TERM"]);
+    assert.equal(seen.values.HOME, root);
+    assert.equal(seen.values.TERM, "xterm-made-up");
+    assert.equal(seen.homeMode, 0o700);
+    assert.equal(path.dirname(seen.home), path.join(root, "secrets"));
+    assert.match(path.basename(seen.home), /^\.codex-login-[0-9a-f]{8}$/);
+    assert.equal(seen.config, 'cli_auth_credentials_store = "file"\n');
+    assert.deepEqual(loginDirectories(root), []);
+    const directory = path.join(root, "secrets", "codex-pool");
+    assert.equal(statSync(directory).mode & 0o777, 0o700);
+    assert.deepEqual(readdirSync(directory), ["work.json"]);
+    const file = path.join(directory, "work.json");
+    assert.equal(statSync(file).mode & 0o777, 0o600);
+    const record = JSON.parse(readFileSync(file, "utf8")) as unknown;
+    assert.deepEqual(record, {
+      version: 1,
+      account_id: codexAccessId,
+      access_token: accessFor("plus"),
+      refresh_token: codexRefresh,
+    });
+    assert.deepEqual(calls, ["sync", "codex"]);
+    assert.equal(io.out.length, 1);
+    assert.match(io.out[0] ?? "", /login for work \(plan plus\) is saved/);
+    assert.match(io.out[0] ?? "", /1 Codex account/);
+    noCodexSecrets(...io.out);
+  },
+);
+
+test("add codex gives the login no extra environment variable of cog's own", async () => {
+  const { root, context, io } = fixture({ codex: usableCodex(1) });
+  const stub = stubCodex(root);
+  const previous = ["CODEX_API_KEY", "HTTPS_PROXY", "CODEX_SQLITE_HOME"].map(
+    (name) => [name, process.env[name]] as const,
+  );
+  for (const [name] of previous) {
+    process.env[name] = "made-up";
+  }
+  onTestFinished(() => {
+    for (const [name, value] of previous) {
+      if (value === undefined) {
+        Reflect.deleteProperty(process.env, name);
+      } else {
+        process.env[name] = value;
+      }
+    }
+  });
+  await accountCommand(["add", "codex", "work"], context, io);
+  assert.deepEqual(stub.seen().env, ["CODEX_HOME", "HOME", "PATH", "TERM"]);
+});
+
+test("add codex keeps the other records and the mode of an acceptable directory", async () => {
+  const { root, context, io } = fixture({ codex: usableCodex(2) });
+  const directory = path.join(root, "secrets", "codex-pool");
+  seed(directory, {});
+  writeFileSync(path.join(directory, "alpha.json"), "{}\n", { mode: 0o600 });
+  stubCodex(root);
+  await accountCommand(["add", "codex", "bravo"], context, io);
+  assert.deepEqual(readdirSync(directory).toSorted(compareCodeUnits), [
+    "alpha.json",
+    "bravo.json",
+  ]);
+  assert.equal(
+    readFileSync(path.join(directory, "alpha.json"), "utf8"),
+    "{}\n",
+  );
+});
+
+test.each(["", "Work", "-a", ".hidden", "a/b", "a_b", "a".repeat(33)])(
+  "add codex refuses the name %j before it runs anything",
+  async (name) => {
+    const { root, context, io } = fixture();
+    const stub = stubCodex(root);
+    assert.match(
+      await failure(accountCommand(["add", "codex", name], context, io)),
+      /account name/,
+    );
+    assert.equal(stub.ran(), false);
+    assert.equal(existsSync(path.join(root, "secrets")), false);
+  },
+);
+
+test("add codex refuses extra words before it runs anything", async () => {
+  const { root, context, io } = fixture();
+  const stub = stubCodex(root);
+  assert.match(
+    await failure(accountCommand(["add", "codex", "a", "b"], context, io)),
+    /^usage: cog account/,
+  );
+  assert.equal(stub.ran(), false);
+});
+
+test("add codex refuses an existing name before it starts a login", async () => {
+  const { root, context, io, calls } = fixture();
+  const directory = path.join(root, "secrets", "codex-pool");
+  seed(directory, {});
+  writeFileSync(path.join(directory, "work.json"), "old\n", { mode: 0o600 });
+  const stub = stubCodex(root);
+  assert.equal(
+    await failure(accountCommand(["add", "codex", "work"], context, io)),
+    "account work already exists; run cog account rm codex work first",
+  );
+  assert.equal(stub.ran(), false);
+  assert.equal(
+    readFileSync(path.join(directory, "work.json"), "utf8"),
+    "old\n",
+  );
+  assert.deepEqual(calls, []);
+  assert.deepEqual(loginDirectories(root), []);
+});
+
+test("add codex does not replace a record that appears during the login", async () => {
+  const { root, context, io, calls } = fixture();
+  const directory = path.join(root, "secrets", "codex-pool");
+  stubCodex(root);
+  io.onLink = () => {
+    writeFileSync(path.join(directory, "work.json"), "new\n", { mode: 0o600 });
+  };
+  assert.equal(
+    await failure(accountCommand(["add", "codex", "work"], context, io)),
+    "account work already exists; run cog account rm codex work first",
+  );
+  assert.equal(
+    readFileSync(path.join(directory, "work.json"), "utf8"),
+    "new\n",
+  );
+  assert.deepEqual(readdirSync(directory), ["work.json"]);
+  assert.deepEqual(calls, []);
+});
+
+test.each([
+  ["a directory that is a link", "link"],
+  ["a directory open to group", "open"],
+])("add codex refuses %s and runs nothing", async (_label, kind) => {
+  const { root, context, io } = fixture();
+  const directory = path.join(root, "secrets", "codex-pool");
+  mkdirSync(path.join(root, "secrets"), { recursive: true });
+  if (kind === "link") {
+    mkdirSync(path.join(root, "elsewhere"));
+    symlinkSync(path.join(root, "elsewhere"), directory);
+  } else {
+    mkdirSync(directory, { mode: 0o755 });
+    chmodSync(directory, 0o755);
+  }
+  const stub = stubCodex(root);
+  assert.match(
+    await failure(accountCommand(["add", "codex", "work"], context, io)),
+    /Codex login (location|directory)/,
+  );
+  assert.equal(stub.ran(), false);
+});
+
+test("add codex says that codex is missing from PATH and creates nothing", async () => {
+  const { root, context, io } = fixture();
+  const previous = process.env.PATH;
+  onTestFinished(() => {
+    process.env.PATH = previous;
+  });
+  mkdirSync(path.join(root, "empty"));
+  process.env.PATH = path.join(root, "empty");
+  assert.equal(
+    await failure(accountCommand(["add", "codex", "work"], context, io)),
+    "codex is not on PATH; install the Codex CLI to add a Codex account",
+  );
+  assert.equal(existsSync(path.join(root, "secrets")), false);
+});
+
+test("add codex reports a failed login with a fixed message, removes the login directory and saves nothing", async () => {
+  const { root, context, io, calls } = fixture();
+  stubCodex(root, { exit: 3 });
+  const message = await failure(
+    accountCommand(["add", "codex", "work"], context, io),
+  );
+  assert.equal(message, "codex login failed with status 3; nothing was saved");
+  assert.deepEqual(loginDirectories(root), []);
+  assert.equal(existsSync(path.join(root, "secrets", "codex-pool")), false);
+  assert.deepEqual(calls, []);
+  noCodexSecrets(message);
+});
+
+test("add codex reports a login that leaves no auth.json", async () => {
+  const { root, context, io } = fixture();
+  stubCodex(root, { skip: true });
+  assert.match(
+    await failure(accountCommand(["add", "codex", "work"], context, io)),
+    /left no auth\.json/,
+  );
+  assert.deepEqual(loginDirectories(root), []);
+  assert.equal(existsSync(path.join(root, "secrets", "codex-pool")), false);
+});
+
+test("add codex never follows a link at auth.json", async () => {
+  const { root, context, io } = fixture();
+  stubCodex(root, { link: true });
+  const message = await failure(
+    accountCommand(["add", "codex", "work"], context, io),
+  );
+  assert.match(message, /cannot read the auth\.json/);
+  assert.deepEqual(loginDirectories(root), []);
+  assert.equal(existsSync(path.join(root, "secrets", "codex-pool")), false);
+  noCodexSecrets(message);
+});
+
+test.each([
+  ["not JSON", { auth: "not json made-up" }, /not JSON/],
+  [
+    "no tokens",
+    { auth: JSON.stringify({ OPENAI_API_KEY: "sk-made-up" }) },
+    /no ChatGPT login/,
+  ],
+  [
+    "no account ID",
+    {
+      tokens: { access_token: accessFor("plus"), refresh_token: codexRefresh },
+    },
+    /no ChatGPT login/,
+  ],
+  [
+    "a refresh token that is not a string",
+    {
+      tokens: {
+        access_token: accessFor("plus"),
+        refresh_token: 1,
+        account_id: "a",
+      },
+    },
+    /no ChatGPT login/,
+  ],
+  [
+    "an account ID that is not visible ASCII",
+    {
+      tokens: {
+        access_token: accessFor("plus"),
+        refresh_token: codexRefresh,
+        account_id: "caf\u{E9}",
+      },
+    },
+    /the account ID/,
+  ],
+  [
+    "an empty access token",
+    {
+      tokens: {
+        access_token: "",
+        refresh_token: codexRefresh,
+        account_id: "a",
+      },
+    },
+    /the access token/,
+  ],
+  [
+    "a refresh token with a space",
+    {
+      tokens: {
+        access_token: accessFor("plus"),
+        refresh_token: "a b",
+        account_id: "a",
+      },
+    },
+    /the refresh token/,
+  ],
+] as const)(
+  "add codex refuses an auth.json with %s and saves nothing",
+  async (_label, stub, rule) => {
+    const { root, context, io } = fixture();
+    stubCodex(root, stub);
+    const message = await failure(
+      accountCommand(["add", "codex", "work"], context, io),
+    );
+    assert.match(message, rule);
+    assert.equal(existsSync(path.join(root, "secrets", "codex-pool")), false);
+    assert.deepEqual(loginDirectories(root), []);
+    noCodexSecrets(message);
+  },
+);
+
+test.each([
+  "team",
+  "business",
+  "enterprise",
+  "edu",
+  "self_serve_business_prolite",
+  "ent26",
+  "sci",
+  "mystery",
+])("add codex refuses the plan %j and saves nothing", async (plan) => {
+  const { root, context, io, calls } = fixture();
+  stubCodex(root, {
+    tokens: {
+      access_token: accessFor(plan),
+      refresh_token: codexRefresh,
+      account_id: codexAccessId,
+    },
+  });
+  const message = await failure(
+    accountCommand(["add", "codex", "work"], context, io),
+  );
+  assert.match(message, /only personal plans/);
+  assert.equal(existsSync(path.join(root, "secrets", "codex-pool")), false);
+  assert.deepEqual(loginDirectories(root), []);
+  assert.deepEqual(calls, []);
+  noCodexSecrets(message);
+});
+
+test.each(["free", "go", "plus", "pro", "prolite", "promax"])(
+  "add codex accepts the personal plan %j",
+  async (plan) => {
+    const { root, context, io } = fixture({ codex: usableCodex(1) });
+    stubCodex(root, {
+      tokens: {
+        access_token: accessFor(plan),
+        refresh_token: codexRefresh,
+        account_id: codexAccessId,
+      },
+    });
+    await accountCommand(["add", "codex", "work"], context, io);
+    assert.match(io.out[0] ?? "", new RegExp(String.raw`plan ${plan}\)`));
+  },
+);
+
+test.each([
+  ["an access token that is not a JWT", "not-a-jwt"],
+  ["a JWT with no plan claim", accessFor(null)],
+])("add codex refuses %s and says why", async (_label, access_token) => {
+  const { root, context, io } = fixture();
+  stubCodex(root, {
+    tokens: { access_token, refresh_token: codexRefresh, account_id: "a" },
+  });
+  assert.match(
+    await failure(accountCommand(["add", "codex", "work"], context, io)),
+    /names no ChatGPT plan/,
+  );
+  assert.equal(existsSync(path.join(root, "secrets", "codex-pool")), false);
+});
+
+test("add codex leaves an existing empty directory in place when the write fails", async () => {
+  const { root, context, io } = fixture();
+  const directory = path.join(root, "secrets", "codex-pool");
+  seed(directory, {});
+  stubCodex(root);
+  io.linkFails = true;
+  const message = await failure(
+    accountCommand(["add", "codex", "work"], context, io),
+  );
+  assert.equal(message, "cannot write account work (ENOSPC)");
+  assert.deepEqual(readdirSync(directory), []);
+  noCodexSecrets(message);
+});
+
+test("add codex removes a directory that it made when the write fails", async () => {
+  const { root, context, io } = fixture();
+  stubCodex(root);
+  io.linkFails = true;
+  await failure(accountCommand(["add", "codex", "work"], context, io));
+  assert.equal(existsSync(path.join(root, "secrets", "codex-pool")), false);
+});
+
+test("add codex names its temporary so that the store skips it, and links rather than renames", async () => {
+  const { root, context, io } = fixture({ codex: usableCodex(1) });
+  const directory = path.join(root, "secrets", "codex-pool");
+  stubCodex(root);
+  let temporary = "";
+  io.afterLink = (existing) => {
+    temporary = path.basename(existing);
+  };
+  await accountCommand(["add", "codex", "work"], context, io);
+  assert.match(temporary, /^\.work\.json\.[0-9a-f]{12}$/);
+  assert.deepEqual(readdirSync(directory), ["work.json"]);
+});
+
+test("add codex removes an old stray temporary and keeps a young one", async () => {
+  const { root, context, io } = fixture({ codex: usableCodex(1) });
+  const directory = path.join(root, "secrets", "codex-pool");
+  seed(directory, {});
+  const old = path.join(directory, ".work.json.0123456789ab");
+  const young = path.join(directory, ".other.json.0123456789ab");
+  writeFileSync(old, "x", { mode: 0o600 });
+  writeFileSync(young, "x", { mode: 0o600 });
+  const past = new Date(Date.now() - 120_000);
+  utimesSync(old, past, past);
+  stubCodex(root);
+  await accountCommand(["add", "codex", "work"], context, io);
+  assert.deepEqual(readdirSync(directory).toSorted(compareCodeUnits), [
+    ".other.json.0123456789ab",
+    "work.json",
+  ]);
+});
+
+test("add codex removes a login directory that a killed add left over an hour ago and keeps a young one", async () => {
+  const { root, context, io } = fixture({ codex: usableCodex(1) });
+  const secrets = path.join(root, "secrets");
+  seed(path.join(secrets, "codex-pool"), {});
+  const old = path.join(secrets, ".codex-login-0123abcd");
+  const young = path.join(secrets, ".codex-login-4567cdef");
+  for (const directory of [old, young]) {
+    mkdirSync(directory, { mode: 0o700 });
+    writeFileSync(path.join(directory, "auth.json"), "{}", { mode: 0o600 });
+  }
+  const past = new Date(Date.now() - 2 * 60 * 60_000);
+  utimesSync(old, past, past);
+  stubCodex(root);
+  await accountCommand(["add", "codex", "work"], context, io);
+  assert.deepEqual(loginDirectories(root), [".codex-login-4567cdef"]);
+});
+
+test("add codex says that the login is saved when the gateway cannot reload", async () => {
+  const { root, context, io } = fixture({ syncFails: true });
+  stubCodex(root);
+  const message = await failure(
+    accountCommand(["add", "codex", "work"], context, io),
+  );
+  assert.match(message, /is saved in .*, but the gateway could not reload it/);
+  assert.ok(existsSync(path.join(root, "secrets", "codex-pool", "work.json")));
+  assert.deepEqual(io.out, []);
+  noCodexSecrets(message);
+});
+
+test("add codex says that the login is saved when the gateway cannot give the state", async () => {
+  const { root, context, io } = fixture({
+    codex: new Error("gateway administration failed"),
+  });
+  stubCodex(root);
+  assert.match(
+    await failure(accountCommand(["add", "codex", "work"], context, io)),
+    /is saved in .*, but the gateway could not reload it: gateway administration failed/,
+  );
+});
+
+test.each([
+  [
+    {
+      state: "unusable",
+      reason: "Codex account bad is not JSON",
+      accounts: [],
+    },
+    /not usable: Codex account bad is not JSON/,
+  ],
+  [{ state: "none", reason: null, accounts: [] }, /not usable: there is none/],
+] as [CodexStatus, RegExp][])(
+  "add codex fails when the gateway then reports %j",
+  async (codex, rule) => {
+    const { root, context, io } = fixture({ codex });
+    stubCodex(root);
+    assert.match(
+      await failure(accountCommand(["add", "codex", "work"], context, io)),
+      rule,
+    );
+    assert.ok(
+      existsSync(path.join(root, "secrets", "codex-pool", "work.json")),
+    );
+  },
+);
+
+test("add codex ends as interrupted on SIGINT during the login, kills codex and removes the login directory", async () => {
+  const { root, context, io, calls } = fixture();
+  const stub = stubCodex(root, { wait: true });
+  const pending = (async (): Promise<unknown> => {
+    try {
+      await accountCommand(["add", "codex", "work"], context, io);
+      return new Error("the command succeeded");
+    } catch (error) {
+      return error;
+    }
+  })();
+  const started = Date.now();
+  while (!existsSync(stub.ready) && Date.now() - started < 10_000) {
+    await new Promise((resolve) => setTimeout(resolve, 10));
+  }
+  assert.ok(existsSync(stub.ready));
+  process.kill(process.pid, "SIGINT");
+  const error: unknown = await pending;
+  assert.ok(error instanceof Interrupted, String(error));
+  assert.equal(error.status, 130);
+  assert.deepEqual(loginDirectories(root), []);
+  assert.equal(existsSync(path.join(root, "secrets", "codex-pool")), false);
+  assert.deepEqual(calls, []);
+  assert.ok(Date.now() - started < 15_000);
+});
+
+for (const [signal, status] of [
+  ["SIGHUP", 129],
+  ["SIGINT", 130],
+  ["SIGTERM", 143],
+] as const) {
+  test(`add codex finishes the write when ${signal} arrives in the middle, then ends as interrupted`, async () => {
+    const { root, context, io, calls } = fixture();
+    stubCodex(root);
+    const before = listeners();
+    const index = held.indexOf(signal);
+    io.onLink = () => {
+      assert.ok(process.listenerCount(signal) > (before[index] ?? 0));
+      process.emit(signal, signal);
+    };
+    assert.equal(
+      await interrupted(accountCommand(["add", "codex", "work"], context, io)),
+      status,
+    );
+    const directory = path.join(root, "secrets", "codex-pool");
+    assert.deepEqual(readdirSync(directory), ["work.json"]);
+    assert.equal(
+      statSync(path.join(directory, "work.json")).mode & 0o777,
+      0o600,
+    );
+    assert.deepEqual(calls, []);
+    assert.deepEqual(listeners(), before);
+  });
+}
+
+test("add codex removes its signal handlers after a success and after a failed write", async () => {
+  const before = listeners();
+  const ok = fixture({ codex: usableCodex(1) });
+  stubCodex(ok.root);
+  await accountCommand(["add", "codex", "work"], ok.context, ok.io);
+  assert.deepEqual(listeners(), before);
+  const bad = fixture();
+  stubCodex(bad.root);
+  bad.io.linkFails = true;
+  await failure(accountCommand(["add", "codex", "work"], bad.context, bad.io));
+  assert.deepEqual(listeners(), before);
+});
+
+test("rm codex asks the gateway and says that the login is revoked", async () => {
+  const { context, io, calls } = fixture({
+    removal: { result: "removed", revoke: "revoked" },
+  });
+  await accountCommand(["rm", "codex", "work"], context, io);
+  assert.deepEqual(calls, ["remove work"]);
+  assert.deepEqual(io.out, [
+    "cog: Codex account work is revoked and removed\n",
+  ]);
+});
+
+test("rm codex of an unusable account says that it was not revoked, and succeeds", async () => {
+  const { context, io } = fixture({
+    removal: { result: "removed", revoke: "not attempted" },
+  });
+  await accountCommand(["rm", "codex", "work"], context, io);
+  assert.match(
+    io.out[0] ?? "",
+    /is removed; its login was not revoked, since the gateway had marked it unusable/,
+  );
+});
+
+test("rm codex whose revoke failed is an error that says the account is removed", async () => {
+  const { context, io } = fixture({
+    removal: { result: "removed", revoke: "failed" },
+  });
+  const message = await failure(
+    accountCommand(["rm", "codex", "work"], context, io),
+  );
+  assert.match(
+    message,
+    /^Codex account work is removed, but the provider did not confirm/,
+  );
+  assert.deepEqual(io.out, []);
+});
+
+test("rm codex of an account that is not there says so", async () => {
+  const { context, io } = fixture({ removal: { result: "unknown" } });
+  assert.equal(
+    await failure(accountCommand(["rm", "codex", "work"], context, io)),
+    "there is no Codex account work",
+  );
+});
+
+test("rm codex shows the gateway's message when the record cannot be removed", async () => {
+  const { context, io } = fixture({
+    removal: {
+      result: "failed",
+      message: "cannot remove Codex account work (EACCES)",
+    },
+  });
+  assert.equal(
+    await failure(accountCommand(["rm", "codex", "work"], context, io)),
+    "cannot remove Codex account work (EACCES)",
+  );
+});
+
+test.each([
+  [
+    "an older gateway",
+    "the running gateway is older than this cog; run ./install.sh in the cog checkout",
+  ],
+  ["no gateway", "connect ENOENT /state/admin.sock"],
+])(
+  "rm codex says what happened with %s and removes no file",
+  async (_label, text) => {
+    const { root, context, io } = fixture({ removal: new Error(text) });
+    const directory = path.join(root, "secrets", "codex-pool");
+    seed(directory, {});
+    writeFileSync(path.join(directory, "work.json"), "x\n", { mode: 0o600 });
+    assert.equal(
+      await failure(accountCommand(["rm", "codex", "work"], context, io)),
+      `cannot ask the gateway to remove Codex account work: ${text}`,
+    );
+    assert.deepEqual(readdirSync(directory), ["work.json"]);
+  },
+);
+
+test.each(["", "Work", "a/b", "..", "a".repeat(33)])(
+  "rm codex refuses the name %j without asking the gateway",
+  async (name) => {
+    const { context, io, calls } = fixture();
+    assert.match(
+      await failure(accountCommand(["rm", "codex", name], context, io)),
+      /account name|usage/,
+    );
+    assert.deepEqual(calls, []);
+  },
+);
+
+test("rename codex asks the gateway and says what it did", async () => {
+  const { context, io, calls } = fixture({ renaming: { result: "renamed" } });
+  await accountCommand(["rename", "codex", "old", "new"], context, io);
+  assert.deepEqual(calls, ["rename old new"]);
+  assert.deepEqual(io.out, ["cog: Codex account old is renamed to new\n"]);
+});
+
+test.each([
+  [{ result: "unknown" }, "there is no Codex account old"],
+  [
+    { result: "exists" },
+    "account new already exists; choose another name, or run cog account rm codex new first",
+  ],
+  [{ result: "invalid" }, "the gateway refused the account names"],
+  [
+    { result: "failed", message: "cannot rename Codex account old (EIO)" },
+    "cannot rename Codex account old (EIO)",
+  ],
+] as const)(
+  "rename codex answered %j fails with the right message",
+  async (renaming, message) => {
+    const { context, io } = fixture({ renaming });
+    assert.equal(
+      await failure(
+        accountCommand(["rename", "codex", "old", "new"], context, io),
+      ),
+      message,
+    );
+    assert.deepEqual(io.out, []);
+  },
+);
+
+test("rename codex says what happened when the gateway cannot be asked", async () => {
+  const { context, io } = fixture({
+    renaming: new Error("gateway administration failed"),
+  });
+  assert.equal(
+    await failure(
+      accountCommand(["rename", "codex", "old", "new"], context, io),
+    ),
+    "cannot ask the gateway to rename Codex account old: gateway administration failed",
+  );
+});
+
+test("rename codex refuses the same name and bad names without asking", async () => {
+  const { context, io, calls } = fixture();
+  assert.match(
+    await failure(accountCommand(["rename", "codex", "a", "a"], context, io)),
+    /same/,
+  );
+  assert.match(
+    await failure(accountCommand(["rename", "codex", "a", "B"], context, io)),
+    /account name/,
+  );
+  assert.match(
+    await failure(accountCommand(["rename", "codex", "a"], context, io)),
+    /^usage/,
+  );
+  assert.deepEqual(calls, []);
+});
+
+test("list prints the Claude names and then the Codex names from the directory only", async () => {
+  const { root, pool, context, io, calls } = fixture();
+  seed(pool, { alpha });
+  const directory = path.join(root, "secrets", "codex-pool");
+  seed(directory, {});
+  for (const name of [
+    "zed.json",
+    "work.json",
+    ".hidden.json.0123456789ab",
+    "x.json.123.456.tmp",
+  ]) {
+    writeFileSync(path.join(directory, name), "not read made-up\n", {
+      mode: 0o600,
+    });
+  }
+  await accountCommand(["list"], context, io);
+  assert.deepEqual(io.out, ["claude alpha\n", "codex work\n", "codex zed\n"]);
+  assert.deepEqual(calls, []);
+});
+
+test("list prints only Codex names when there is no Claude pool, and nothing when there is neither", async () => {
+  const { root, context, io } = fixture();
+  await accountCommand(["list"], context, io);
+  assert.deepEqual(io.out, []);
+  const directory = path.join(root, "secrets", "codex-pool");
+  seed(directory, {});
+  writeFileSync(path.join(directory, "work.json"), "x", { mode: 0o600 });
+  await accountCommand(["list"], context, io);
+  assert.deepEqual(io.out, ["codex work\n"]);
+});
+
+test.each(["notes.txt", "Work.json", "a.json.bak", "dir"])(
+  "list fails on the entry %j that is not an account",
+  async (entry) => {
+    const { root, context, io } = fixture();
+    const directory = path.join(root, "secrets", "codex-pool");
+    seed(directory, {});
+    writeFileSync(path.join(directory, entry), "x", { mode: 0o600 });
+    assert.match(
+      await failure(accountCommand(["list"], context, io)),
+      /holds an entry that is not an account/,
+    );
+  },
+);
+
+test("list fails when the Codex location is a file or a link", async () => {
+  const { root, context, io } = fixture();
+  mkdirSync(path.join(root, "secrets"), { recursive: true });
+  writeFileSync(path.join(root, "secrets", "codex-pool"), "x");
+  assert.match(
+    await failure(accountCommand(["list"], context, io)),
+    /not a real directory/,
+  );
+});
+
+const codexAt = noon + 3_600_000;
+
+test("status prints the Claude lines unchanged and then one line for each Codex account", async () => {
+  const { context, io } = fixture({
+    codex: {
+      state: "usable",
+      reason: null,
+      accounts: [
+        {
+          name: "alpha",
+          inUse: true,
+          unusable: null,
+          expires: codexAt,
+          refreshFailure: null,
+          saveFailure: null,
+          refusedSince: null,
+          readings: [
+            {
+              limit: "premium",
+              primary: {
+                usedPercent: 12.4,
+                windowMinutes: 300,
+                resetsAt: codexAt,
+              },
+              secondary: {
+                usedPercent: 3,
+                windowMinutes: null,
+                resetsAt: null,
+              },
+              readAt: noon,
+            },
+            {
+              limit: "imagegen_premium",
+              primary: null,
+              secondary: {
+                usedPercent: 100,
+                windowMinutes: 10_080,
+                resetsAt: null,
+              },
+              readAt: noon,
+            },
+          ],
+        },
+        {
+          name: "bravo",
+          inUse: false,
+          unusable: null,
+          expires: null,
+          refreshFailure: "the token endpoint answered 503",
+          saveFailure: "disk full",
+          refusedSince: noon,
+          readings: [],
+        },
+        {
+          name: "charlie",
+          inUse: false,
+          unusable: "the refresh token was already used",
+          expires: noon,
+          refreshFailure: null,
+          saveFailure: null,
+          refusedSince: null,
+          readings: [],
+        },
+      ],
+    },
+    status: {
+      state: "usable",
+      reason: null,
+      accounts: [
+        {
+          name: "claude1",
+          held: false,
+          heldUntil: null,
+          hold: null,
+          buckets: [],
+        },
+      ],
+    },
+  });
+  await accountCommand(["status"], context, io);
+  assert.deepEqual(io.out, [
+    "claude claude1; not held; no rate-limit reading\n",
+    "codex alpha; in use; expires 2026-11-24T13:00:00Z; premium primary 12% over 300 min, resets 2026-11-24T13:00:00Z, secondary 3%, read 2026-11-24T12:00:00Z; imagegen_premium secondary 100% over 10080 min, read 2026-11-24T12:00:00Z\n",
+    "codex bravo; not in use; expiry unknown; last refresh failed: the token endpoint answered 503; not saved: disk full; refused since 2026-11-24T12:00:00Z; no rate-limit reading\n",
+    "codex charlie; unusable: the refresh token was already used; expires 2026-11-24T12:00:00Z; no rate-limit reading\n",
+  ]);
+});
+
+test("status with no Claude account and a Codex account prints both", async () => {
+  const { context, io } = fixture({ codex: usableCodex(1) });
+  await accountCommand(["status"], context, io);
+  assert.equal(io.out.length, 2);
+  assert.match(io.out[0] ?? "", /^the Claude pool is not configured/);
+  assert.match(
+    io.out[1] ?? "",
+    /^codex n0; in use; expiry unknown; no rate-limit reading/,
+  );
+});
+
+test("status of Codex accounts that are unusable prints the Claude lines and then fails with the reason", async () => {
+  const { context, io } = fixture({
+    codex: {
+      state: "unusable",
+      reason: "Codex account bad is not JSON",
+      accounts: [],
+    },
+  });
+  assert.equal(
+    await failure(accountCommand(["status"], context, io)),
+    "the Codex accounts are not usable: Codex account bad is not JSON",
+  );
+  assert.equal(io.out.length, 1);
+});
+
+test("status says that an older gateway must be installed again", async () => {
+  const { context, io } = fixture({
+    codex: new Error(
+      "the running gateway is older than this cog; run ./install.sh in the cog checkout",
+    ),
+  });
+  assert.match(
+    await failure(accountCommand(["status"], context, io)),
+    /^cannot read the Codex state from the gateway: the running gateway is older than this cog; run \.\/install\.sh/,
+  );
 });

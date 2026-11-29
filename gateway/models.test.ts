@@ -16,7 +16,11 @@ import assert from "node:assert/strict";
 import { test } from "bun:test";
 import {
   classifyModel,
+  codexError,
+  codexPlaceholderCredential,
+  codexRefusal,
   hasNoBody,
+  isCodexLent,
   isReplayable,
   ModelDenied,
   modelRefusal,
@@ -623,8 +627,10 @@ test("the model hosts are an explicit table that is matched on the exact Host va
         "model.fireworks",
         "key file",
       ],
+      ["chatgpt.com", "https://chatgpt.com", "model.codex", "login"],
     ],
   );
+  assert.equal(modelHostFor("chatgpt.com")?.operation, "model.codex");
   assert.equal(modelHostFor("api.fireworks.ai")?.operation, "model.fireworks");
   assert.equal(modelHostFor("api.anthropic.com")?.operation, "model.claude");
   for (const other of [
@@ -636,6 +642,10 @@ test("the model hosts are an explicit table that is matched on the exact Host va
     "api.fireworks.ai.",
     "fireworks.ai",
     "x.api.fireworks.ai",
+    "chatgpt.com:443",
+    "CHATGPT.COM",
+    "www.chatgpt.com",
+    "chatgpt.com.",
   ]) {
     assert.equal(modelHostFor(other), undefined, String(other));
   }
@@ -711,4 +721,309 @@ test("a key replaces the placeholder in place, and everything else in the list s
     "x-a",
     "2",
   ]);
+});
+
+const codexHost = ["Host", "chatgpt.com"];
+const codexBearer = ["Authorization", `Bearer ${codexPlaceholderCredential}`];
+
+function classifyCodex(
+  method: string,
+  target: string,
+  headers: string[] = [...codexHost],
+): string {
+  try {
+    const result = classifyModel(method, target, headers, false, "login");
+    return result.kind === "forward" ? result.route : result.kind;
+  } catch (error) {
+    assert.ok(error instanceof ModelDenied, String(error));
+    return "refused";
+  }
+}
+
+test("the Codex placeholder is an unsigned token whose only claim is an expiry in 2100", () => {
+  const [header, payload, signature, ...rest] =
+    codexPlaceholderCredential.split(".");
+  assert.deepEqual(rest, []);
+  assert.equal(signature, "cog");
+  const decode = (part: string | undefined = ""): unknown =>
+    JSON.parse(Buffer.from(part, "base64url").toString());
+  assert.deepEqual(decode(header), { alg: "none", typ: "JWT" });
+  assert.deepEqual(decode(payload), { exp: 4_102_444_800 });
+  assert.equal(
+    new Date(4_102_444_800 * 1000).toISOString(),
+    "2100-01-01T00:00:00.000Z",
+  );
+});
+
+test("the Codex login is lent only to the six method and path pairs, compared exactly", () => {
+  const lent: [string, string][] = [
+    ["POST", "/backend-api/codex/responses"],
+    ["GET", "/backend-api/codex/models"],
+    ["POST", "/backend-api/codex/alpha/search"],
+    ["POST", "/backend-api/codex/images/generations"],
+    ["POST", "/backend-api/codex/images/edits"],
+    ["GET", "/backend-api/wham/usage"],
+  ];
+  for (const [method, target] of lent) {
+    assert.equal(isCodexLent(method, target), true, `${method} ${target}`);
+    assert.equal(
+      classifyCodex(method, target, [...codexHost, ...codexBearer]),
+      "placeholder",
+    );
+  }
+  const notLent: [string, string][] = [
+    ["GET", "/backend-api/codex/responses"],
+    ["POST", "/backend-api/codex/models"],
+    ["PUT", "/backend-api/codex/responses"],
+    ["HEAD", "/backend-api/wham/usage"],
+    ["post", "/backend-api/codex/responses"],
+    ["Post", "/backend-api/codex/responses"],
+    ["POST", "/backend-api/codex/responses/"],
+    ["POST", "/backend-api/codex/responses//"],
+    ["POST", "//backend-api/codex/responses"],
+    ["POST", "/backend-api/codex/./responses"],
+    ["POST", "/backend-api/codex/x/../responses"],
+    ["POST", "/backend-api/codex/%2e%2e/codex/responses"],
+    ["POST", "/backend-api/codex/%72esponses"],
+    ["POST", "/backend-api/codex%2fresponses"],
+    ["POST", "/Backend-Api/codex/responses"],
+    ["POST", "/backend-api/codex/Responses"],
+    ["POST", "/backend-api/codex/responses.json"],
+    ["POST", "/backend-api/codex/responses;a=b"],
+    ["POST", "/backend-api/codex/responses#a"],
+    ["POST", "/backend-api/codex/responses\\"],
+    ["POST", "/backend-api/codex"],
+    ["POST", "/backend-api"],
+    ["POST", "/"],
+    ["GET", "/backend-api/wham/usage/"],
+    ["GET", "/backend-api/wham/accounts/check"],
+    ["GET", "/backend-api/wham/usages"],
+    ["POST", "/oauth/token"],
+    ["POST", "/__cog__/pool"],
+  ];
+  for (const [method, target] of notLent) {
+    assert.equal(isCodexLent(method, target), false, `${method} ${target}`);
+    assert.equal(
+      classifyCodex(method, target, [...codexHost, ...codexBearer]),
+      "notLent",
+      `${method} ${target}`,
+    );
+    assert.equal(classifyCodex(method, target), "direct");
+  }
+});
+
+test("the query of a lent request holds plain characters only", () => {
+  const good = [
+    "",
+    "a",
+    "a=b",
+    "a=b&c=d",
+    "client_version=0.172.0",
+    "a=%20b%2F",
+    "a=b+c",
+    "a=~._-",
+    `a=${"x".repeat(5000)}`,
+  ];
+  for (const query of good) {
+    assert.equal(
+      isCodexLent("GET", `/backend-api/wham/usage?${query}`),
+      true,
+      query,
+    );
+  }
+  const bad = [
+    "a=b c",
+    "a=<",
+    "a=>",
+    "a=b/c",
+    "a=b?c",
+    "a=b#c",
+    "a='b'",
+    'a="b"',
+    "a=b;c",
+    "a=b\\c",
+    "a={b}",
+    "a=[b]",
+    "a=b|c",
+    "a=b^c",
+    "a=b`c",
+    "a=\u{FC}",
+    "a=:",
+    "a=@",
+    "a=!",
+    "a=$",
+    "a=*",
+    "a=(",
+    "a=,",
+  ];
+  for (const query of bad) {
+    assert.equal(
+      isCodexLent("GET", `/backend-api/wham/usage?${query}`),
+      false,
+      query,
+    );
+  }
+});
+
+test("the Codex host refuses a header that chooses the account, workspace or region, with or without a credential", () => {
+  for (const name of [
+    "chatgpt-account-id",
+    "ChatGPT-Account-Id",
+    "CHATGPT-ACCOUNT-ID",
+    "x-openai-account-routing-override",
+    "X-OpenAI-Account-Routing-Override",
+    "openai-organization",
+    "OpenAI-Organization",
+    "openai-project",
+    "OpenAI-Project",
+    "x-openai-fedramp",
+    "X-OpenAI-FedRAMP",
+  ]) {
+    for (const credential of [[], codexBearer]) {
+      for (const target of ["/backend-api/codex/responses", "/other"]) {
+        assert.equal(
+          classifyCodex("POST", target, [
+            ...codexHost,
+            ...credential,
+            name,
+            "x",
+          ]),
+          "refused",
+          `${name} ${target}`,
+        );
+      }
+    }
+  }
+  assert.equal(
+    classifyCodex("POST", "/backend-api/codex/responses", [
+      ...codexHost,
+      "openai-beta",
+      "x",
+      "originator",
+      "codex_cli_rs",
+      "x-codex-turn-state",
+      "y",
+    ]),
+    "direct",
+  );
+});
+
+test("the Codex host accepts only its own placeholder and no x-api-key", () => {
+  const target = "/backend-api/codex/responses";
+  const refused: string[][] = [
+    ["Authorization", "Bearer cog"],
+    ["Authorization", codexPlaceholderCredential],
+    ["Authorization", `Bearer ${codexPlaceholderCredential} `],
+    ["Authorization", `Bearer ${codexPlaceholderCredential}x`],
+    ["Authorization", `bearer ${codexPlaceholderCredential}`],
+    ["Authorization", "Bearer real"],
+    ["Authorization", "Basic Zm9vOmJhcg=="],
+    [...codexBearer, ...codexBearer],
+    [...codexBearer, "Authorization", "Bearer real"],
+    [...codexBearer, "x-api-key", "k"],
+    ["x-api-key", "k"],
+  ];
+  for (const headers of refused) {
+    assert.equal(
+      classifyCodex("POST", target, [...codexHost, ...headers]),
+      "refused",
+      headers.join(" "),
+    );
+  }
+  assert.equal(classifyCodex("POST", target, [...codexHost]), "direct");
+});
+
+test("the Codex host is held to the general request rules, and answers its health path itself", () => {
+  const target = "/backend-api/codex/responses";
+  assert.equal(classifyCodex("TRACE", target), "refused");
+  assert.equal(classifyCodex("POST", "http://chatgpt.com/x"), "refused");
+  assert.equal(classifyCodex("POST", "*"), "refused");
+  assert.equal(
+    classifyCodex("POST", target, [...codexHost, ...codexHost]),
+    "refused",
+  );
+  assert.equal(classifyCodex("POST", target, []), "refused");
+  assert.equal(
+    classifyCodex("GET", target, [
+      ...codexHost,
+      "Transfer-Encoding",
+      "chunked",
+    ]),
+    "refused",
+  );
+  assert.equal(
+    classifyCodex("POST", target, [
+      ...codexHost,
+      "Content-Length",
+      "1",
+      "Transfer-Encoding",
+      "chunked",
+    ]),
+    "refused",
+  );
+  assert.equal(
+    classifyCodex("POST", target, [
+      ...codexHost,
+      ...codexBearer,
+      "Connection",
+      "authorization",
+    ]),
+    "refused",
+  );
+  assert.equal(classifyCodex("GET", "/__cog__/health"), "health");
+  assert.equal(classifyCodex("GET", "/__cog__/pool"), "direct");
+});
+
+test("the Codex account header is added right after the replaced Authorization line, and only for a lent request", () => {
+  const incoming = [
+    "Host",
+    "chatgpt.com",
+    "x-a",
+    "1",
+    "aUtHoRiZaTiOn",
+    `Bearer ${codexPlaceholderCredential}`,
+    "x-b",
+    "2",
+    "Connection",
+    "close",
+  ];
+  assert.deepEqual(modelRequestHeaders(incoming, "ACCESS", "ID"), [
+    "Host",
+    "chatgpt.com",
+    "x-a",
+    "1",
+    "aUtHoRiZaTiOn",
+    "Bearer ACCESS",
+    "chatgpt-account-id",
+    "ID",
+    "x-b",
+    "2",
+  ]);
+  assert.deepEqual(modelRequestHeaders(incoming, "ACCESS"), [
+    "Host",
+    "chatgpt.com",
+    "x-a",
+    "1",
+    "aUtHoRiZaTiOn",
+    "Bearer ACCESS",
+    "x-b",
+    "2",
+  ]);
+  assert.deepEqual(modelRequestHeaders(incoming.slice(0, 4), null, "ID"), [
+    "Host",
+    "chatgpt.com",
+    "x-a",
+    "1",
+  ]);
+});
+
+test("a Codex refusal has the provider's error shape, with a message and a type and no code", () => {
+  const refusal = codexRefusal("no way");
+  assert.deepEqual(refusal.headers, { "content-type": "application/json" });
+  assert.deepEqual(JSON.parse(refusal.body), {
+    error: { message: "cog gateway: no way", type: "cog_gateway" },
+  });
+  assert.deepEqual(JSON.parse(codexError("m")), {
+    error: { message: "m", type: "cog_gateway" },
+  });
 });

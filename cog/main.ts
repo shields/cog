@@ -55,8 +55,9 @@ function usage(config: Config, env: Env): string {
                               the daemon that launchd runs and its health check
        cog cloud config|authorize|new|list|show|start|logs|events|grant|revoke|rm
                               administer Cloudflare containers
-       cog account add claude NAME | rm claude NAME | rename claude OLD NEW | list | status
-                              keep Claude accounts in the gateway's pool
+       cog account add claude|codex NAME | rm claude|codex NAME | rename claude|codex OLD NEW | list | status
+                              keep Claude accounts in the gateway's pool and
+                              Codex logins in its store
        cog proxy enable|disable|status|logs [--follow|--all]
                               let Claude Code on this Mac use the pool through the gateway
        cog disable NAME       cut a VM off from the gateway (GitHub and the models) for

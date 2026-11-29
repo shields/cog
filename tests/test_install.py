@@ -586,6 +586,13 @@ GRANTS = [
         ),
     ),
     form("allow", "file-read*", f'(subpath (string-append {SECRETS} "/claude-pool"))'),
+    form("allow", "file-read*", f'(literal (string-append {SECRETS} "/codex-pool"))'),
+    form(
+        "allow",
+        "file-read*",
+        "file-write*",
+        regex(SECRETS, r"/codex-pool/[a-z0-9-]+\\.json(\\.[0-9]+\\.[0-9]+\\.tmp)?$"),
+    ),
     form("allow", "file-read*", '(literal (param "FIREWORKS_KEY"))'),
     form("allow", "file-read*", f'(literal (string-append {SECRETS} "/proxy-url"))'),
     form("allow", "network-bind", "network-inbound", SOCKET, ADMIN),
@@ -600,6 +607,7 @@ GRANTS = [
         '(global-name "com.apple.dnssd.service")',
         '(global-name "com.apple.SystemConfiguration.DNSConfiguration")',
     ),
+    form("allow", "file-link", regex(SECRETS, r"/codex-pool/[a-z0-9-]+\\.json$")),
     form("allow", "process-info-pidinfo", "(target self)"),
 ]
 
@@ -627,6 +635,28 @@ def test_profile_does_not_grant_whole_directories() -> None:
     pool = [rule for rule in rules if "claude-pool" in rule]
     assert len(pool) == 1
     assert pool[0].startswith("(allow file-read* (subpath")
+
+
+def test_profile_links_only_codex_records_and_after_the_general_deny() -> None:
+    rules = profile_rules()
+    links = [index for index, rule in enumerate(rules) if "file-link" in rule]
+    assert [rules[index] for index in links] == [
+        "(deny file-link file-clone)",
+        form(
+            "allow",
+            "file-link",
+            regex(SECRETS, r"/codex-pool/[a-z0-9-]+\\.json$"),
+        ),
+    ]
+    assert links[0] < links[1]
+
+
+def test_profile_grants_codex_pool_by_name_and_never_the_login_directories() -> None:
+    rules = profile_rules()
+    pool = [rule for rule in rules if "codex-pool" in rule]
+    assert len(pool) == 3
+    assert not any("codex-login" in rule for rule in rules)
+    assert not any("subpath" in rule for rule in pool)
 
 
 def test_profile_denies_the_cli_credential_after_the_authorization_records() -> None:

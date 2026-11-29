@@ -64,6 +64,7 @@ import { promisify } from "node:util";
 import { gunzipSync, gzipSync } from "node:zlib";
 import { AppAuth } from "./auth.ts";
 import { ensureCertificates } from "./cert.ts";
+import { codexPlaceholderCredential } from "./models.ts";
 import { Control } from "./control.ts";
 import { compareCodeUnits } from "./policy.ts";
 import { proxyUrl } from "./proxy.ts";
@@ -259,6 +260,10 @@ async function startGateway(
       anthropic?: string;
       fireworks?: string;
       fireworksKeyFile?: string;
+      codex?: string;
+      codexPool?: string;
+      codexTokenEndpoint?: string;
+      codexRevokeEndpoint?: string;
       upstreamIdleTimeout?: number;
     };
   } | null = null,
@@ -390,6 +395,14 @@ async function startGateway(
     ...(models?.fireworksKeyFile === undefined
       ? {}
       : { fireworksKeyFile: models.fireworksKeyFile }),
+    ...(models?.codex === undefined ? {} : { codexUpstream: models.codex }),
+    ...(models?.codexPool === undefined ? {} : { codexPool: models.codexPool }),
+    ...(models?.codexTokenEndpoint === undefined
+      ? {}
+      : { codexTokenEndpoint: models.codexTokenEndpoint }),
+    ...(models?.codexRevokeEndpoint === undefined
+      ? {}
+      : { codexRevokeEndpoint: models.codexRevokeEndpoint }),
     ...(models?.upstreamIdleTimeout === undefined
       ? {}
       : { upstreamIdleTimeout: models.upstreamIdleTimeout }),
@@ -7752,6 +7765,12 @@ test("a model request through the Mac's proxy reaches the stub with a pooled tok
 test.each([
   ["api.fireworks.ai", "POST", "/v1/messages", { authorization: "Bearer cog" }],
   [
+    "chatgpt.com",
+    "POST",
+    "/backend-api/codex/responses",
+    { authorization: `Bearer ${codexPlaceholderCredential}` },
+  ],
+  [
     "github.com",
     "GET",
     "/shields/dotfiles.git/info/refs?service=git-upload-pack",
@@ -8162,6 +8181,7 @@ function stubAdmin(reply: { status?: number; body: string }): Control {
       secrets: path.join(root, "secrets"),
       admin,
       pool: path.join(root, "pool"),
+      codexPool: path.join(root, "codex-pool"),
       proxy: path.join(root, "proxy-url"),
       proxyCa: path.join(root, "ca.pem"),
     },
@@ -8193,6 +8213,7 @@ test("Control.proxy reads what a running gateway answers", async () => {
       secrets: path.join(p.root, "secrets"),
       admin: p.adminSocket,
       pool: path.join(p.root, "claude-pool"),
+      codexPool: path.join(p.root, "codex-pool"),
       proxy: p.proxyFile,
       proxyCa: path.join(p.root, "ca.pem"),
     },
@@ -8261,3 +8282,1053 @@ test.each([
     await assert.rejects(stubAdmin({ body }).proxy(), message);
   },
 );
+
+const codexName = "chatgpt.com";
+const codexSecrets = {
+  access: "cdx-made-up-access",
+  refresh: "cdx-made-up-refresh",
+  accountId: "cdx-made-up-id",
+  renewed: "cdx-made-up-renewed",
+  renewedRefresh: "cdx-made-up-renewed-refresh",
+} as const;
+const codexPlaceholder = `Bearer ${codexPlaceholderCredential}`;
+const codexNotLentMessage =
+  "cog gateway: the Codex login is lent only to the endpoints that Codex uses";
+
+function codexRecord(
+  directory: string,
+  name: string,
+  fields: Record<string, unknown> = {},
+  mode = 0o600,
+): void {
+  mkdirSync(directory, { recursive: true });
+  chmodSync(directory, 0o700);
+  const file = path.join(directory, `${name}.json`);
+  writeFileSync(
+    file,
+    JSON.stringify({
+      version: 1,
+      account_id: codexSecrets.accountId,
+      access_token: codexSecrets.access,
+      refresh_token: codexSecrets.refresh,
+      ...fields,
+    }),
+  );
+  chmodSync(file, mode);
+}
+
+function noCodexSecrets(...shown: unknown[]): void {
+  const text = shown
+    .map((value) => (typeof value === "string" ? value : JSON.stringify(value)))
+    .join("\n");
+  for (const secret of Object.values(codexSecrets)) {
+    assert.ok(!text.includes(secret), "a Codex secret is shown");
+  }
+}
+
+function codexBody(reply: ModelReply): { message: string; type: string } {
+  const body = JSON.parse(reply.body.toString()) as Record<string, unknown>;
+  assert.deepEqual(Object.keys(body), ["error"]);
+  const error = body.error as Record<string, unknown>;
+  assert.deepEqual(Object.keys(error).toSorted(compareCodeUnits), [
+    "message",
+    "type",
+  ]);
+  return error as { message: string; type: string };
+}
+
+function codex(
+  socket: string,
+  method: string,
+  target: string,
+  headers: Record<string, string | string[]> = {},
+  body?: Buffer | string,
+): Promise<ModelReply> {
+  return modelClient(
+    socket,
+    method,
+    target,
+    { host: codexName, ...headers },
+    body,
+  ).response;
+}
+
+interface TokenEndpoint {
+  origin: string;
+  requests: { body: Record<string, unknown>; headers: IncomingHttpHeaders }[];
+  arrived: Promise<undefined>;
+}
+
+async function startTokenEndpoint(
+  status = 200,
+  hold?: Promise<unknown>,
+): Promise<TokenEndpoint> {
+  const requests: TokenEndpoint["requests"] = [];
+  const arrived = signal();
+  const server = createServer((request, response) => {
+    const chunks: Buffer[] = [];
+    request.on("data", (chunk: Buffer) => {
+      chunks.push(chunk);
+    });
+    request.once("end", () => {
+      requests.push({
+        body: JSON.parse(Buffer.concat(chunks).toString()) as Record<
+          string,
+          unknown
+        >,
+        headers: request.headers,
+      });
+      arrived.resolve();
+      const reply = (): void => {
+        response.writeHead(status, { "content-type": "application/json" }).end(
+          JSON.stringify({
+            access_token: codexSecrets.renewed,
+            refresh_token: codexSecrets.renewedRefresh,
+            id_token: "cdx-made-up-id-token",
+            expires_in: 864_000,
+          }),
+        );
+      };
+      if (hold === undefined) {
+        reply();
+      } else {
+        void hold.then(reply);
+      }
+    });
+  });
+  defer(async () => {
+    server.closeAllConnections();
+    await new Promise<void>((resolve) => {
+      server.close(() => {
+        resolve();
+      });
+    });
+  });
+  await new Promise<void>((resolve) => {
+    server.listen(0, "127.0.0.1", resolve);
+  });
+  const address = server.address();
+  assert.ok(address && typeof address !== "string");
+  return {
+    origin: `http://127.0.0.1:${String(address.port)}/`,
+    requests,
+    arrived: arrived.promise,
+  };
+}
+
+async function startCodex(
+  options: {
+    respond?: Parameters<typeof startModelStub>[0];
+    record?: Record<string, unknown> | null;
+    directory?: (directory: string) => void;
+    revokeStatus?: number;
+    hold?: Promise<unknown>;
+  } = {},
+): Promise<
+  Awaited<ReturnType<typeof startGateway>> & {
+    provider: ModelStub;
+    anthropic: ModelStub;
+    endpoint: TokenEndpoint;
+    revoke: TokenEndpoint;
+    codexDirectory: string;
+  }
+> {
+  const provider = await startModelStub(options.respond);
+  const anthropic = await startModelStub();
+  const endpoint = await startTokenEndpoint(200, options.hold);
+  const revoke = await startTokenEndpoint(options.revokeStatus);
+  const directory = path.join(
+    mkdtempSync(path.join(tmpdir(), "cog-codex-pool-")),
+    "codex-pool",
+  );
+  defer(() => {
+    rmSync(path.dirname(directory), { recursive: true, force: true });
+  });
+  if (options.directory !== undefined) {
+    options.directory(directory);
+  } else if (options.record !== null) {
+    codexRecord(directory, "alpha", options.record);
+  }
+  const started = await startGateway({
+    models: {
+      anthropic: anthropic.origin,
+      codex: provider.origin,
+      codexPool: directory,
+      codexTokenEndpoint: endpoint.origin,
+      codexRevokeEndpoint: revoke.origin,
+    },
+  });
+  return {
+    ...started,
+    provider,
+    anthropic,
+    endpoint,
+    revoke,
+    codexDirectory: directory,
+  };
+}
+
+test("the Codex placeholder becomes the login in the Authorization line's place and the account header follows it, and the rest goes as sent", async () => {
+  const { socket, instance, state, provider, anthropic } = await startCodex();
+  const stderr = captureStderr();
+  const audit = recordFinishes(state);
+  const reply = await exchange(
+    socket,
+    codexName,
+    "POST /backend-api/codex/responses?client_version=0.172.0 HTTP/1.1\r\n" +
+      "Host: chatgpt.com\r\n" +
+      "X-Dup: one\r\n" +
+      `aUtHoRiZaTiOn: ${codexPlaceholder}\r\n` +
+      "x-dup: two\r\n" +
+      "Cookie: session=guest\r\n" +
+      "Originator: codex_cli_rs\r\n" +
+      "Connection: close, TE\r\n" +
+      "TE: trailers\r\n" +
+      'Content-Length: 11\r\n\r\n{"a":"%2e"}',
+  );
+  assert.equal(statusOf(reply), 200);
+  assert.equal(anthropic.requests.length, 0);
+  const [seen] = provider.requests;
+  assert.ok(seen);
+  assert.equal(seen.method, "POST");
+  assert.equal(seen.url, "/backend-api/codex/responses?client_version=0.172.0");
+  assert.deepEqual(pairsOf(seen.rawHeaders), [
+    "Host: chatgpt.com",
+    "X-Dup: one",
+    `aUtHoRiZaTiOn: Bearer ${codexSecrets.access}`,
+    `chatgpt-account-id: ${codexSecrets.accountId}`,
+    "x-dup: two",
+    "Cookie: session=guest",
+    "Originator: codex_cli_rs",
+    "Content-Length: 11",
+    "Connection: keep-alive",
+  ]);
+  assert.equal(seen.body.toString(), '{"a":"%2e"}');
+  await within("the audit row", audit.first);
+  const [row, ...others] = state.logs(instance.id);
+  assert.deepEqual(others, []);
+  assert.equal(row?.operation, "model.codex");
+  assert.equal(row.repository, null);
+  assert.equal(row.allowed, true);
+  assert.equal(row.reason, "codex account alpha");
+  assert.equal(row.outcome, "completed");
+  assert.equal(row.upstreamStatus, 200);
+  noCodexSecrets(state.logs(instance.id), stderr, reply);
+  assert.deepEqual(stderr, []);
+});
+
+test.each([
+  ["POST", "/backend-api/codex/responses", "{}"],
+  ["GET", "/backend-api/codex/models?client_version=0.172.0", undefined],
+  ["POST", "/backend-api/codex/alpha/search", "{}"],
+  ["POST", "/backend-api/codex/images/generations", "{}"],
+  ["POST", "/backend-api/codex/images/edits", "{}"],
+  ["GET", "/backend-api/wham/usage", undefined],
+  ["GET", "/backend-api/wham/usage?a=b%20c&d=e+f&g=~._-", undefined],
+  ["GET", "/backend-api/wham/usage?", undefined],
+] as const)(
+  "%s %s is lent the login byte for byte",
+  async (method, target, body) => {
+    const { socket, provider } = await startCodex();
+    const reply = await codex(
+      socket,
+      method,
+      target,
+      { authorization: codexPlaceholder },
+      body,
+    );
+    assert.equal(reply.status, 200);
+    const seen = lastRequest(provider);
+    assert.equal(seen.url, target);
+    assert.equal(seen.headers.authorization, `Bearer ${codexSecrets.access}`);
+    assert.equal(seen.headers["chatgpt-account-id"], codexSecrets.accountId);
+    assert.equal(seen.body.toString(), body ?? "");
+  },
+);
+
+test("a placeholder request for any other method or path is answered 404 by the gateway, not sent, and audited", async () => {
+  const { socket, instance, state, provider } = await startCodex();
+  const stderr = captureStderr();
+  const cases: [string, string][] = [
+    ["GET", "/backend-api/codex/responses"],
+    ["POST", "/backend-api/codex/models"],
+    ["POST", "/backend-api/codex/responses/"],
+    ["POST", "/backend-api/codex/responses/x"],
+    ["POST", "//backend-api/codex/responses"],
+    ["POST", "/backend-api/codex/./responses"],
+    ["POST", "/backend-api/codex/x/../responses"],
+    ["POST", "/backend-api/codex/%72esponses"],
+    ["POST", "/backend-api/codex%2fresponses"],
+    ["POST", "/Backend-Api/codex/responses"],
+    ["POST", "/backend-api/codex/RESPONSES"],
+    ["POST", "/backend-api/codex/responses;x"],
+    ["POST", "/backend-api/codex/responses#x"],
+    ["POST", "/backend-api/codex/responses?a=<"],
+    ["POST", "/backend-api/codex/responses?a=b/c"],
+    ["POST", "/backend-api/codex/responses?a=b?c"],
+    ["GET", "/backend-api/wham/accounts/check"],
+    ["GET", "/backend-api/wham/usage/"],
+    ["POST", "/oauth/token"],
+    ["GET", "/"],
+  ];
+  for (const [method, target] of cases) {
+    const reply = await codex(
+      socket,
+      method,
+      target,
+      { authorization: codexPlaceholder },
+      method === "POST" ? "{}" : undefined,
+    );
+    assert.equal(reply.status, 404, `${method} ${target}`);
+    assert.deepEqual(codexBody(reply), {
+      message: codexNotLentMessage,
+      type: "cog_gateway",
+    });
+  }
+  assert.equal(provider.requests.length, 0);
+  const rows = state.logs(instance.id);
+  assert.equal(rows.length, cases.length);
+  for (const row of rows) {
+    assert.equal(row.operation, "model.codex");
+    assert.equal(row.allowed, false);
+    assert.equal(row.outcome, "denied");
+  }
+  noCodexSecrets(rows, stderr);
+  assert.deepEqual(stderr, []);
+});
+
+test("a lower-case method is not lent the login", async () => {
+  const { socket, provider } = await startCodex();
+  const reply = await exchange(
+    socket,
+    codexName,
+    rawRequest(
+      "post",
+      "/backend-api/codex/responses",
+      codexName,
+      `authorization: ${codexPlaceholder}\r\ncontent-length: 0`,
+    ),
+  );
+  assert.ok(statusOf(reply) === 404 || statusOf(reply) === 400, reply);
+  assert.equal(provider.requests.length, 0);
+});
+
+test("a request with no credential goes to the provider as sent, whatever its path, with or without a login", async () => {
+  for (const record of [{}, null]) {
+    const { socket, instance, state, provider } = await startCodex({ record });
+    const audit = recordFinishes(state);
+    const reply = await codex(socket, "GET", "/backend-api/anything/../x?a=<", {
+      Cookie: "session=guest",
+    });
+    assert.equal(reply.status, 200);
+    const seen = lastRequest(provider);
+    assert.equal(seen.url, "/backend-api/anything/../x?a=<");
+    assert.deepEqual(headerValues(seen.rawHeaders, "authorization"), []);
+    assert.deepEqual(headerValues(seen.rawHeaders, "chatgpt-account-id"), []);
+    await within("the audit row", audit.first);
+    const [row, ...others] = state.logs(instance.id);
+    assert.deepEqual(others, []);
+    assert.equal(row?.operation, "model.codex");
+    assert.equal(row.allowed, true);
+    assert.equal(row.reason, "no credential");
+  }
+});
+
+test.each([
+  "chatgpt-account-id",
+  "ChatGPT-Account-ID",
+  "x-openai-account-routing-override",
+  "OpenAI-Organization",
+  "openai-project",
+  "X-OpenAI-FedRAMP",
+])(
+  "a request that carries %s is refused 403 and not sent, with or without a credential",
+  async (name) => {
+    const { socket, instance, state, provider } = await startCodex();
+    for (const headers of [
+      { [name]: "x", authorization: codexPlaceholder },
+      { [name]: "x" },
+    ]) {
+      const reply = await codex(
+        socket,
+        "POST",
+        "/backend-api/codex/responses",
+        headers,
+        "{}",
+      );
+      assert.equal(reply.status, 403);
+      codexBody(reply);
+    }
+    assert.equal(provider.requests.length, 0);
+    assert.deepEqual(
+      state.logs(instance.id).map((row) => row.allowed),
+      [false, false],
+    );
+  },
+);
+
+test("the Codex host accepts only its own placeholder, and refuses x-api-key", async () => {
+  const { socket, provider } = await startCodex();
+  const cases: Record<string, string>[] = [
+    { authorization: "Bearer cog" },
+    { authorization: codexPlaceholderCredential },
+    { authorization: `Bearer ${codexPlaceholderCredential}x` },
+    { authorization: `bearer ${codexPlaceholderCredential}` },
+    { authorization: "Bearer real-token" },
+    { authorization: codexPlaceholder, "x-api-key": "k" },
+  ];
+  for (const headers of cases) {
+    const reply = await codex(
+      socket,
+      "POST",
+      "/backend-api/codex/responses",
+      headers,
+      "{}",
+    );
+    assert.equal(reply.status, 403, JSON.stringify(headers));
+    codexBody(reply);
+  }
+  assert.equal(provider.requests.length, 0);
+});
+
+test("the Claude and Fireworks hosts do not accept the Codex placeholder, and the Codex host does not accept Bearer cog", async () => {
+  const { socket, provider, anthropic } = await startCodex();
+  assert.equal(
+    (
+      await claude(socket, "POST", "/v1/messages", {
+        authorization: codexPlaceholder,
+      })
+    ).status,
+    403,
+  );
+  assert.equal(
+    (
+      await fireworks(socket, "POST", "/v1/messages", {
+        authorization: codexPlaceholder,
+      })
+    ).status,
+    403,
+  );
+  assert.equal(provider.requests.length, 0);
+  assert.equal(anthropic.requests.length, 0);
+});
+
+test("the Codex health path is answered by the gateway", async () => {
+  const { socket, provider, state, instance } = await startCodex();
+  const reply = await codex(socket, "GET", "/__cog__/health");
+  assert.equal(reply.status, 200);
+  assert.equal(provider.requests.length, 0);
+  assert.equal(state.logs(instance.id)[0]?.operation, "public.read");
+});
+
+async function upgradeAttempt(
+  socket: string,
+  host: string,
+  method: string,
+  target: string,
+  headers: Record<string, string>,
+): Promise<string> {
+  const client = tlsConnect({
+    path: socket,
+    servername: host,
+    rejectUnauthorized: false,
+  });
+  defer(() => {
+    client.destroy();
+  });
+  let received = "";
+  const head = signal();
+  client.on("data", (chunk: Buffer) => {
+    received += chunk.toString();
+    if (received.includes("\r\n\r\n")) {
+      head.resolve();
+    }
+  });
+  client.write(
+    `${method} ${target} HTTP/1.1\r\nhost: ${host}\r\n` +
+      Object.entries(headers)
+        .map(([name, value]) => `${name}: ${value}\r\n`)
+        .join("") +
+      "connection: Upgrade\r\nupgrade: websocket\r\nsec-websocket-version: 13\r\n" +
+      `sec-websocket-key: ${btoa("the sample nonce")}\r\ncontent-length: 0\r\n\r\n`,
+  );
+  await within("the answer's head", head.promise);
+  return received;
+}
+
+test.each([
+  ["GET", "/backend-api/codex/responses", { authorization: codexPlaceholder }],
+  ["GET", "/anything", {}],
+  ["POST", "/backend-api/codex/responses", { authorization: "Bearer cog" }],
+  ["GET", "/backend-api/codex/responses", { "chatgpt-account-id": "x" }],
+] as const)(
+  "an Upgrade request to the Codex host (%s %s) is answered 426 with no body, no audit row and no stderr line",
+  async (method, target, headers) => {
+    const { socket, provider, state, instance } = await startCodex();
+    const stderr = captureStderr();
+    const reply = await upgradeAttempt(
+      socket,
+      codexName,
+      method,
+      target,
+      headers,
+    );
+    assert.match(reply, /^HTTP\/1\.1 426 /);
+    assert.match(reply, /\r\ncontent-length: 0\r\n/i);
+    assert.ok(reply.endsWith("\r\n\r\n"), JSON.stringify(reply));
+    assert.equal(provider.requests.length, 0);
+    assert.deepEqual(state.logs(instance.id), []);
+    assert.deepEqual(stderr, []);
+  },
+);
+
+test("an Upgrade request to the Claude and Fireworks hosts is handled as an ordinary request, with the upgrade headers withheld", async () => {
+  const { socket, provider, anthropic, state, instance } = await startFireworks(
+    keys.one,
+  );
+  for (const [host, stub, expected] of [
+    [claudeName, anthropic, `Bearer ${tokens.alpha}`],
+    [fireworksName, provider, `Bearer ${keys.one}`],
+  ] as const) {
+    const reply = await upgradeAttempt(
+      socket,
+      host,
+      "POST",
+      "/v1/messages",
+      poolHeaders,
+    );
+    assert.match(reply, /^HTTP\/1\.1 200 /);
+    const seen = lastRequest(stub);
+    assert.equal(seen.headers.authorization, expected);
+    assert.equal(seen.headers.upgrade, undefined);
+    assert.deepEqual(headerValues(seen.rawHeaders, "connection"), [
+      "keep-alive",
+    ]);
+    assert.deepEqual(headerValues(seen.rawHeaders, "upgrade"), []);
+  }
+  assert.deepEqual(
+    state
+      .logs(instance.id)
+      .map((row) => row.operation)
+      .toSorted(compareCodeUnits),
+    ["model.claude", "model.fireworks"],
+  );
+});
+
+test("an upstream 401 to a lent request is answered 503 with Retry-After, audited as 401, starts a refresh, and the retry carries the new login", async () => {
+  const { socket, instance, state, provider, endpoint, codexDirectory } =
+    await startCodex({
+      respond: (request, response) => {
+        request.resume();
+        request.once("end", () => {
+          if (
+            request.headers.authorization === `Bearer ${codexSecrets.access}`
+          ) {
+            response
+              .writeHead(401, { "content-type": "application/json" })
+              .end(
+                `{"error":"${codexSecrets.access} ${codexSecrets.refresh}"}`,
+              );
+          } else {
+            response.writeHead(200).end("ok");
+          }
+        });
+      },
+    });
+  const stderr = captureStderr();
+  const audit = recordFinishes(state, 2);
+  const first = await codex(
+    socket,
+    "POST",
+    "/backend-api/codex/responses",
+    { authorization: codexPlaceholder, originator: "codex_cli_rs" },
+    "{}",
+  );
+  assert.equal(first.status, 503);
+  assert.equal(first.headers["retry-after"], "1");
+  assert.equal(first.headers["content-type"], "application/json");
+  const error = codexBody(first);
+  assert.equal(error.type, "cog_gateway");
+  assert.ok(error.message.startsWith("cog gateway: "));
+  noCodexSecrets(first.body.toString(), first.rawHeaders);
+  const second = await codex(
+    socket,
+    "POST",
+    "/backend-api/codex/responses",
+    { authorization: codexPlaceholder },
+    "{}",
+  );
+  assert.equal(second.status, 200);
+  assert.equal(second.body.toString(), "ok");
+  assert.equal(
+    lastRequest(provider).headers.authorization,
+    `Bearer ${codexSecrets.renewed}`,
+  );
+  assert.equal(
+    lastRequest(provider).headers["chatgpt-account-id"],
+    codexSecrets.accountId,
+  );
+  assert.equal(endpoint.requests.length, 1);
+  const [refresh] = endpoint.requests;
+  assert.equal(refresh?.body.grant_type, "refresh_token");
+  assert.equal(refresh.body.refresh_token, codexSecrets.refresh);
+  assert.equal(refresh.body.refresh_reason, "unauthorized_recovery");
+  assert.equal(refresh.headers.originator, "codex_cli_rs");
+  await within("the audit rows", audit.all);
+  assert.deepEqual(
+    audit.calls.map(({ status, outcome }) => ({ status, outcome })),
+    [
+      { status: 401, outcome: "completed" },
+      { status: 200, outcome: "completed" },
+    ],
+  );
+  const saved = JSON.parse(
+    readFileSync(path.join(codexDirectory, "alpha.json"), "utf8"),
+  ) as Record<string, unknown>;
+  assert.equal(saved.access_token, codexSecrets.renewed);
+  noCodexSecrets(state.logs(instance.id), stderr);
+});
+
+function expiringLogin(): string {
+  const claims = Buffer.from(
+    JSON.stringify({ exp: Math.floor(Date.now() / 1000) + 60 }),
+  ).toString("base64url");
+  return `e30.${claims}.cdx-made-up-expiring`;
+}
+
+test("a VM that is disabled while its request waits for a refresh is refused, and the login is not sent", async () => {
+  const hold = signal();
+  const expiring = expiringLogin();
+  const { socket, instance, state, provider, endpoint } = await startCodex({
+    record: { access_token: expiring },
+    hold: hold.promise,
+  });
+  const pending = codex(
+    socket,
+    "POST",
+    "/backend-api/codex/responses",
+    { authorization: codexPlaceholder },
+    "{}",
+  );
+  await within("the refresh request", endpoint.arrived);
+  state.disable("lima:work", "tester");
+  hold.resolve();
+  const reply = await pending;
+  assert.equal(reply.status, 403);
+  assert.equal(
+    codexBody(reply).message,
+    "cog gateway: VM access has been revoked",
+  );
+  assert.equal(provider.requests.length, 0);
+  const [row, ...others] = state.logs(instance.id);
+  assert.deepEqual(others, []);
+  assert.equal(row?.allowed, false);
+  assert.equal(row.reason, "VM access has been revoked");
+  noCodexSecrets(reply.body.toString(), state.logs(instance.id));
+});
+
+test("stop() waits for a refresh that no request is waiting for, so that its tokens are saved", async () => {
+  const hold = signal();
+  const { socket, gateway, endpoint, codexDirectory } = await startCodex({
+    respond: (request, response) => {
+      request.resume();
+      request.once("end", () => {
+        response
+          .writeHead(401, { "content-type": "application/json" })
+          .end("{}");
+      });
+    },
+    hold: hold.promise,
+  });
+  const reply = await codex(
+    socket,
+    "POST",
+    "/backend-api/codex/responses",
+    { authorization: codexPlaceholder },
+    "{}",
+  );
+  assert.equal(reply.status, 503);
+  await within("the refresh request", endpoint.arrived);
+  let stopped = false;
+  const stopping = (async () => {
+    await gateway.stop();
+    stopped = true;
+  })();
+  await new Promise((resolve) => setTimeout(resolve, 100));
+  assert.equal(stopped, false);
+  hold.resolve();
+  await within("stop()", stopping);
+  const record = JSON.parse(
+    readFileSync(path.join(codexDirectory, "alpha.json"), "utf8"),
+  ) as Record<string, unknown>;
+  assert.equal(record.access_token, codexSecrets.renewed);
+  assert.equal(record.refresh_token, codexSecrets.renewedRefresh);
+});
+
+test("no account, an unusable store and an unusable account answer a placeholder request 503 with a fixed message and the shape with no code, while a request with no credential goes through", async () => {
+  const cases: [string, Parameters<typeof startCodex>[0], string][] = [
+    [
+      "no directory",
+      { record: null },
+      "no Codex account is configured on the Mac",
+    ],
+    [
+      "a bad record",
+      {
+        directory: (directory) => {
+          codexRecord(directory, "alpha", {}, 0o644);
+        },
+      },
+      "the Codex accounts are not usable on the Mac",
+    ],
+    [
+      "an unusable account",
+      { record: { unusable: "the refresh token has expired" } },
+      "the Codex account is not usable on the Mac",
+    ],
+  ];
+  for (const [what, options, message] of cases) {
+    const { socket, instance, state, provider } = await startCodex(options);
+    const stderr = captureStderr();
+    const reply = await codex(
+      socket,
+      "POST",
+      "/backend-api/codex/responses",
+      { authorization: codexPlaceholder },
+      "{}",
+    );
+    assert.equal(reply.status, 503, what);
+    assert.deepEqual(codexBody(reply), {
+      message: `cog gateway: ${message}`,
+      type: "cog_gateway",
+    });
+    assert.equal(provider.requests.length, 0, what);
+    const [row] = state.logs(instance.id);
+    assert.equal(row?.operation, "model.codex");
+    assert.equal(row.allowed, false);
+    assert.equal(row.reason, message);
+    const direct = await codex(socket, "GET", "/backend-api/anything");
+    assert.equal(direct.status, 200, what);
+    noCodexSecrets(reply, state.logs(instance.id), stderr);
+    mock.restore();
+  }
+});
+
+test("a gateway with no Codex directory configured answers a placeholder request 503", async () => {
+  const provider = await startModelStub();
+  const { socket } = await startGateway({
+    models: { codex: provider.origin },
+  });
+  const reply = await codex(
+    socket,
+    "POST",
+    "/backend-api/codex/responses",
+    { authorization: codexPlaceholder },
+    "{}",
+  );
+  assert.equal(reply.status, 503);
+  assert.equal(provider.requests.length, 0);
+});
+
+test("a login added to the directory is lent after a sync and not before", async () => {
+  const { socket, gateway, codexDirectory, provider } = await startCodex({
+    record: null,
+  });
+  const lent = (): Promise<ModelReply> =>
+    codex(
+      socket,
+      "POST",
+      "/backend-api/codex/responses",
+      { authorization: codexPlaceholder },
+      "{}",
+    );
+  assert.equal((await lent()).status, 503);
+  codexRecord(codexDirectory, "alpha");
+  assert.equal((await lent()).status, 503);
+  const admin = gateway.options.adminSocket;
+  assert.equal(await requestSync(admin), 200);
+  assert.equal((await lent()).status, 200);
+  assert.equal(provider.requests.length, 1);
+});
+
+test("a Codex response's account headers and cookies pass through untouched", async () => {
+  const { socket } = await startCodex({
+    respond: (request, response) => {
+      request.resume();
+      response.writeHead(200, {
+        "set-cookie": ["a=1", "b=2"],
+        "x-codex-active-limit": "premium",
+        "x-codex-primary-used-percent": "12",
+      });
+      response.end("ok");
+    },
+  });
+  const reply = await codex(socket, "GET", "/backend-api/wham/usage", {
+    authorization: codexPlaceholder,
+  });
+  assert.deepEqual(headerValues(reply.rawHeaders, "set-cookie"), [
+    "a=1",
+    "b=2",
+  ]);
+  assert.equal(reply.headers["x-codex-active-limit"], "premium");
+});
+
+function adminCodex(
+  adminSocket: string,
+  method: string,
+  target: string,
+): Promise<{ status: number; body: string }> {
+  return new Promise((resolve, reject) => {
+    const request = httpRequest(
+      { socketPath: adminSocket, path: target, method, agent: false },
+      (response) => {
+        const chunks: Buffer[] = [];
+        response.on("data", (chunk: Buffer) => {
+          chunks.push(chunk);
+        });
+        response.once("end", () => {
+          resolve({
+            status: response.statusCode ?? 0,
+            body: Buffer.concat(chunks).toString(),
+          });
+        });
+      },
+    );
+    request.once("error", reject);
+    request.end();
+  });
+}
+
+test("GET /codex on the admin socket says none when no store is configured", async () => {
+  const { gateway } = await startGateway({ models: {} });
+  const answer = await adminCodex(gateway.options.adminSocket, "GET", "/codex");
+  assert.equal(answer.status, 200);
+  assert.deepEqual(JSON.parse(answer.body), {
+    state: "none",
+    reason: null,
+    accounts: [],
+  });
+});
+
+test("GET /codex answers the accounts and their readings, and never a token or an account ID", async () => {
+  const { gateway, socket, endpoint } = await startCodex({
+    respond: (request, response) => {
+      request.resume();
+      response.writeHead(200, {
+        "x-codex-active-limit": "premium",
+        "x-codex-primary-used-percent": "12",
+        "x-codex-primary-window-minutes": "300",
+        "x-codex-primary-reset-at": String(Math.floor(Date.now() / 1000) + 600),
+      });
+      response.end("ok");
+    },
+  });
+  const admin = gateway.options.adminSocket;
+  const before = await adminCodex(admin, "GET", "/codex");
+  assert.equal(before.status, 200);
+  assert.deepEqual(JSON.parse(before.body), {
+    state: "usable",
+    reason: null,
+    accounts: [
+      {
+        name: "alpha",
+        inUse: true,
+        unusable: null,
+        expires: null,
+        refreshFailure: null,
+        saveFailure: null,
+        refusedSince: null,
+        readings: [],
+      },
+    ],
+  });
+  assert.equal(
+    (
+      await codex(socket, "GET", "/backend-api/wham/usage", {
+        authorization: codexPlaceholder,
+      })
+    ).status,
+    200,
+  );
+  const after = JSON.parse((await adminCodex(admin, "GET", "/codex")).body) as {
+    accounts: {
+      readings: { limit: string; primary: { usedPercent: number } }[];
+    }[];
+  };
+  const [reading] = after.accounts.flatMap((account) => account.readings);
+  assert.equal(reading?.limit, "premium");
+  assert.equal(reading.primary.usedPercent, 12);
+  noCodexSecrets(before.body, JSON.stringify(after));
+  assert.equal(endpoint.requests.length, 0);
+});
+
+test("GET /codex says unusable with the reason when a record is bad", async () => {
+  const { gateway } = await startCodex({
+    directory: (directory) => {
+      codexRecord(directory, "alpha", {}, 0o644);
+    },
+  });
+  const answer = JSON.parse(
+    (await adminCodex(gateway.options.adminSocket, "GET", "/codex")).body,
+  ) as { state: string; reason: string; accounts: unknown[] };
+  assert.equal(answer.state, "unusable");
+  assert.match(answer.reason, /alpha is accessible to group or other/);
+  noCodexSecrets(answer);
+});
+
+test("POST /codex/remove revokes the refresh token, removes the record and drops the account", async () => {
+  const { gateway, codexDirectory, revoke, socket, provider } =
+    await startCodex();
+  const admin = gateway.options.adminSocket;
+  const answer = await adminCodex(admin, "POST", "/codex/remove/alpha");
+  assert.equal(answer.status, 200);
+  assert.deepEqual(JSON.parse(answer.body), {
+    result: "removed",
+    revoke: "revoked",
+  });
+  assert.equal(revoke.requests.length, 1);
+  assert.equal(revoke.requests[0]?.body.token, codexSecrets.refresh);
+  assert.equal(existsSync(path.join(codexDirectory, "alpha.json")), false);
+  assert.equal(
+    (
+      JSON.parse((await adminCodex(admin, "GET", "/codex")).body) as {
+        accounts: unknown[];
+      }
+    ).accounts.length,
+    0,
+  );
+  const reply = await codex(socket, "GET", "/backend-api/wham/usage", {
+    authorization: codexPlaceholder,
+  });
+  assert.equal(reply.status, 503);
+  assert.equal(provider.requests.length, 0);
+  noCodexSecrets(answer.body);
+  assert.deepEqual(
+    JSON.parse((await adminCodex(admin, "POST", "/codex/remove/alpha")).body),
+    { result: "unknown" },
+  );
+});
+
+test("POST /codex/remove removes the record when the revoke fails and says so", async () => {
+  const { gateway, codexDirectory, revoke } = await startCodex({
+    revokeStatus: 500,
+  });
+  const answer = await adminCodex(
+    gateway.options.adminSocket,
+    "POST",
+    "/codex/remove/alpha",
+  );
+  assert.deepEqual(JSON.parse(answer.body), {
+    result: "removed",
+    revoke: "failed",
+  });
+  assert.equal(revoke.requests.length, 1);
+  assert.equal(existsSync(path.join(codexDirectory, "alpha.json")), false);
+});
+
+test("POST /codex/remove of an unusable account attempts no revoke", async () => {
+  const { gateway, revoke } = await startCodex({
+    record: { unusable: "the refresh token has expired" },
+  });
+  const answer = await adminCodex(
+    gateway.options.adminSocket,
+    "POST",
+    "/codex/remove/alpha",
+  );
+  assert.deepEqual(JSON.parse(answer.body), {
+    result: "removed",
+    revoke: "not attempted",
+  });
+  assert.equal(revoke.requests.length, 0);
+});
+
+test("POST /codex/remove answers failed with the store's message when the record cannot be unlinked", async () => {
+  const { gateway, codexDirectory } = await startCodex();
+  chmodSync(codexDirectory, 0o500);
+  defer(() => {
+    chmodSync(codexDirectory, 0o700);
+  });
+  const answer = await adminCodex(
+    gateway.options.adminSocket,
+    "POST",
+    "/codex/remove/alpha",
+  );
+  assert.equal(answer.status, 200);
+  const parsed = JSON.parse(answer.body) as { result: string; message: string };
+  assert.equal(parsed.result, "failed");
+  assert.match(parsed.message, /^cannot remove Codex account alpha \(/);
+  noCodexSecrets(answer.body);
+});
+
+test("POST /codex/rename moves the account and its file and never replaces one", async () => {
+  const { gateway, codexDirectory } = await startCodex({
+    directory: (directory) => {
+      codexRecord(directory, "alpha");
+      codexRecord(directory, "charlie");
+    },
+  });
+  const admin = gateway.options.adminSocket;
+  const rename = async (from: string, to: string): Promise<unknown> =>
+    JSON.parse(
+      (await adminCodex(admin, "POST", `/codex/rename/${from}/${to}`)).body,
+    );
+  assert.deepEqual(await rename("alpha", "bravo"), { result: "renamed" });
+  assert.deepEqual(readdirSync(codexDirectory).toSorted(compareCodeUnits), [
+    "bravo.json",
+    "charlie.json",
+  ]);
+  assert.deepEqual(await rename("bravo", "charlie"), { result: "exists" });
+  assert.deepEqual(await rename("alpha", "delta"), { result: "unknown" });
+  const names = (
+    JSON.parse((await adminCodex(admin, "GET", "/codex")).body) as {
+      accounts: { name: string }[];
+    }
+  ).accounts.map((account) => account.name);
+  assert.deepEqual(names, ["bravo", "charlie"]);
+});
+
+test.each([
+  ["GET", "/codex/remove/alpha"],
+  ["POST", "/codex"],
+  ["POST", "/codex/"],
+  ["POST", "/codex/remove"],
+  ["POST", "/codex/remove/"],
+  ["POST", "/codex/remove/Alpha"],
+  ["POST", "/codex/remove/alpha/bravo"],
+  ["POST", "/codex/remove/alpha?x=1"],
+  ["POST", "/codex/remove/..%2Falpha"],
+  ["POST", "/codex/rename/alpha"],
+  ["POST", "/codex/rename/alpha/"],
+  ["POST", "/codex/rename/alpha/Bravo"],
+  ["POST", "/codex/rename/alpha/bravo/charlie"],
+  ["POST", `/codex/remove/${"a".repeat(33)}`],
+  ["GET", "/codex/"],
+  ["DELETE", "/codex"],
+])(
+  "the admin socket answers 404 to %s %s and changes nothing",
+  async (method, target) => {
+    const { gateway, codexDirectory } = await startCodex();
+    const answer = await adminCodex(
+      gateway.options.adminSocket,
+      method,
+      target,
+    );
+    assert.equal(answer.status, 404);
+    assert.deepEqual(readdirSync(codexDirectory), ["alpha.json"]);
+  },
+);
+
+test("the admin Codex requests need no store: remove and rename answer unknown", async () => {
+  const { gateway } = await startGateway({ models: {} });
+  const admin = gateway.options.adminSocket;
+  assert.deepEqual(
+    JSON.parse((await adminCodex(admin, "POST", "/codex/remove/alpha")).body),
+    { result: "unknown" },
+  );
+  assert.deepEqual(
+    JSON.parse(
+      (await adminCodex(admin, "POST", "/codex/rename/alpha/bravo")).body,
+    ),
+    { result: "unknown" },
+  );
+});

@@ -16,16 +16,26 @@ import { PolicyError, type Operation } from "./policy.ts";
 
 export const claudeHost = "api.anthropic.com";
 export const fireworksHost = "api.fireworks.ai";
+export const codexHost = "chatgpt.com";
 export const placeholderCredential = "cog";
+// An unsigned token whose only claim is `exp` 4102444800 (2100-01-01), which
+// Codex takes for a login that needs no refresh.
+const tokenPart = (value: object): string =>
+  btoa(JSON.stringify(value)).replace(/=+$/u, "");
+export const codexPlaceholderCredential = `${tokenPart({
+  alg: "none",
+  typ: "JWT",
+})}.${tokenPart({ exp: 4_102_444_800 })}.cog`;
 
 export type ModelRoute = "placeholder" | "direct";
 
 export interface ModelHost {
   readonly host: string;
   readonly upstream: string;
-  readonly upstreamOption: "anthropicUpstream" | "fireworksUpstream";
+  readonly upstreamOption:
+    "anthropicUpstream" | "fireworksUpstream" | "codexUpstream";
   readonly operation: Extract<Operation, `model.${string}`>;
-  readonly credential: "pool" | "key file";
+  readonly credential: "pool" | "key file" | "login";
 }
 
 // Dispatch is on the Host header, and each host's credential is resolved from
@@ -45,6 +55,13 @@ export const modelHosts: readonly ModelHost[] = [
     operation: "model.fireworks",
     credential: "key file",
   },
+  {
+    host: codexHost,
+    upstream: `https://${codexHost}`,
+    upstreamOption: "codexUpstream",
+    operation: "model.codex",
+    credential: "login",
+  },
 ];
 
 export function modelHostFor(host: string | undefined): ModelHost | undefined {
@@ -59,6 +76,7 @@ export type RawHeaders = readonly string[];
 export type ModelClassification =
   | { kind: "health" }
   | { kind: "pool" }
+  | { kind: "notLent" }
   | { kind: "forward"; route: ModelRoute };
 
 export class ModelDenied extends PolicyError {
@@ -66,6 +84,43 @@ export class ModelDenied extends PolicyError {
     super(message);
     this.name = "ModelDenied";
   }
+}
+
+export class ModelNotFound extends PolicyError {
+  constructor(message: string) {
+    super(message);
+    this.name = "ModelNotFound";
+  }
+}
+
+// Exact method and path, never a prefix: the target goes upstream as written,
+// and the provider's edge resolves dot segments and encodings.
+const codexLent = new Set([
+  "POST /backend-api/codex/responses",
+  "GET /backend-api/codex/models",
+  "POST /backend-api/codex/alpha/search",
+  "POST /backend-api/codex/images/generations",
+  "POST /backend-api/codex/images/edits",
+  "GET /backend-api/wham/usage",
+]);
+const codexQuery = /^[A-Za-z0-9._~=&%+-]*$/u;
+
+// These choose the account, workspace or region.
+const codexAccountHeaders = new Set([
+  "chatgpt-account-id",
+  "x-openai-account-routing-override",
+  "openai-organization",
+  "openai-project",
+  "x-openai-fedramp",
+]);
+
+export function isCodexLent(method: string, target: string): boolean {
+  const mark = target.indexOf("?");
+  const path = mark === -1 ? target : target.slice(0, mark);
+  return (
+    codexLent.has(`${method} ${path}`) &&
+    (mark === -1 || codexQuery.test(target.slice(mark + 1)))
+  );
 }
 
 const unsupportedCharacter = /[^!-~]/u;
@@ -163,11 +218,32 @@ function route(pairs: [string, string][]): ModelRoute {
   return "placeholder";
 }
 
+function codexRoute(pairs: [string, string][]): ModelRoute {
+  if (valuesOf(pairs, "x-api-key").length > 0) {
+    deny("this VM may not send its own credential");
+  }
+  if (pairs.some(([name]) => codexAccountHeaders.has(name.toLowerCase()))) {
+    deny("this VM may not choose the account, workspace or region");
+  }
+  const bearers = valuesOf(pairs, "authorization");
+  if (bearers.length === 0) {
+    return "direct";
+  }
+  if (
+    bearers.length !== 1 ||
+    bearers[0] !== `Bearer ${codexPlaceholderCredential}`
+  ) {
+    deny("this VM may send only the placeholder credential");
+  }
+  return "placeholder";
+}
+
 export function classifyModel(
   method: string,
   target: string,
   headers: RawHeaders,
   poolHost = false,
+  credential: ModelHost["credential"] = poolHost ? "pool" : "key file",
 ): ModelClassification {
   const pairs = entries(headers);
   checkRequest(target, pairs);
@@ -188,12 +264,19 @@ export function classifyModel(
   if (poolHost && method === "GET" && target === "/__cog__/pool") {
     return { kind: "pool" };
   }
+  if (credential === "login") {
+    const chosen = codexRoute(pairs);
+    return chosen === "placeholder" && !isCodexLent(method, target)
+      ? { kind: "notLent" }
+      : { kind: "forward", route: chosen };
+  }
   return { kind: "forward", route: route(pairs) };
 }
 
 export function modelRequestHeaders(
   incoming: RawHeaders,
   token: string | null,
+  accountId: string | null = null,
 ): string[] {
   const kept: string[] = [];
   for (const [name, value] of entries(incoming)) {
@@ -201,10 +284,11 @@ export function modelRequestHeaders(
     if (withheldRequestHeaders.has(lowered)) {
       continue;
     }
-    kept.push(
-      name,
-      token !== null && lowered === "authorization" ? `Bearer ${token}` : value,
-    );
+    const lent = token !== null && lowered === "authorization";
+    kept.push(name, lent ? `Bearer ${token}` : value);
+    if (lent && accountId !== null) {
+      kept.push("chatgpt-account-id", accountId);
+    }
   }
   return kept;
 }
@@ -283,4 +367,20 @@ export function modelRefusal(
       request_id: requestId,
     }),
   };
+}
+
+// The client shows `error.message`, and a `code` on a 503 would change its
+// error class, so the body has none.
+export function codexRefusal(reason: string): {
+  headers: Record<string, string>;
+  body: string;
+} {
+  return {
+    headers: { "content-type": "application/json" },
+    body: codexError(`cog gateway: ${reason}`),
+  };
+}
+
+export function codexError(message: string): string {
+  return JSON.stringify({ error: { message, type: "cog_gateway" } });
 }

@@ -13,18 +13,12 @@
 // limitations under the License.
 
 import {
-  type BigIntStats,
-  chmodSync,
   closeSync,
   fchmodSync,
   fsyncSync,
   linkSync,
-  lstatSync,
-  mkdirSync,
   openSync,
-  readdirSync,
   rmdirSync,
-  type Stats,
   unlinkSync,
 } from "node:fs";
 import { randomBytes } from "node:crypto";
@@ -38,13 +32,30 @@ import {
   unconfiguredReason,
   type AccountSnapshot,
 } from "../../gateway/pool.ts";
-import { CogError, Interrupted } from "../errors.ts";
+import { CogError } from "../errors.ts";
+import {
+  attempt,
+  code,
+  createDirectory,
+  holdingSignals,
+  lstatOrNull,
+  removeStrayTemporaries,
+} from "./account-files.ts";
 import { say, writeAll } from "../output.ts";
+import {
+  addCodex,
+  codexNames,
+  codexStatusLines,
+  removeCodex,
+  renameCodex,
+  type CodexGateway,
+} from "./codex-account.ts";
 import { toBytes } from "../secrets.ts";
 import type { Context } from "./context.ts";
 
 export type AccountContext = Pick<Context, "config" | "prompt"> & {
-  readonly gateway: () => Pick<Control, "location" | "sync" | "pool">;
+  readonly gateway: () => Pick<Control, "location" | "sync" | "pool"> &
+    CodexGateway;
 };
 
 export interface AccountIo {
@@ -56,34 +67,30 @@ export interface AccountIo {
 const realIo: AccountIo = { say, link: linkSync, close: closeSync };
 
 const usage =
-  "usage: cog account add claude NAME | rm claude NAME | rename claude OLD NEW | list | status";
+  "usage: cog account add claude|codex NAME | rm claude|codex NAME | rename claude|codex OLD NEW | list | status";
 
 const provider = "claude";
 
-function withProvider(args: string[]): string[] {
+const providers = "claude and codex are the providers";
+
+function withProvider(args: string[]): {
+  provider: "claude" | "codex";
+  rest: string[];
+} {
   const [word, ...rest] = args;
   if (word === undefined) {
     throw new CogError(usage);
   }
-  if (word !== provider) {
+  if (word !== "claude" && word !== "codex") {
     // A word that no account name can be may be a token typed where the
     // provider goes, so it is not echoed.
     throw new CogError(
       accountName.test(word)
-        ? `unknown provider ${JSON.stringify(word)}; ${provider} is the only provider`
-        : `unknown provider; ${provider} is the only provider`,
+        ? `unknown provider ${JSON.stringify(word)}; ${providers}`
+        : `unknown provider; ${providers}`,
     );
   }
-  return rest;
-}
-
-function code(error: unknown): string {
-  return typeof error === "object" &&
-    error !== null &&
-    "code" in error &&
-    typeof error.code === "string"
-    ? error.code
-    : "unknown error";
+  return { provider: word, rest };
 }
 
 function validAccount(name: string | undefined, rest: string[]): string {
@@ -117,19 +124,6 @@ function existingEntry(name: string | undefined, rest: string[]): string {
   return name;
 }
 
-function lstatOrNull(file: string, bigint: true): BigIntStats | null;
-function lstatOrNull(file: string): Stats | null;
-function lstatOrNull(file: string, bigint = false): Stats | BigIntStats | null {
-  try {
-    return lstatSync(file, { bigint });
-  } catch (error) {
-    if (code(error) === "ENOENT") {
-      return null;
-    }
-    throw new CogError(`cannot inspect ${file} (${code(error)})`);
-  }
-}
-
 function exists(name: string): CogError {
   return new CogError(
     `account ${name} already exists; run cog account rm ${provider} ${name} first`,
@@ -158,106 +152,6 @@ function directoryIsMissing(directory: string): boolean {
     throw new CogError(`${problem}; nothing was changed`);
   }
   return false;
-}
-
-function createDirectory(directory: string): void {
-  try {
-    mkdirSync(directory, { recursive: true, mode: 0o700 });
-    chmodSync(directory, 0o700);
-  } catch (error) {
-    throw new CogError(
-      `cannot create ${directory} (${code(error)}); nothing was changed`,
-    );
-  }
-}
-
-function attempt(cleanup: () => void): void {
-  try {
-    cleanup();
-  } catch {
-    // The write failed first, and its error is the one that is reported.
-  }
-}
-
-const heldSignals = { SIGHUP: 129, SIGINT: 130, SIGTERM: 143 } as const;
-
-// The work is synchronous, so a signal handler cannot run inside it; the
-// handlers keep the default action from killing the process between its first
-// and its last step (a temporary's creation and its unlink, or a rename's link
-// and its unlink), and the signal takes effect afterwards. A signal that
-// arrives during the work is dispatched on a later turn of the event loop, so
-// the handlers stay until one has passed.
-async function holdingSignals(work: () => void): Promise<void> {
-  const received: { status: number | null } = { status: null };
-  const handlers = new Map<string, () => void>();
-  for (const [name, status] of Object.entries(heldSignals)) {
-    const handler = (): void => {
-      received.status ??= status;
-    };
-    handlers.set(name, handler);
-    process.on(name, handler);
-  }
-  let failure: { error: unknown } | undefined;
-  try {
-    try {
-      work();
-    } catch (error) {
-      failure = { error };
-    }
-    await new Promise<void>((resolve) => setTimeout(resolve, 20));
-  } finally {
-    for (const [name, handler] of handlers) {
-      process.off(name, handler);
-    }
-  }
-  if (received.status !== null) {
-    throw new Interrupted(received.status);
-  }
-  if (failure !== undefined) {
-    throw failure.error;
-  }
-}
-
-const strayTemporary = /^\.[a-z0-9-]+\.[0-9a-f]{12}$/;
-const strayAgeMs = 60_000;
-
-// A SIGKILL or a power loss can leave a temporary that holds a token. One
-// younger than a minute may belong to an add in progress. The entry that rm was
-// asked for is left to rm, which reports its removal.
-function removeStrayTemporaries(directory: string, keep = ""): void {
-  let names: string[];
-  try {
-    names = readdirSync(directory);
-  } catch (error) {
-    if (code(error) === "ENOENT") {
-      return;
-    }
-    throw new CogError(`cannot read ${directory} (${code(error)})`);
-  }
-  const now = Date.now();
-  for (const name of names) {
-    if (name === keep || !strayTemporary.test(name)) {
-      continue;
-    }
-    const file = path.join(directory, name);
-    const status = lstatOrNull(file);
-    if (
-      status === null ||
-      !status.isFile() ||
-      now - status.mtimeMs < strayAgeMs
-    ) {
-      continue;
-    }
-    try {
-      unlinkSync(file);
-    } catch (error) {
-      if (code(error) !== "ENOENT") {
-        throw new CogError(
-          `cannot remove the stray temporary file ${file} (${code(error)})`,
-        );
-      }
-    }
-  }
 }
 
 // The entry appears complete and with mode 600, or not at all. The temporary
@@ -352,8 +246,13 @@ async function add(
   context: AccountContext,
   io: AccountIo,
 ): Promise<void> {
-  const [first, ...rest] = withProvider(args);
+  const { provider: word, rest: operands } = withProvider(args);
+  const [first, ...rest] = operands;
   const name = validAccount(first, rest);
+  if (word === "codex") {
+    await addCodex(name, context, io);
+    return;
+  }
   const directory = context.gateway().location.pool;
   const missing = directoryIsMissing(directory);
   if (!missing) {
@@ -396,7 +295,12 @@ async function remove(
   context: AccountContext,
   io: AccountIo,
 ): Promise<void> {
-  const [first, ...rest] = withProvider(args);
+  const { provider: word, rest: operands } = withProvider(args);
+  const [first, ...rest] = operands;
+  if (word === "codex") {
+    await removeCodex(validAccount(first, rest), context, io);
+    return;
+  }
   const name = existingEntry(first, rest);
   const directory = context.gateway().location.pool;
   const entry = path.join(directory, name);
@@ -428,7 +332,8 @@ async function rename(
   context: AccountContext,
   io: AccountIo,
 ): Promise<void> {
-  const [from, to, ...rest] = withProvider(args);
+  const { provider: word, rest: operands } = withProvider(args);
+  const [from, to, ...rest] = operands;
   if (from === undefined || to === undefined || rest.length > 0) {
     throw new CogError(usage);
   }
@@ -436,6 +341,10 @@ async function rename(
   const newName = validAccount(to, []);
   if (oldName === newName) {
     throw new CogError("the old and the new name are the same");
+  }
+  if (word === "codex") {
+    await renameCodex(oldName, newName, context, io);
+    return;
   }
   const directory = context.gateway().location.pool;
   if (directoryIsMissing(directory)) {
@@ -523,10 +432,11 @@ function list(args: string[], context: AccountContext, io: AccountIo): void {
     for (const { name } of loaded.accounts) {
       io.say(`${provider} ${name}`);
     }
-    return;
-  }
-  if (loaded.reason !== unconfiguredReason) {
+  } else if (loaded.reason !== unconfiguredReason) {
     throw new CogError(loaded.reason);
+  }
+  for (const name of codexNames(context.gateway().location.codexPool)) {
+    io.say(`codex ${name}`);
   }
 }
 
@@ -574,15 +484,16 @@ async function status(
     io.say(
       `${unconfiguredReason}; add an account with: cog account add claude NAME`,
     );
-    return;
-  }
-  if (answer.state === "unusable") {
+  } else if (answer.state === "unusable") {
     throw new CogError(
       `the Claude pool is not usable: ${answer.reason ?? "unknown reason"}`,
     );
   }
   for (const account of answer.accounts) {
     io.say(describeAccount(account));
+  }
+  for (const line of await codexStatusLines(context)) {
+    io.say(line);
   }
 }
 

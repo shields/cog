@@ -149,11 +149,12 @@
   backpressure; at the first write that has to wait, the upload is cut off, and
   the audit row still says `completed`.
   `GET /__cog__/pool` (exact target, `api.anthropic.com` only, answered in
-  `Gateway.respondPool` after the revoked check) is the one request that the
-  server answers with no audit row and no stderr line, since a status line asks
-  every half minute for every session: `{state, now, current, accounts}` from
-  `AccountPool.choose(instance, now)` and `snapshot(now)`, or `unusable` with no
-  reason when `this.pool` is null. Other methods and a query string go
+  `Gateway.respondPool` after the revoked check) is, but for the 426 that
+  `chatgpt.com` answers to an `Upgrade` request (below), the one request that
+  the server answers with no audit row and no stderr line, since a status line
+  asks every half minute for every session: `{state, now, current, accounts}`
+  from `AccountPool.choose(instance, now)` and `snapshot(now)`, or `unusable`
+  with no reason when `this.pool` is null. Other methods and a query string go
   upstream as for the health path. The Fireworks host sends this path upstream
   too, though it answers the health path itself.
   The same server answers `api.anthropic.com` and `api.fireworks.ai`, the
@@ -163,9 +164,10 @@
   health probe) maps `api.anthropic.com` for `claude`, unless
   `--no-claude`, and `api.fireworks.ai` for `fireworks`, when the Mac
   has a Fireworks key file. The Cloudflare image runs neither script.
-  `gateway/models.ts` (pure) has no allow or deny list of paths: the relay lends
-  the host's credential for any path, which a guest that held a token of its own
-  could also use, and a list would break when a provider adds an endpoint. It
+  `gateway/models.ts` (pure) has no allow or deny list of paths for the Claude
+  and Fireworks hosts: the relay lends the host's credential for any path, which
+  a guest that held a token of its own could also use, and a list would break
+  when a provider adds an endpoint (the Codex host has one, below). It
   refuses a target that is not origin-form printable ASCII, a duplicate Host,
   ambiguous framing, TRACE, a chunked body on a method that the runtime's client
   sends unframed (GET, HEAD, DELETE, OPTIONS, CONNECT), a `Connection` header
@@ -173,12 +175,12 @@
   than `Bearer cog`. A request with no `Authorization` goes straight to
   Anthropic with the client's headers, less the hop-by-hop ones and `Expect`.
   `Bearer cog` is pooled: the gateway replaces that header's value in place
-  with a token. It adds no header except `Content-Length: 0` on a body-less
-  request that would otherwise go out chunked, and the runtime's client adds
-  `Connection: keep-alive`. The target is sent as written and bodies are
-  streamed unparsed. An upload that the upstream stops reading for 60 seconds
-  fails, since Bun reports neither that stall nor a guest that leaves during
-  it. `gateway/pool.ts` reads `claude-pool/` in the secrets
+  with a token. For these two hosts it adds no header except `Content-Length: 0`
+  on a body-less request that would otherwise go out chunked, and the runtime's
+  client adds `Connection: keep-alive`. The target is sent as written and bodies
+  are streamed unparsed. An upload that the upstream stops reading for 60
+  seconds fails, since Bun reports neither that stall nor a guest that leaves
+  during it. `gateway/pool.ts` reads `claude-pool/` in the secrets
   directory, one file per account, at start and on `/sync`, which `register`,
   `disable` and `cog new`'s pool check request; a missing or empty directory
   means no pool, one bad entry disables the pool, and either way a `Bearer cog`
@@ -243,11 +245,14 @@
   and a 404 (an older daemon) says to run `./install.sh`. `adminRequest` rejects
   an answer over its size limit rather than parsing a truncated one.
   `cog/commands/account.ts` holds `cog account`, whose `add`, `rm` and `rename`
-  take the provider word `claude` (the only one; any other word is a `CogError`
+  take the provider word `claude` or `codex` (any other word is a `CogError`
   that quotes the word only when an account may have that name, so that a token
-  typed there is not echoed) and change that directory and ask the daemon to
-  reload (`rm` takes any plain file name there, so a stray entry that disables
-  the pool can be removed). `rename OLD NEW` never opens the token file: under
+  typed there is not echoed). For `claude` they change that directory and ask
+  the daemon to reload (`rm` takes any plain file name there, so a stray entry
+  that disables the pool can be removed). The helpers that both providers use
+  (`holdingSignals`, `removeStrayTemporaries`, directory creation) are in
+  `cog/commands/account-files.ts`, and `cog/commands/codex-account.ts` holds the
+  `codex` side (below). `rename OLD NEW` never opens the token file: under
   `holdingSignals` it `linkSync`s OLD to NEW, which fails with EEXIST rather
   than replace an entry, and unlinks OLD. The loader accepts the two names in
   between as two accounts with one token, and a reload happens only on request,
@@ -258,6 +263,107 @@
   that arrives meanwhile ends the command as it does for `add`: after the work,
   with no reload, and over a failed unlink, whose message is then not shown.
   `list` prints `claude NAME` and `status` prefixes each line with `claude`.
+  `chatgpt.com` is the third model host (`codexHost`, operation `model.codex`,
+  credential `login`), the fifth name on the leaf; `ensureCertificates` reissues
+  a leaf that lacks a name under the same CA. Guests are not wired to it yet:
+  `cog new`, `guest/` and `cloudflare/` do not map it, and no guest was ever
+  tried against it, so milestone 3 will find what the tests cannot. That keeps
+  no VM out: the per-VM listener picks the host by the `Host` header alone and
+  the leaf names `chatgpt.com`, so a program in any enabled VM that connects to
+  the relay on `127.0.0.1:443` with that `Host` (`curl --resolve` needs no
+  `/etc/hosts` edit) is lent the login as soon as an account exists. The general
+  request rules of the other model hosts apply, but `Bearer cog` is not the
+  placeholder here: it is `codexPlaceholderCredential` (an unsigned JWT whose
+  only claim is `exp` 4102444800, so that Codex does not refresh it), and any
+  other `Authorization` is 403. `chatgpt-account-id`,
+  `x-openai-account-routing-override`, `openai-organization`, `openai-project`
+  and `x-openai-fedramp` are refused 403 with or without a credential. A
+  placeholder request is lent the login only for six exact method and path pairs
+  (`isCodexLent`, compared as written up to the first `?`, no normalising, query
+  limited to `[A-Za-z0-9._~=&%+-]`); any other is `ModelNotFound`, which goes
+  through the denial path (404, audit row `denied`, never sent), and
+  `classifyModel` returns `notLent`. `modelRequestHeaders` puts
+  `chatgpt-account-id` right after the replaced `Authorization`. A request with
+  an `Upgrade` header is answered 426 with `Content-Length: 0` in `handle()`
+  after the `mac` refusal and before audit or revocation checks, with no row and
+  no stderr line; the server has no `upgrade` listener, since Bun hands such a
+  request to the ordinary handler, which is what the Claude and Fireworks hosts
+  still do with it (a test pins that). Refusals on this host are `codexRefusal`
+  bodies, `{"error":{"message","type":"cog_gateway"}}` with no `code`, because a
+  `code` such as `server_is_overloaded` on a 503 changes the client's error
+  class. `relay`'s `replace` hook calls `codex.report` for every response to a
+  lent request and, for a 401, answers 503 with `Retry-After: 1` and drops the
+  upstream body (the audit row keeps 401 and `completed`). A lend can wait for a
+  refresh of up to 45 seconds, so the revoked check runs again after it, and
+  `shutdown()` waits for `codex.settled()` inside launchd's 60 seconds.
+  `Gateway` takes `codexPool`, which `cog gateway serve` passes from
+  `Locations.codexPool`; `codexUpstream`, `codexTokenEndpoint` and
+  `codexRevokeEndpoint` are the test seams.
+  `gateway/codex.ts` is the store (`CodexStore`) of `SECRETS/codex-pool/`, one
+  `NAME.json` per account (`version` 1, `account_id`, `access_token`,
+  `refresh_token`, and `unusable` when marked), names as for the Claude pool.
+  The directory must be a real directory closed to group and other; a record
+  that is open to them, not a regular file, not valid JSON or missing a field,
+  or any non-dot entry that is not `NAME.json` or a leftover
+  `NAME.json.PID.MS.tmp`, makes the store unusable, with one stderr line per
+  change that names the account when its name is one that an account may have,
+  and never its content. `load()` runs at the start and at each `/sync`, is
+  synchronous and never throws; an account already in memory keeps its tokens
+  and state (memory may be ahead of a failed save), a new name is read, a gone
+  one is dropped, and a failed load leaves memory as it was and `lend` answering
+  unavailable. One account is in use and stays in use, under any name, until it
+  is unusable or removed, since a thread's later requests replay a routing token
+  and encrypted items that the provider issued to the account of its earlier
+  ones; then, and at the start, the first by name that is not unusable is
+  taken. `lend()` never rejects: it waits for a refresh
+  that is due (the access token's `exp` within ten minutes, read without
+  verifying) or in flight, retries an unsaved record first, and lends the
+  current tokens when a refresh fails transiently. `report()` is synchronous: a
+  401 for the account's current token starts one refresh
+  (`unauthorized_recovery`) per token and at most one in ten minutes, and never
+  marks the account unusable; further 401s only set `refusedSince`, which a 2xx
+  for the current token clears. Refreshes, revokes, removals and renames go
+  through one in-process queue; a save is synchronous (a temporary at 600,
+  fsync, rename, fsync of the directory) so nothing interleaves with it, and a
+  failed one is retried before each lend. A 401, `refresh_token_expired`,
+  `refresh_token_reused`, `refresh_token_invalidated` or 400 `invalid_grant`
+  marks the account unusable with a fixed reason, in memory and in the record;
+  any other failure keeps it in use, records a fixed description, and waits 60
+  seconds. The provider's error text is never used, only the status and a known
+  code. Readings (`x-codex-*`) are kept in memory per limit name, eight at most.
+  Nothing about Codex goes in `pool_accounts`. `remove` revokes the refresh
+  token (an unusable account is not revoked), then unlinks the record, and a
+  failed revoke still removes it; `rename` links and unlinks, and removes the
+  new link again if the unlink fails. While the store is unusable, `remove` and
+  `rename` of a name that memory lacks fail with the store's reason instead of
+  answering `unknown`, since its record may be on disk unread.
+  The admin socket has `GET /codex` (`Control.codex`: state, reason and per
+  account the fields of `snapshot()`, no token or account ID),
+  `POST /codex/remove/NAME` and `POST /codex/rename/OLD/NEW`. The two POSTs
+  answer 200 with a JSON `result` (`removed` with `revoke`, `renamed`,
+  `unknown`, `exists`, `invalid`, or `failed` with a message), since
+  `adminRequest` keeps the body of no other status. The answer waits behind the
+  refreshes that the store queued before it (45 seconds each at most) and a
+  removal then revokes (10 seconds at most), so `Control` gives these two calls
+  180 seconds and every other admin call 10. Anything else under `/codex` is
+  404, which the CLI reports as an older daemon.
+  `cog account add codex NAME` (`addCodex`) refuses an existing NAME, runs
+  `codex login` with the terminal and exactly `HOME`, `PATH`, `TERM` and
+  `CODEX_HOME` in a `SECRETS/.codex-login-XXXXXXXX` directory (mode 700, with a
+  `config.toml` that selects the file store), reads its `auth.json` through
+  `O_NOFOLLOW` (regular, at most 1 MiB), refuses a login that `loginProblem`
+  says the store would not accept and any plan not in `personalPlans`, writes
+  the record exclusively by a dot-named temporary and a link under
+  `holdingSignals`, removes the login directory in a `finally`, and asks for a
+  reload. A SIGKILL leaves the login directory, which holds tokens; the next
+  `add` removes such directories once they are an hour old
+  (`removeStaleLogins`). `rm` and `rename` take only names that `accountName`
+  allows and pass the daemon's answer on; a failed revoke exits 1 after the
+  record is gone.
+  `list` reads the directory and fails on an entry that is not an account;
+  `status` always asks `GET /codex`, so an older daemon fails it for Claude
+  users too, after the Claude lines. A bad entry that disables the store cannot
+  be removed through the daemon; the file is deleted by hand.
   `GET /pool` on the admin socket
   (`Control.pool`) reports the state and each account's hold, the hold's cause
   (`hold`: `limit` or `refused`, whichever event set the hold's end, so a 401
@@ -369,7 +475,12 @@
   `ca.pem`, `ca-key.pem`, `github.pem`, `github-key.pem` and `ca.srl`; `.lock`
   and `.issue-XXXXXX` with the files in it (`gateway/cert.ts`); the records
   `BASE64URL.json` with `.json.PID.MS.tmp` and `.json.lock`
-  (`gateway/auth.ts`); `claude-pool/` read-only. The record pattern also fits
+  (`gateway/auth.ts`); `claude-pool/` read-only; `codex-pool/` listed, with
+  `NAME.json` and `NAME.json.PID.MS.tmp` read and written and `NAME.json`
+  linked, each by a regex that matches both names of a link (the profile denies
+  `file-link` first and allows it again after, since a rename links the old
+  record to the new name). The `.codex-login-*` directories get no rule. The
+  record pattern also fits
   `tailscale-oauth.json`, which only the CLI uses, so a deny for it follows the
   allow. The directories STATE, `STATE/sock` and SECRETS themselves are allowed
   to be listed and given a mode (`STATE/sock` also to be made), since the
@@ -392,7 +503,7 @@
   the Fireworks key unresolved, and the kernel reads each link on the way; with
   no such rule a linked HOME, `~/.config`, `~/.local`, the state or secrets
   directory, or the key breaks the daemon. A version 1 profile allows
-  some operations under `(deny default)`; the profile denies link and
+  some operations under `(deny default)`; the profile denies
   clone, NVRAM, IOKit properties and services, Darwin notification posting
   (and the lookup of `com.apple.system.notification_center`, which is what
   stops `notify_post`), `process-info*` except the daemon's own `pidinfo`, and
@@ -470,6 +581,14 @@ handles by disabling and deleting the VM. Only a missing `done` blames the
 dotfiles; a failing `limactl` (the connection to the VM dropped, say) says so
 with its status, since it shows nothing about them. The `2>/dev/null` belongs on
 the `exec`, since zsh's startup noise comes before the script runs.
+
+No login that the gateway holds goes into a guest yet; `cog new` still copies
+the Mac's own Codex login, as above. The gateway holds the tokens in
+`SECRETS/codex-pool/`; `cog account add codex` never passes them in an argument
+or an environment (the login's environment is exactly four variables, and
+`CODEX_HOME` is a throwaway directory, never `~/.codex`) and never prints them,
+and the store never puts a token, an account ID or the provider's error text in
+a log, audit row, admin answer or message.
 
 Tailscale enrollment uses a dedicated Mac OAuth client with `auth_keys` write
 access for `tag:cog` join keys and at least `devices:core:read` to verify SSH.
@@ -556,8 +675,24 @@ URL, the CA copy's place or the marker needs the same change there.
   It also reads the profile's text, since CI cannot run it: it starts from
   `(deny default)` and `system.sb`, a list pins every allow, no rule grants all
   of STATE or SECRETS, the deny for `tailscale-oauth.json` follows the
-  authorization-record allow, `claude-pool` is read-only, and the process,
-  NVRAM, IOKit, notification and local-address denies are present and ordered.
+  authorization-record allow, `claude-pool` is read-only, `codex-pool` is
+  granted by three rules by name and never a subpath, `file-link` is allowed
+  only for its records and after the general deny, and the process, NVRAM,
+  IOKit, notification and local-address denies are present and ordered.
+- `gateway/codex.test.ts` runs the store with a controlled clock, a stub token
+  endpoint and a temporary directory, and makes `unlinkSync` fail through
+  `mock.module` on `node:fs` to reach the failures of a rename.
+  `gateway/models.test.ts` has the Codex rules as tables, and the Codex section
+  of `gateway/server.test.ts` runs the gateway against stub upstreams, its
+  `startCodex` helper always pointing the revoke endpoint at a local stub so
+  that no test can reach `auth.openai.com`, and able to hold the token
+  endpoint's answer for the tests of the revoked check after a lend and of
+  `stop()` waiting for a refresh. The test of the profile against the store's
+  real file names, in `gateway/control.test.ts`, records the paths that the
+  store passes to `openSync`, `renameSync`, `linkSync` and `unlinkSync`, through
+  `mock.module` on `node:fs`, since a watcher misses a name that exists for a
+  moment. `cog/account.test.ts` runs `add codex` with a stub `codex`, a Bun
+  script on `PATH` that records the environment it received.
 - `cog/logs.test.ts` drives `cog logs --follow` through the `pause` and `emit`
   options of `logs()`. A row printed before it finished (no `duration_ms`) is
   printed again once it has, found each tick by one `json_each` statement

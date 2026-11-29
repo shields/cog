@@ -25,9 +25,15 @@ import {
   writeFileSync,
 } from "node:fs";
 import path from "node:path";
-import { claudeHost, fireworksHost } from "./models.ts";
+import { claudeHost, codexHost, fireworksHost } from "./models.ts";
 
-const leafNames = ["github.com", "api.github.com", claudeHost, fireworksHost];
+const leafNames = [
+  "github.com",
+  "api.github.com",
+  claudeHost,
+  fireworksHost,
+  codexHost,
+];
 
 // A running daemon keeps serving the leaf it loaded, so the leaf is replaced
 // with half of its life left: only a daemon that runs that long without a

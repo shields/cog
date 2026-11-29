@@ -15,7 +15,7 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
 import { randomUUID } from "node:crypto";
-import {
+import fs, {
   chmodSync,
   existsSync,
   mkdirSync,
@@ -30,11 +30,12 @@ import {
 import http from "node:http";
 import net from "node:net";
 import path from "node:path";
-import { onTestFinished, test } from "bun:test";
+import { mock, onTestFinished, spyOn, test } from "bun:test";
 import YAML from "yaml";
 import { loadConfig } from "../cog/config.ts";
 import { AppAuth } from "./auth.ts";
 import { ensureCertificates } from "./cert.ts";
+import { CodexStore } from "./codex.ts";
 import {
   Control,
   controlOptions,
@@ -102,6 +103,7 @@ test("locations come from COG_ROOT, else from HOME", () => {
     secrets: "/r/secrets",
     admin: "/r/state/admin.sock",
     pool: "/r/secrets/claude-pool",
+    codexPool: "/r/secrets/codex-pool",
     proxy: "/r/secrets/proxy-url",
     proxyCa: "/r/state/ca.pem",
   });
@@ -111,6 +113,7 @@ test("locations come from COG_ROOT, else from HOME", () => {
     secrets: "/h/.config/secrets/cog",
     admin: "/h/.local/state/cog/admin.sock",
     pool: "/h/.config/secrets/cog/claude-pool",
+    codexPool: "/h/.config/secrets/cog/codex-pool",
     proxy: "/h/.config/secrets/cog/proxy-url",
     proxyCa: "/h/.local/state/cog/ca.pem",
   });
@@ -882,6 +885,233 @@ test.each([
   },
 );
 
+async function answeringCodex(
+  directory: string,
+  reply: { status?: number; body: string },
+): Promise<{ requests: string[] }> {
+  const result = control(directory);
+  mkdirSync(path.dirname(result.location.admin), { recursive: true });
+  const requests: string[] = [];
+  const server = http.createServer((request, response) => {
+    requests.push(`${request.method ?? ""} ${request.url ?? ""}`);
+    response
+      .writeHead(
+        request.url?.startsWith("/codex") ? (reply.status ?? 200) : 404,
+      )
+      .end(reply.body);
+  });
+  await new Promise<void>((resolve) => {
+    server.listen(result.location.admin, resolve);
+  });
+  onTestFinished(async () => {
+    await new Promise<void>((resolve) => {
+      server.close(() => {
+        resolve();
+      });
+    });
+  });
+  return { requests };
+}
+
+const codexAccount = {
+  name: "alpha",
+  inUse: true,
+  unusable: null,
+  expires: 1_800_000_000_000,
+  refreshFailure: "the token endpoint answered 503",
+  saveFailure: null,
+  refusedSince: null,
+  readings: [
+    {
+      limit: "premium",
+      primary: { usedPercent: 12, windowMinutes: 300, resetsAt: null },
+      secondary: null,
+      readAt: 1_800_000_000_000,
+    },
+  ],
+};
+
+test("codex returns the answer of the daemon and asks GET /codex", async () => {
+  const directory = root();
+  const answer = { state: "usable", reason: null, accounts: [codexAccount] };
+  const { requests } = await answeringCodex(directory, {
+    body: JSON.stringify(answer),
+  });
+  assert.deepEqual(await control(directory).codex(), answer);
+  assert.deepEqual(requests, ["GET /codex"]);
+  const other = root();
+  await answeringCodex(other, {
+    body: JSON.stringify({
+      state: "unusable",
+      reason: "Codex account bad is not JSON",
+      accounts: [],
+    }),
+  });
+  assert.deepEqual(await control(other).codex(), {
+    state: "unusable",
+    reason: "Codex account bad is not JSON",
+    accounts: [],
+  });
+});
+
+test.each([
+  ["JSON", "not json"],
+  ["a state", JSON.stringify({ state: "maybe", reason: null, accounts: [] })],
+  [
+    "no reason for unusable",
+    JSON.stringify({ state: "unusable", reason: null, accounts: [] }),
+  ],
+  [
+    "a reason for usable",
+    JSON.stringify({ state: "usable", reason: "x", accounts: [] }),
+  ],
+  ["accounts", JSON.stringify({ state: "usable", reason: null })],
+  [
+    "an account name",
+    JSON.stringify({
+      state: "usable",
+      reason: null,
+      accounts: [{ ...codexAccount, name: "A b" }],
+    }),
+  ],
+  [
+    "an account field",
+    JSON.stringify({
+      state: "usable",
+      reason: null,
+      accounts: [{ ...codexAccount, expires: "soon" }],
+    }),
+  ],
+  [
+    "a reading",
+    JSON.stringify({
+      state: "usable",
+      reason: null,
+      accounts: [
+        {
+          ...codexAccount,
+          readings: [
+            {
+              limit: "p",
+              primary: { usedPercent: "1" },
+              secondary: null,
+              readAt: 1,
+            },
+          ],
+        },
+      ],
+    }),
+  ],
+] as const)("codex rejects an answer with a bad %s", async (_label, body) => {
+  const directory = root();
+  await answeringCodex(directory, { body });
+  await assert.rejects(
+    control(directory).codex(),
+    /^Error: the gateway answered/u,
+  );
+});
+
+test("codex says that the gateway is older on a 404", async () => {
+  const directory = root();
+  await answeringCodex(directory, { status: 404, body: "" });
+  await assert.rejects(control(directory).codex(), /run \.\/install\.sh/u);
+});
+
+test("codexRemove and codexRename post to the routes with the names and parse the results", async () => {
+  const directory = root();
+  const removed = await answeringCodex(directory, {
+    body: JSON.stringify({ result: "removed", revoke: "failed" }),
+  });
+  assert.deepEqual(await control(directory).codexRemove("alpha"), {
+    result: "removed",
+    revoke: "failed",
+  });
+  assert.deepEqual(removed.requests, ["POST /codex/remove/alpha"]);
+  const other = root();
+  const renamed = await answeringCodex(other, {
+    body: JSON.stringify({ result: "exists" }),
+  });
+  assert.deepEqual(await control(other).codexRename("alpha", "bravo"), {
+    result: "exists",
+  });
+  assert.deepEqual(renamed.requests, ["POST /codex/rename/alpha/bravo"]);
+  const failed = root();
+  await answeringCodex(failed, {
+    body: JSON.stringify({
+      result: "failed",
+      message: "cannot remove Codex account alpha (EIO)",
+    }),
+  });
+  assert.deepEqual(await control(failed).codexRemove("alpha"), {
+    result: "failed",
+    message: "cannot remove Codex account alpha (EIO)",
+  });
+});
+
+test.each([
+  ["JSON", "nope"],
+  ["a result", JSON.stringify({ result: "gone" })],
+  ["a rename result for remove", JSON.stringify({ result: "renamed" })],
+  ["a revoke", JSON.stringify({ result: "removed", revoke: "maybe" })],
+  ["no revoke", JSON.stringify({ result: "removed" })],
+  ["a failure without a message", JSON.stringify({ result: "failed" })],
+] as const)(
+  "codexRemove rejects an answer with a bad %s",
+  async (_label, body) => {
+    const directory = root();
+    await answeringCodex(directory, { body });
+    await assert.rejects(
+      control(directory).codexRemove("alpha"),
+      /^Error: the gateway answered/u,
+    );
+  },
+);
+
+test("codexRename rejects an unknown result and codexRemove says that the gateway is older on a 404", async () => {
+  const directory = root();
+  await answeringCodex(directory, {
+    body: JSON.stringify({ result: "removed", revoke: "revoked" }),
+  });
+  await assert.rejects(
+    control(directory).codexRename("a", "b"),
+    /^Error: the gateway answered/u,
+  );
+  const older = root();
+  await answeringCodex(older, { status: 404, body: "" });
+  await assert.rejects(
+    control(older).codexRemove("alpha"),
+    /run \.\/install\.sh/u,
+  );
+  await assert.rejects(
+    control(older).codexRename("a", "b"),
+    /run \.\/install\.sh/u,
+  );
+});
+
+test("a Codex removal and a rename wait longer than a refresh and a revoke can take", async () => {
+  const directory = root();
+  await answeringCodex(directory, {
+    body: JSON.stringify({ result: "unknown" }),
+  });
+  const request = spyOn(http, "request");
+  onTestFinished(() => {
+    request.mockRestore();
+  });
+  const daemon = control(directory);
+  await daemon.codexRemove("alpha");
+  await daemon.codexRename("a", "b");
+  const timeouts = request.mock.calls.map(
+    ([options]) => (options as http.RequestOptions).timeout,
+  );
+  assert.equal(timeouts.length, 2);
+  for (const timeout of timeouts) {
+    assert.ok(
+      timeout !== undefined && timeout >= 45_000 + 10_000,
+      `${String(timeout)} ms is not enough`,
+    );
+  }
+});
+
 // gateway.sb names the files that the daemon uses by pattern, and an
 // unmatched name is an EPERM in production, which Linux CI cannot show.
 const profile = readFileSync(
@@ -1053,6 +1283,148 @@ test("the profile admits the authorization records, temporaries and locks that t
   }
 });
 
+// mock.module reaches the named imports of node:fs that gateway/codex.ts
+// holds, which spyOn on the default export does not.
+function recordFileNames(names: Set<string>): void {
+  const real = { ...fs };
+  const note = (...files: fs.PathLike[]): void => {
+    for (const file of files) {
+      if (typeof file === "string") {
+        names.add(file);
+      }
+    }
+  };
+  void mock.module("node:fs", () => ({
+    ...real,
+    default: real,
+    openSync: (...args: Parameters<typeof fs.openSync>) => {
+      note(args[0]);
+      return real.openSync(...args);
+    },
+    renameSync: (...args: Parameters<typeof fs.renameSync>) => {
+      note(...args);
+      real.renameSync(...args);
+    },
+    linkSync: (...args: Parameters<typeof fs.linkSync>) => {
+      note(...args);
+      real.linkSync(...args);
+    },
+    unlinkSync: (...args: Parameters<typeof fs.unlinkSync>) => {
+      note(args[0]);
+      real.unlinkSync(...args);
+    },
+  }));
+  onTestFinished(() => {
+    void mock.module("node:fs", () => ({ ...real, default: real }));
+  });
+}
+
+test("the profile admits the Codex records and temporaries that the store makes, and links a rename", async () => {
+  const secrets = root();
+  const directory = path.join(secrets, "codex-pool");
+  mkdirSync(directory, { mode: 0o700 });
+  const jwt = (exp: number): string =>
+    `e30.${Buffer.from(JSON.stringify({ exp })).toString("base64url")}.sig`;
+  const record = (name: string): void => {
+    writeFileSync(
+      path.join(directory, `${name}.json`),
+      JSON.stringify({
+        version: 1,
+        account_id: "id",
+        access_token: jwt(Math.floor(Date.now() / 1000) + 60),
+        refresh_token: "refresh",
+      }),
+      { mode: 0o600 },
+    );
+  };
+  const store = new CodexStore({
+    directory,
+    stderr: (line) => {
+      assert.fail(line);
+    },
+    fetch: (() =>
+      Promise.resolve(
+        Response.json({
+          access_token: jwt(Math.floor(Date.now() / 1000) + 864_000),
+          refresh_token: "next",
+        }),
+      )) as unknown as typeof fetch,
+  });
+  const seen = new Set<string>();
+  recordFileNames(seen);
+  record("alpha-1");
+  store.load();
+  assert.equal((await store.lend()).kind, "lent");
+  assert.equal(await store.rename("alpha-1", "bravo"), "renamed");
+  const removed = await store.remove("bravo");
+  assert.equal(removed.kind, "removed");
+  await store.settled();
+  const names = [...seen]
+    .filter((file) => path.dirname(file) === directory)
+    .map((file) => path.basename(file));
+  assert.ok(names.includes("alpha-1.json"));
+  assert.ok(names.includes("bravo.json"));
+  assert.ok(names.some((name) => /^alpha-1\.json\.\d+\.\d+\.tmp$/u.test(name)));
+  for (const name of names) {
+    assert.ok(
+      permitted("SECRETS", secrets, path.join(directory, name)),
+      `${name} is not permitted`,
+    );
+  }
+  const forms = topLevelForms(profile).map((form) =>
+    form.replaceAll(/\s+/gu, " "),
+  );
+  const denied = forms.indexOf("(deny file-link file-clone)");
+  const links = forms.filter((form) => form.startsWith("(allow file-link"));
+  assert.equal(links.length, 1);
+  assert.ok(denied !== -1 && forms.indexOf(links[0] ?? "") > denied);
+  const linkable = profilePatterns("(allow file-link", "SECRETS", secrets);
+  assert.equal(linkable.length, 1);
+  for (const name of ["alpha-1.json", "bravo.json"]) {
+    assert.ok(
+      linkable.every((pattern) => pattern.test(path.join(directory, name))),
+    );
+  }
+  for (const name of [
+    "alpha-1.json.1.2.tmp",
+    "../alpha.json",
+    "sub/alpha.json",
+    ".alpha.json",
+  ]) {
+    assert.ok(
+      linkable.every((pattern) => !pattern.test(path.join(directory, name))),
+      `${name} may be linked`,
+    );
+  }
+  assert.ok(
+    forms.includes(
+      '(allow file-read* (literal (string-append (param "SECRETS") "/codex-pool")))',
+    ),
+  );
+});
+
+test("the profile refuses what is not a Codex record and the login directories of the CLI", () => {
+  const directory = "/secrets";
+  for (const name of [
+    "codex-pool",
+    "codex-pool/.alpha.json.0123456789ab",
+    "codex-pool/Alpha.json",
+    "codex-pool/alpha_b.json",
+    "codex-pool/alpha.json.lock",
+    "codex-pool/alpha.txt",
+    "codex-pool/sub/alpha.json",
+    "codex-pool-x/alpha.json",
+    ".codex-login-0123abcd",
+    ".codex-login-0123abcd/auth.json",
+    ".codex-login-0123abcd/config.toml",
+  ]) {
+    assert.ok(
+      !permitted("SECRETS", directory, path.join(directory, name)),
+      `${name} is permitted`,
+    );
+  }
+});
+
 test("the profile refuses the files that only the CLI uses", () => {
   const directory = "/secrets";
   const tailscale = path.basename(loadConfig({ HOME: "/h" }).tailscaleFile);
@@ -1156,6 +1528,7 @@ test("the profile's literal paths are the ones that the code names", () => {
   assert.equal(path.relative(where.state, where.admin), "admin.sock");
   assert.equal(path.relative(where.state, where.sockets), "sock");
   assert.equal(path.relative(where.secrets, where.pool), "claude-pool");
+  assert.equal(path.relative(where.secrets, where.codexPool), "codex-pool");
   assert.equal(path.relative(where.secrets, where.proxy), "proxy-url");
   const forms = topLevelForms(profile).map((form) =>
     form.replaceAll(/\s+/gu, " "),

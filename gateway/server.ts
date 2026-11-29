@@ -22,11 +22,16 @@ import http, {
 import https from "node:https";
 import type net from "node:net";
 import { AppAuth } from "./auth.ts";
+import { type AccountState, CodexStore } from "./codex.ts";
 import {
   classifyModel,
+  codexError,
+  codexRefusal,
+  codexHost,
   hasNoBody,
   isReplayable,
   modelHostFor,
+  ModelNotFound,
   modelRefusal,
   modelRequestHeaders,
   modelResponseHeaders,
@@ -51,6 +56,7 @@ import {
 } from "./policy.ts";
 import {
   AccountPool,
+  accountName,
   loadPool,
   unconfiguredReason,
   type Account,
@@ -72,6 +78,12 @@ interface RequestBody {
   remaining: AsyncIterator<Buffer>;
 }
 
+interface Replacement {
+  status: number;
+  headers: Record<string, string>;
+  body: string;
+}
+
 interface Settlement {
   upstreamStatus: number | null;
   outcome: "completed" | "interrupted";
@@ -87,6 +99,10 @@ export interface GatewayOptions {
   anthropicUpstream?: string;
   fireworksUpstream?: string;
   fireworksKeyFile?: string;
+  codexPool?: string;
+  codexUpstream?: string;
+  codexTokenEndpoint?: string;
+  codexRevokeEndpoint?: string;
   upstreamIdleTimeout?: number;
   proxyFile?: string;
   proxyPort?: number;
@@ -98,7 +114,24 @@ interface ModelCredential {
   token: string;
   reason: string;
   account: Account | null;
+  codex?: { account: string; accountId: string };
 }
+
+const accountPart = accountName.source.slice(1, -1);
+const codexAdminRoute = new RegExp(
+  `^/codex/(?:remove/${accountPart}|rename/${accountPart}/${accountPart})$`,
+  "u",
+);
+
+const codexUnavailable = {
+  "no account": "no Codex account is configured on the Mac",
+  "store unusable": "the Codex accounts are not usable on the Mac",
+  "account unusable": "the Codex account is not usable on the Mac",
+} as const;
+const codexNotLent =
+  "the Codex login is lent only to the endpoints that Codex uses";
+const codexRefused =
+  "the provider refused the Codex login; the gateway is refreshing it, so try again";
 
 const fireworksUnusable = "the Fireworks key is not usable on the Mac";
 
@@ -359,6 +392,7 @@ export class Gateway {
   private poolReason: string | null = null;
   private poolSaveFailure: string | null = null;
   private fireworksReason: string | null = null;
+  private codex: CodexStore | null = null;
   private proxy: ConnectProxy | null = null;
   private proxyReason: string | null = null;
   private stopped = false;
@@ -369,6 +403,18 @@ export class Gateway {
     this.state = state;
     this.auth = auth;
     this.options = options;
+    if (options.codexPool !== undefined) {
+      this.codex = new CodexStore({
+        directory: options.codexPool,
+        ...(options.codexTokenEndpoint === undefined
+          ? {}
+          : { tokenEndpoint: options.codexTokenEndpoint }),
+        ...(options.codexRevokeEndpoint === undefined
+          ? {}
+          : { revokeEndpoint: options.codexRevokeEndpoint }),
+        stderr: (line) => process.stderr.write(line),
+      });
+    }
   }
 
   async start(): Promise<void> {
@@ -386,6 +432,7 @@ export class Gateway {
   }
 
   private async open(): Promise<void> {
+    this.codex?.load();
     this.loadPool();
     await this.refresh();
     this.requireRunning();
@@ -662,6 +709,15 @@ export class Gateway {
         response
           .writeHead(200, { "content-type": "application/json" })
           .end(JSON.stringify(this.proxyStatus()));
+      } else if (request.method === "GET" && request.url === "/codex") {
+        response
+          .writeHead(200, { "content-type": "application/json" })
+          .end(JSON.stringify(this.codexStatus()));
+      } else if (
+        request.method === "POST" &&
+        codexAdminRoute.test(request.url ?? "")
+      ) {
+        this.track(this.codexAdmin(request.url ?? "", response));
       } else {
         response.writeHead(404).end();
       }
@@ -697,6 +753,57 @@ export class Gateway {
         "cache-control": "no-store",
       })
       .end(body);
+  }
+
+  private codexStatus(): {
+    state: "none" | "usable" | "unusable";
+    reason: string | null;
+    accounts: AccountState[];
+  } {
+    if (this.codex === null) {
+      return { state: "none", reason: null, accounts: [] };
+    }
+    const { state, accounts } = this.codex.snapshot();
+    return {
+      state: state.kind,
+      reason: state.kind === "unusable" ? state.reason : null,
+      accounts,
+    };
+  }
+
+  // The answer is always 200 with a JSON result, since the admin client keeps
+  // the text of no other status; a failure carries the store's message, which
+  // holds no token.
+  private async codexAdmin(
+    target: string,
+    response: ServerResponse,
+  ): Promise<void> {
+    const [, verb, first, second] =
+      /^\/codex\/(remove|rename)\/([^/]+)(?:\/([^/]+))?$/u.exec(target) ?? [];
+    let answer: Record<string, unknown>;
+    try {
+      if (this.codex === null) {
+        answer = { result: "unknown" };
+      } else if (verb === "remove" && first !== undefined) {
+        const removed = await this.codex.remove(first);
+        answer =
+          removed.kind === "unknown"
+            ? { result: "unknown" }
+            : { result: "removed", revoke: removed.revoke };
+      } else if (second === undefined || first === undefined) {
+        answer = { result: "invalid" };
+      } else {
+        answer = { result: await this.codex.rename(first, second) };
+      }
+    } catch (error) {
+      answer = {
+        result: "failed",
+        message: error instanceof Error ? error.message : "unknown error",
+      };
+    }
+    response
+      .writeHead(200, { "content-type": "application/json" })
+      .end(JSON.stringify(answer));
   }
 
   private poolStatus(): {
@@ -747,6 +854,7 @@ export class Gateway {
       // must not keep the listeners and the Mac's proxy from being refreshed,
       // and neither failure may hide the other.
       const failures: unknown[] = [];
+      this.codex?.load();
       try {
         this.loadPool();
       } catch (error) {
@@ -826,6 +934,7 @@ export class Gateway {
     this.listeners.clear();
     this.admin = null;
     await this.awaitHandlers();
+    await this.codex?.settled();
     for (const agent of this.agents.values()) {
       agent.destroy();
     }
@@ -873,7 +982,7 @@ export class Gateway {
     const requestId = randomUUID();
     const started = Date.now();
     let classification: Classification | null = null;
-    let modelHost = false;
+    let modelHost: ModelHost | null = null;
     let revision = 0;
     let logged = false;
     let settlement: Settlement;
@@ -891,8 +1000,14 @@ export class Gateway {
       const target = request.url ?? "";
       const method = request.method ?? "";
       const model = modelHostFor(host);
+      // Codex falls back to HTTP for a thread whose WebSocket attempt is
+      // refused with 426.
+      if (model?.host === codexHost && request.headers.upgrade !== undefined) {
+        response.writeHead(426, { "content-length": "0" }).end();
+        return;
+      }
       if (model !== undefined) {
-        modelHost = true;
+        modelHost = model;
         classification = {
           repository: null,
           operation: model.operation,
@@ -903,6 +1018,7 @@ export class Gateway {
           target,
           request.rawHeaders,
           model.credential === "pool",
+          model.credential,
         );
         requireNoGetOrHeadBody(
           method,
@@ -918,10 +1034,23 @@ export class Gateway {
           this.respondPool(response, instanceId);
           return;
         }
-        const credential =
-          route.kind === "forward" && route.route === "placeholder"
-            ? this.credentialFor(model, instanceId)
-            : null;
+        if (route.kind === "notLent") {
+          throw new ModelNotFound(codexNotLent);
+        }
+        let credential: ModelCredential | null = null;
+        if (route.kind === "forward" && route.route === "placeholder") {
+          credential =
+            model.credential === "login"
+              ? await this.lendCodex(request)
+              : this.credentialFor(model, instanceId);
+          if (model.credential === "login") {
+            const lent = this.state.byId(instanceId);
+            if (!lent || lent.disabled) {
+              throw new PolicyError("VM access has been revoked");
+            }
+            revision = lent.revision;
+          }
+        }
         if (route.kind === "health") {
           classification.operation = "public.read";
         }
@@ -1071,6 +1200,11 @@ export class Gateway {
         if (!request.complete && !hasNoBody(request.rawHeaders)) {
           response.setHeader("connection", "close");
         }
+        if (modelHost?.credential === "login") {
+          const answer = codexRefusal(message);
+          response.writeHead(status, answer.headers).end(answer.body);
+          return;
+        }
         if (modelHost) {
           const answer = modelRefusal(
             status === 403 ? 403 : 503,
@@ -1149,7 +1283,14 @@ export class Gateway {
           return;
         }
       }
-      respond(error instanceof PolicyError ? 403 : 503, reason);
+      respond(
+        error instanceof ModelNotFound
+          ? 404
+          : error instanceof PolicyError
+            ? 403
+            : 503,
+        reason,
+      );
       return;
     }
     this.state.finish(
@@ -1240,6 +1381,28 @@ export class Gateway {
     throw new ModelUnavailable(fireworksUnusable);
   }
 
+  private async lendCodex(request: IncomingMessage): Promise<ModelCredential> {
+    if (this.codex === null) {
+      throw new ModelUnavailable(codexUnavailable["no account"]);
+    }
+    const originator = request.headers.originator;
+    const lent = await this.codex.lend({
+      ...(typeof originator === "string" ? { originator } : {}),
+      ...(request.headers["user-agent"] === undefined
+        ? {}
+        : { userAgent: request.headers["user-agent"] }),
+    });
+    if (lent.kind === "unavailable") {
+      throw new ModelUnavailable(codexUnavailable[lent.reason]);
+    }
+    return {
+      token: lent.accessToken,
+      reason: `codex account ${lent.account}`,
+      account: null,
+      codex: { account: lent.account, accountId: lent.accountId },
+    };
+  }
+
   // The target goes out as the request's path: a URL built from it would be
   // normalised, and the provider is to get the client's bytes.
   private forwardModel(
@@ -1265,6 +1428,7 @@ export class Gateway {
     const headers = modelRequestHeaders(
       incoming.rawHeaders,
       credential?.token ?? null,
+      credential?.codex?.accountId ?? null,
     );
     const method = incoming.method ?? "";
     if (needsExplicitLength(method, incoming.rawHeaders)) {
@@ -1300,7 +1464,45 @@ export class Gateway {
       },
       { buffered: Buffer.alloc(0), remaining },
       isReplayable(method, incoming.rawHeaders),
+      credential?.codex === undefined
+        ? undefined
+        : (upstreamResponse) =>
+            this.codexAnswer(
+              upstreamResponse,
+              credential.token,
+              credential.codex?.account ?? "",
+              incoming,
+            ),
     );
+  }
+
+  // The 401 answered to the guest is a 503, which its client retries, where a
+  // 401 would end its turn.
+  private codexAnswer(
+    upstreamResponse: IncomingMessage,
+    token: string,
+    account: string,
+    incoming: IncomingMessage,
+  ): Replacement | null {
+    const status = upstreamResponse.statusCode ?? 0;
+    const originator = incoming.headers.originator;
+    this.codex?.report({
+      account,
+      status,
+      token,
+      headers: upstreamResponse.rawHeaders,
+      ...(typeof originator === "string" ? { originator } : {}),
+      ...(incoming.headers["user-agent"] === undefined
+        ? {}
+        : { userAgent: incoming.headers["user-agent"] }),
+    });
+    return status === 401
+      ? {
+          status: 503,
+          headers: { "content-type": "application/json", "retry-after": "1" },
+          body: codexError(`cog gateway: ${codexRefused}`),
+        }
+      : null;
   }
 
   private async relay(
@@ -1312,6 +1514,7 @@ export class Gateway {
     ) => http.OutgoingHttpHeaders | string[],
     body: RequestBody,
     retryable = false,
+    replace?: (upstreamResponse: IncomingMessage) => Replacement | null,
   ): Promise<Settlement> {
     // The client may have left while the request was being authorized. The
     // response counts as destroyed only once it emits "close", which can trail
@@ -1373,6 +1576,21 @@ export class Gateway {
         current.once("response", (upstreamResponse) => {
           answered = true;
           upstreamStatus = upstreamResponse.statusCode ?? 502;
+          const replacement = replace?.(upstreamResponse) ?? null;
+          if (replacement !== null) {
+            // The upstream body is dropped, and read to its end so that the
+            // connection can be used again.
+            upstreamResponse.once("end", upstreamDone.resolve);
+            upstreamResponse.once("error", fail);
+            upstreamResponse.resume();
+            response.once("finish", () => {
+              settle("completed");
+            });
+            response
+              .writeHead(replacement.status, replacement.headers)
+              .end(replacement.body);
+            return;
+          }
           const relayed = relayedHeaders(upstreamResponse);
           const reason = upstreamResponse.statusMessage;
           // The parser accepts a status line such as "099", which writeHead

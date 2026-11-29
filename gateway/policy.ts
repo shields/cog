@@ -41,7 +41,8 @@ export type Operation =
   | "graphql.read"
   | "public.read"
   | "model.claude"
-  | "model.fireworks";
+  | "model.fireworks"
+  | "model.codex";
 
 export interface RequestInfo {
   host: string;

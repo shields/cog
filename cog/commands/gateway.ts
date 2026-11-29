@@ -55,6 +55,7 @@ async function serve(args: string[], context: Context): Promise<void> {
       ...control.certificates(),
       adminSocket: control.location.admin,
       pool: control.location.pool,
+      codexPool: control.location.codexPool,
       fireworksKeyFile: context.config.fireworksKeyFile,
       proxyFile: control.location.proxy,
       proxyPort: control.proxyPort,
