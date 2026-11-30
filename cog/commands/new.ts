@@ -590,7 +590,13 @@ export async function newVM(
     signals.check();
     gateway.close();
   } catch (error) {
-    if (!ownsClone) {
+    // A signal recorded while limactl clone runs makes run() throw Interrupted
+    // whatever the child did, and a VM under the name may be another one's,
+    // since limactl clone fails on a name that exists. Only an exit status of
+    // 0 shows that this clone made the VM.
+    const cloneSucceeded =
+      error instanceof Interrupted && error.childStatus === 0;
+    if (!ownsClone && !cloneSucceeded) {
       throw error;
     }
     // A hangup that arrived during synchronous work, such as the openssl of

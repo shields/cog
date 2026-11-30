@@ -66,7 +66,8 @@
   signal reaches cog, and a child can die of SIGPIPE on a closed output before
   that. A signal that has not reached cog yet is not covered, so the blocked
   `limactl` and stager stubs in `tests/test_cog.zsh` ignore SIGPIPE and die of
-  the hangup itself. Only `gateway serve` sets a global umask.
+  the hangup itself, except that the `limactl` stub with `LIMA_STUB_SURVIVE`
+  finishes its call. Only `gateway serve` sets a global umask.
   `cog/resources.ts` embeds
   `lima/dev.yaml`, `guest/` and `tools/stage_tree.sh` as text;
   a new file in `guest/` needs an import there, and `cog/embedded.d.ts` declares
@@ -595,7 +596,16 @@ name. `rm` and `rename`, like `add`, refuse a pool location that is not a real
 directory. `cog new` upgrades the agents before it installs any secret.
 Rollback starts after a successful clone and ends before opening the interactive
 shell. A setup failure or signal in that interval disables the registration and
-deletes the VM. The staged dotfiles tree, its history and `guest/` are scanned
+deletes the VM. `run()` throws `Interrupted` for a signal even when the child
+ended on its own, and `runStatus` puts the child's exit status in
+`Interrupted.childStatus`. A clone that ended with status 0 counts as
+successful whatever `Interrupted` says, since `limactl clone` fails on a name
+that exists, and gets the same rollback. A clone that failed, that the signal
+killed or that never started is never rolled back: a VM under the name may be
+another process's, and the partial copy that a killed clone leaves has no
+`lima.yaml`, which `limactl delete --force` refuses to delete. Remove that
+directory by hand; until then `cog new` says that the name exists. The staged
+dotfiles tree, its history and `guest/` are scanned
 with gitleaks before anything enters a guest. Every `limactl` call
 reads `/dev/null` unless a pipe or file is meant for it, or it is the final
 shell, so that none swallows what was typed for the shell; `tests/test_cog.zsh`

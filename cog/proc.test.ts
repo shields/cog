@@ -278,13 +278,37 @@ describe("signals", () => {
     assert.ok(error instanceof Interrupted);
     assert.equal(error.status, 143);
     assert.ok(performance.now() - started >= 250);
+    assert.equal(error.childStatus, 0);
     assert.equal(signals.status, 143);
     const next = await failure(() => run(["/usr/bin/true"]));
     assert.ok(next instanceof Interrupted);
+    assert.equal(next.childStatus, undefined);
     assert.throws(() => {
       signals.check();
     }, Interrupted);
   });
+
+  test.each([
+    ["exits 0", "exit 0", 0],
+    ["exits 3", "exit 3", 3],
+    ["dies of the signal", "kill -TERM $$", 143],
+  ] as const)(
+    "a signal ends a child that %s as Interrupted with the child's status",
+    async (_, script, childStatus) => {
+      signals.install();
+      const running = failure(() =>
+        run(["/bin/sh", "-c", `sleep 0.2; ${script}`]),
+      );
+      await new Promise((resolve) => {
+        setTimeout(resolve, 50);
+      });
+      process.emit("SIGTERM", "SIGTERM");
+      const error = await running;
+      assert.ok(error instanceof Interrupted);
+      assert.equal(error.status, 143);
+      assert.equal(error.childStatus, childStatus);
+    },
+  );
 
   test.each([
     ["SIGHUP", 129],

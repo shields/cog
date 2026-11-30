@@ -890,6 +890,42 @@ test("new does not delete a VM if the name is taken during clone", async () => {
   ]);
 });
 
+test("a signal during a clone that succeeded deletes the VM and ends with its status", async () => {
+  const { calls, context } = fixture();
+  context.lima.clone = () => {
+    process.emit("SIGTERM", "SIGTERM");
+    return Promise.reject(new Interrupted(143, 0));
+  };
+  await assert.rejects(newVM(noSecrets, context), { status: 143 });
+  assert.deepEqual(calls.at(-1), ["remove", "vm"]);
+  assert.ok(calls.every(([method]) => method !== "disable"));
+});
+
+test.each([
+  ["that the signal killed", 143],
+  ["that failed on its own", 1],
+  ["that never started", undefined],
+] as const)(
+  "a signal during a clone %s deletes nothing, though a VM holds the name",
+  async (_, childStatus) => {
+    const { calls, context } = fixture();
+    let held = false;
+    context.lima.exists = (name) => {
+      calls.push(["exists", name]);
+      return Promise.resolve(name === "base" || (name === "vm" && held));
+    };
+    context.lima.clone = () => {
+      held = true;
+      process.emit("SIGTERM", "SIGTERM");
+      return Promise.reject(new Interrupted(143, childStatus));
+    };
+    await assert.rejects(newVM(noSecrets, context), { status: 143 });
+    assert.ok(
+      calls.every(([method]) => method !== "remove" && method !== "disable"),
+    );
+  },
+);
+
 test.each([
   ["a socket outside the socket directory", "/elsewhere/github-ab-12.sock"],
   ["a socket in a subdirectory", "SOCKETS/sub/github-ab-12.sock"],

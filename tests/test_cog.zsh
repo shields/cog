@@ -116,7 +116,10 @@ STUB
 # limactl keeps its instances and its calls under $LIMA_STUB_STATE, a call whose
 # arguments contain $LIMA_STUB_FAIL fails, and one whose arguments contain
 # $LIMA_STUB_BLOCK creates $LIMA_STUB_STATE/blocked and waits for
-# a terminal signal. A call to a subcommand named in
+# a terminal signal, which ends it unless $LIMA_STUB_SURVIVE is set: then it
+# carries on as an unblocked call, after it adds the instance $LIMA_STUB_RIVAL,
+# if set, as if another process had made it meanwhile. A clone of a name that
+# exists fails, as limactl's does. A call to a subcommand named in
 # $LIMA_STUB_SNAPSHOT saves the gateway's state to
 # $LIMA_STUB_STATE/snapshots/CALL.json before it does anything. The guest shell
 # check answers $LIMA_STUB_GUEST_CHECK, "done" by default.
@@ -138,7 +141,21 @@ if [[ -n ${LIMA_STUB_FAIL:-} && $* == *"$LIMA_STUB_FAIL"* ]]; then
     echo "limactl: injected failure" >&2
     exit 1
 fi
-if [[ -n ${LIMA_STUB_BLOCK:-} && $* == *"$LIMA_STUB_BLOCK"* ]]; then
+if [[ -n ${LIMA_STUB_BLOCK:-} && -n ${LIMA_STUB_SURVIVE:-} && $* == *"$LIMA_STUB_BLOCK"* ]]; then
+    got=0
+    trap '' PIPE
+    trap 'got=1' HUP INT TERM QUIT
+    : > "$state/blocked"
+    for _ in {1..400}; do
+        (( got )) && break
+        /bin/sleep 0.05
+    done
+    if (( ! got )); then
+        echo 'limactl stub timed out waiting for a signal' >&2
+        exit 91
+    fi
+    [[ -z ${LIMA_STUB_RIVAL:-} ]] || echo "$LIMA_STUB_RIVAL" >> "$state/instances"
+elif [[ -n ${LIMA_STUB_BLOCK:-} && $* == *"$LIMA_STUB_BLOCK"* ]]; then
     # A closed stderr would turn bash's report of the killed sleep into a
     # SIGPIPE death that hides the signal the traps resend.
     trap '' PIPE
@@ -200,6 +217,10 @@ clone)
         esac
         shift
     done
+    if grep -qx -- "$last" "$state/instances"; then
+        echo "limactl: instance $last already exists" >&2
+        exit 1
+    fi
     echo "$last" >> "$state/instances"
     ;;
 edit)
@@ -1841,6 +1862,32 @@ assert_eq "a hangup with no reader for the output ends new with the hangup statu
 assert_eq "a hangup with no reader for the output disables gateway access" true "$(instance_query t1 .disabled)"
 assert_contains "a hangup with no reader for the output deletes the clone" "delete --tty=false --force t1" "$(<"$STATE/limactl.log")"
 assert_eq "a hangup with no reader for the output leaves no instance behind" 0 "$(grep -cx t1 "$STATE/instances" || true)"
+
+for entry in HUP:129 INT:130 TERM:143; do
+    signal=${entry%%:*}
+    expected=${entry#*:}
+    new_gateway_case test-base
+    EXTRA_ENV+=(LIMA_STUB_BLOCK="clone --tty=false" LIMA_STUB_SURVIVE=1)
+    run_cog_signal "$signal" new t1 --repo shields/dotfiles
+    assert_eq "$signal during a clone that succeeds: new ends with the signal's status" "$expected" "$RC"
+    assert_contains "$signal during a clone that succeeds: new deletes the clone" "delete --tty=false --force t1" "$(<"$STATE/limactl.log")"
+    assert_eq "$signal during a clone that succeeds: no instance is left" 0 "$(grep -cx t1 "$STATE/instances" || true)"
+    assert_eq "$signal during a clone that succeeds: the daemon stays silent" "" "$(<"$STATE/gateway.err")"
+    assert_no_secret_leak "$signal during a clone that succeeds"
+
+    new_gateway_case test-base
+    EXTRA_ENV+=(LIMA_STUB_BLOCK="clone --tty=false")
+    run_cog_signal "$signal" new t1 --repo shields/dotfiles
+    assert_eq "$signal during a clone that is killed: new ends with the signal's status" "$expected" "$RC"
+    assert_eq "$signal during a clone that is killed: nothing is deleted" 0 "$(grep -c '^delete ' "$STATE/limactl.log" || true)"
+
+    new_gateway_case test-base
+    EXTRA_ENV+=(LIMA_STUB_BLOCK="clone --tty=false" LIMA_STUB_SURVIVE=1 LIMA_STUB_RIVAL=t1)
+    run_cog_signal "$signal" new t1 --repo shields/dotfiles
+    assert_eq "$signal during a clone that fails: new ends with the signal's status" "$expected" "$RC"
+    assert_eq "$signal during a clone that fails: nothing is deleted" 0 "$(grep -c '^delete ' "$STATE/limactl.log" || true)"
+    assert_eq "$signal during a clone that fails: the VM that holds the name stays" 1 "$(grep -cx t1 "$STATE/instances" || true)"
+done
 
 # base_signal_stage SIGNAL STATUS STAGE LEFT EXISTS VAR=VALUE: SIGNAL reaches
 # base, which replaces an existing base, while stage_tree.sh (STAGE_STUB_BLOCK=1)

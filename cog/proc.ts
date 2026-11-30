@@ -73,7 +73,7 @@ export class Signals {
     return this.#status;
   }
 
-  check(childSignal?: string | null): void {
+  check(childSignal?: string | null, childStatus?: number): void {
     if (
       childSignal &&
       !this.#cleaning &&
@@ -83,7 +83,7 @@ export class Signals {
       this.#status ??= interruptions[childSignal as keyof typeof interruptions];
     }
     if (this.#status !== null && !this.#cleaning) {
-      throw new Interrupted(this.#status);
+      throw new Interrupted(this.#status, childStatus);
     }
   }
 
@@ -207,6 +207,8 @@ function stdoutOf(options: RunOptions): "inherit" | "ignore" | 2 {
 }
 
 // Resolves to the exit status, for a caller that treats failure as an answer.
+// A recorded signal throws Interrupted instead, whatever the child did, and
+// carries that status as childStatus.
 export async function runStatus(
   argv: readonly string[],
   options: RunOptions = {},
@@ -214,7 +216,7 @@ export async function runStatus(
   const child = spawn(argv, options, stdoutOf(options));
   await child.exited;
   await signals.settle();
-  signals.check(child.signalCode);
+  signals.check(child.signalCode, statusOf(child));
   return statusOf(child);
 }
 

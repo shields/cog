@@ -30,10 +30,14 @@ export class CommandFailed extends Error {
 
 export class Interrupted extends Error {
   readonly status: number;
+  // Set by runStatus, and so by run, to the status of the child that had
+  // ended; undefined from any other throw, whether or not a child ran.
+  readonly childStatus: number | undefined;
 
-  constructor(status: number) {
+  constructor(status: number, childStatus?: number) {
     super("interrupted");
     this.status = status;
+    this.childStatus = childStatus;
   }
 }
 

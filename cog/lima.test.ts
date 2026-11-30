@@ -25,6 +25,7 @@ import path from "node:path";
 import { onTestFinished, test } from "bun:test";
 import { CogError, CommandFailed } from "./errors.ts";
 import { createLima, findLimactl } from "./lima.ts";
+import { signals } from "./proc.ts";
 
 interface Stub {
   limactl: string;
@@ -102,6 +103,23 @@ test("each method calls limactl with the expected arguments", async () => {
     ["shell", "--workdir", "/g", "t1", "./provision.sh", "dev"],
   ]);
 });
+
+test.each([0, 1] as const)(
+  "a signal during clone ends it as Interrupted with limactl's status %i",
+  async (status) => {
+    const { limactl } = stub();
+    const lima = createLima(limactl);
+    process.env.STUB_STATUS = String(status);
+    signals.install();
+    onTestFinished(() => {
+      signals.uninstall();
+      delete process.env.STUB_STATUS;
+    });
+    const cloning = lima.clone("b", "t1", []);
+    process.emit("SIGTERM", "SIGTERM");
+    await assert.rejects(cloning, { status: 143, childStatus: status });
+  },
+);
 
 test("the queries pass the formats and return the output without trailing newlines", async () => {
   const { limactl, calls } = stub();
