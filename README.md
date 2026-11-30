@@ -500,7 +500,8 @@ one), and works without the gateway. `cog account status` asks the gateway for
 each account's hold (`limit reached` for a request that the rate limit rejected,
 `token refused (401)`) and, for each rate-limit window, its utilization and the
 time that reading lasts until (UTC, the window's reset when the provider gave
-one). It fails with the reason when the pool is configured but unusable.
+one, and otherwise an hour after the reading). A time that the gateway chose
+itself has `~` before it. It fails with the reason when the pool is configured but unusable.
 
 The gateway keys an account's hold and rate-limit readings by name, so a renamed
 account starts with none, and the audit rows of earlier requests keep the old
@@ -1243,7 +1244,8 @@ one object, with every time in milliseconds since the epoch:
   `utilization` (a fraction that can be more than one), `expires` (the
   window's reset, or an hour after the reading when the provider gave no usable
   one) and `estimated` (true when `expires` is that hour, so no window is known
-  to begin then).
+  to begin then). `cog account status` writes `~` before each time that is an
+  estimate: `held until ~...Z` and `until ~...Z`.
 
 No token, path or error text appears, but any program in a VM can read every
 account's name and how full it is. A request that a program in a VM sends can

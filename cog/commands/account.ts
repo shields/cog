@@ -440,11 +440,11 @@ function list(args: string[], context: AccountContext, io: AccountIo): void {
   }
 }
 
-function utc(milliseconds: number): string {
+function utc(milliseconds: number, estimated = false): string {
   const date = new Date(milliseconds);
   return Number.isNaN(date.getTime())
     ? "an unknown time"
-    : `${date.toISOString().slice(0, 19)}Z`;
+    : `${estimated ? "~" : ""}${date.toISOString().slice(0, 19)}Z`;
 }
 
 function describeAccount(account: AccountSnapshot): string {
@@ -452,14 +452,14 @@ function describeAccount(account: AccountSnapshot): string {
     account.hold === "refused" ? "token refused (401)" : "limit reached";
   const held =
     account.held && account.heldUntil !== null
-      ? `${cause}, held until ${utc(account.heldUntil)}`
+      ? `${cause}, held until ${utc(account.heldUntil, account.holdEstimated === true)}`
       : "not held";
   const readings =
     account.buckets.length === 0
       ? ["no rate-limit reading"]
       : account.buckets.map(
-          ({ bucket, utilization, expires }) =>
-            `${bucket} ${String(Math.round(utilization * 100))}% until ${utc(expires)}`,
+          ({ bucket, utilization, expires, estimated }) =>
+            `${bucket} ${String(Math.round(utilization * 100))}% until ${utc(expires, estimated)}`,
         );
   return [`${provider} ${account.name}`, held, ...readings].join("; ");
 }

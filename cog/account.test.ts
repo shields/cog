@@ -896,7 +896,7 @@ test("list fails with the loader's reason, and never shows a token", async () =>
   assert.deepEqual(out, []);
 });
 
-test("status prints one line for each account with times in UTC", async () => {
+test("status prints one line for each account with times in UTC, marking the gateway's estimates with ~", async () => {
   const { context, io } = fixture({
     status: {
       state: "usable",
@@ -919,7 +919,7 @@ test("status prints one line for each account with times in UTC", async () => {
               bucket: "7d",
               utilization: 1,
               expires: noon + 86_400_000,
-              estimated: false,
+              estimated: true,
             },
           ],
         },
@@ -945,9 +945,9 @@ test("status prints one line for each account with times in UTC", async () => {
   const { out } = io;
   await accountCommand(["status"], context, io);
   assert.deepEqual(out, [
-    "claude alpha; limit reached, held until 2026-11-24T12:00:00Z; 5h 42% until 2026-11-24T13:00:00Z; 7d 100% until 2026-11-25T12:00:00Z\n",
+    "claude alpha; limit reached, held until 2026-11-24T12:00:00Z; 5h 42% until 2026-11-24T13:00:00Z; 7d 100% until ~2026-11-25T12:00:00Z\n",
     "claude bravo; not held; no rate-limit reading\n",
-    "claude charlie; token refused (401), held until 2026-11-24T12:00:00Z; no rate-limit reading\n",
+    "claude charlie; token refused (401), held until ~2026-11-24T12:00:00Z; no rate-limit reading\n",
   ]);
 });
 
