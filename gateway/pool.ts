@@ -409,11 +409,21 @@ export class AccountPool {
           headerValue(headers, `anthropic-ratelimit-unified-${bucket}-reset`),
           now,
         );
-        state.buckets.set(bucket, {
-          utilization,
-          expires: reset ?? now + hour,
-          estimated: reset === null,
-        });
+        const known = state.buckets.get(bucket);
+        if (
+          reset === null &&
+          known &&
+          !known.estimated &&
+          known.expires > now
+        ) {
+          known.utilization = utilization;
+        } else {
+          state.buckets.set(bucket, {
+            utilization,
+            expires: reset ?? now + hour,
+            estimated: reset === null,
+          });
+        }
       }
     }
     if (status >= 200 && status < 300) {

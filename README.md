@@ -1242,10 +1242,11 @@ one object, with every time in milliseconds since the epoch:
   A bucket has `bucket` (the middle of the header name
   `anthropic-ratelimit-unified-BUCKET-utilization`: `5h`, `7d`, `7d_oi`),
   `utilization` (a fraction that can be more than one), `expires` (the
-  window's reset, or an hour after the reading when the provider gave no usable
-  one) and `estimated` (true when `expires` is that hour, so no window is known
-  to begin then). `cog account status` writes `~` before each time that is an
-  estimate: `held until ~...Z` and `until ~...Z`.
+  window's reset; for a reading with no usable one, the reset an earlier
+  reading gave while it is still ahead, or else an hour after the reading) and
+  `estimated` (true when `expires` is that hour, so no window is known to begin
+  then). `cog account status` writes `~` before each time that is an estimate:
+  `held until ~...Z` and `until ~...Z`.
 
 No token, path or error text appears, but any program in a VM can read every
 account's name and how full it is. A request that a program in a VM sends can

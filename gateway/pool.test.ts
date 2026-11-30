@@ -557,24 +557,25 @@ test("a later report replaces an earlier one for the same bucket, and an account
   assert.equal(pool.choose("vm-7", start + 10 * second).name, first);
 });
 
+const unusableResets: [string, string | undefined][] = [
+  ["absent", undefined],
+  ["in the past", epoch(start - hour)],
+  ["now", epoch(start)],
+  ["more than eight days ahead", epoch(start + 8 * day + second)],
+  ["absurdly far", "99999999999999"],
+  ["not a number", "soon"],
+  ["fractional", "1800003600.5"],
+  ["exponent", "1.8e9"],
+  ["negative", "-1800003600"],
+  ["zero", "0"],
+  ["empty", ""],
+  ["hex", "0x6b49d200"],
+  ["with a space", " 1800003600"],
+];
+
 test("a bucket without a usable reset lasts one hour", () => {
   const first = order("vm-7", trio)[0] ?? "";
-  const cases: [string, string | undefined][] = [
-    ["absent", undefined],
-    ["in the past", epoch(start - hour)],
-    ["now", epoch(start)],
-    ["more than eight days ahead", epoch(start + 8 * day + second)],
-    ["absurdly far", "99999999999999"],
-    ["not a number", "soon"],
-    ["fractional", "1800003600.5"],
-    ["exponent", "1.8e9"],
-    ["negative", "-1800003600"],
-    ["zero", "0"],
-    ["empty", ""],
-    ["hex", "0x6b49d200"],
-    ["with a space", " 1800003600"],
-  ];
-  for (const [name, reset] of cases) {
+  for (const [name, reset] of unusableResets) {
     const pool = trioPool();
     pool.observe(first, 200, utilization("0.95", reset), start);
     const row = pool.snapshot(start).find((entry) => entry.name === first);
@@ -591,6 +592,169 @@ test("a bucket without a usable reset lasts one hour", () => {
       name,
     );
   }
+});
+
+function firstBuckets(pool: AccountPool, first: string, at: number) {
+  return pool.snapshot(at).find((entry) => entry.name === first)?.buckets;
+}
+
+test("a reading without a reset keeps a known reset still ahead", () => {
+  const first = order("vm-7", trio)[0] ?? "";
+  const pool = trioPool();
+  pool.observe(first, 200, utilization("0.5", epoch(start + 2 * hour)), start);
+  pool.observe(first, 200, utilization("0.7"), start + second);
+  assert.deepEqual(firstBuckets(pool, first, start + second), [
+    {
+      bucket: "5h",
+      utilization: 0.7,
+      expires: start + 2 * hour,
+      estimated: false,
+    },
+  ]);
+});
+
+test("a reading whose reset is unusable keeps a known reset still ahead", () => {
+  const first = order("vm-7", trio)[0] ?? "";
+  for (const [name, reset] of unusableResets) {
+    const pool = trioPool();
+    pool.observe(
+      first,
+      200,
+      utilization("0.5", epoch(start + 2 * hour)),
+      start,
+    );
+    pool.observe(first, 200, utilization("0.7", reset), start);
+    assert.deepEqual(
+      firstBuckets(pool, first, start),
+      [
+        {
+          bucket: "5h",
+          utilization: 0.7,
+          expires: start + 2 * hour,
+          estimated: false,
+        },
+      ],
+      name,
+    );
+  }
+});
+
+test("a reading keeps the known reset of one bucket and replaces that of another", () => {
+  const first = order("vm-7", trio)[0] ?? "";
+  const pool = trioPool();
+  pool.observe(
+    first,
+    200,
+    [
+      ...utilization("0.5", epoch(start + 2 * hour)),
+      ...utilization("0.2", epoch(start + day), "7d"),
+    ],
+    start,
+  );
+  pool.observe(
+    first,
+    200,
+    [
+      ...utilization("0.6"),
+      ...utilization("0.3", epoch(start + 2 * day), "7d"),
+    ],
+    start + second,
+  );
+  assert.deepEqual(firstBuckets(pool, first, start + second), [
+    {
+      bucket: "5h",
+      utilization: 0.6,
+      expires: start + 2 * hour,
+      estimated: false,
+    },
+    {
+      bucket: "7d",
+      utilization: 0.3,
+      expires: start + 2 * day,
+      estimated: false,
+    },
+  ]);
+});
+
+test("a known reset keeps an account near its limit unchosen until the reset", () => {
+  const first = order("vm-7", trio)[0] ?? "";
+  const pool = trioPool();
+  pool.observe(first, 200, utilization("0.95", epoch(start + 3 * hour)), start);
+  pool.observe(first, 200, utilization("0.96"), start + hour);
+  assert.notEqual(pool.choose("vm-7", start + 2 * hour + second).name, first);
+  assert.equal(pool.choose("vm-7", start + 3 * hour).name, first);
+});
+
+test("a known reset restored after a restart is kept by a reading without one", () => {
+  const before = new AccountPool(makeAccounts("alpha"), null);
+  before.observe(
+    "alpha",
+    200,
+    utilization("0.5", epoch(start + 2 * hour)),
+    start,
+  );
+  const [row] = before.saved(start + second);
+  assert.ok(row);
+  const after = restoredFrom(row, start + second);
+  after.observe("alpha", 200, utilization("0.7"), start + second);
+  assert.deepEqual(after.snapshot(start + second)[0]?.buckets, [
+    {
+      bucket: "5h",
+      utilization: 0.7,
+      expires: start + 2 * hour,
+      estimated: false,
+    },
+  ]);
+});
+
+test("a reading without a reset renews a stand-in", () => {
+  const first = order("vm-7", trio)[0] ?? "";
+  const pool = trioPool();
+  pool.observe(first, 200, utilization("0.5"), start);
+  pool.observe(first, 200, utilization("0.7"), start + second);
+  assert.deepEqual(firstBuckets(pool, first, start + second), [
+    {
+      bucket: "5h",
+      utilization: 0.7,
+      expires: start + second + hour,
+      estimated: true,
+    },
+  ]);
+});
+
+test("a reading without a reset replaces a known reset that has passed", () => {
+  const first = order("vm-7", trio)[0] ?? "";
+  const pool = trioPool();
+  pool.observe(first, 200, utilization("0.5", epoch(start + hour)), start);
+  pool.observe(first, 200, utilization("0.7"), start + hour);
+  assert.deepEqual(firstBuckets(pool, first, start + hour), [
+    {
+      bucket: "5h",
+      utilization: 0.7,
+      expires: start + 2 * hour,
+      estimated: true,
+    },
+  ]);
+});
+
+test("a new known reset replaces the old one", () => {
+  const first = order("vm-7", trio)[0] ?? "";
+  const pool = trioPool();
+  pool.observe(first, 200, utilization("0.5", epoch(start + hour)), start);
+  pool.observe(
+    first,
+    200,
+    utilization("0.7", epoch(start + 3 * hour)),
+    start + second,
+  );
+  assert.deepEqual(firstBuckets(pool, first, start + second), [
+    {
+      bucket: "5h",
+      utilization: 0.7,
+      expires: start + 3 * hour,
+      estimated: false,
+    },
+  ]);
 });
 
 test("a reset up to eight days ahead is believed", () => {
