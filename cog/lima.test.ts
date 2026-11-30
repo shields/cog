@@ -140,19 +140,38 @@ test("the queries pass the formats and return the output without trailing newlin
   ]);
 });
 
-test("exists is the status of list -q, and any failure is absent", async () => {
+test("exists looks for the name among all instances", async () => {
   const { limactl, calls } = stub();
   const lima = createLima(limactl);
+  process.env.STUB_OUT = "t10\nt1";
+  onTestFinished(() => {
+    delete process.env.STUB_OUT;
+  });
   assert.equal(await lima.exists("t1"), true);
+  assert.equal(await lima.exists("t"), false);
+  process.env.STUB_OUT = "";
+  assert.equal(await lima.exists("t1"), false);
+  assert.deepEqual(calls(), [
+    ["--log-level", "error", "list", "-q"],
+    ["--log-level", "error", "list", "-q"],
+    ["--log-level", "error", "list", "-q"],
+  ]);
+});
+
+test("exists throws when limactl fails instead of reporting absent", async () => {
+  const { limactl } = stub();
+  const lima = createLima(limactl);
   process.env.STUB_STATUS = "1";
   onTestFinished(() => {
     delete process.env.STUB_STATUS;
   });
-  assert.equal(await lima.exists("t1"), false);
-  assert.deepEqual(calls(), [
-    ["list", "-q", "t1"],
-    ["list", "-q", "t1"],
-  ]);
+  await assert.rejects(
+    lima.exists("t1"),
+    (error: unknown) =>
+      error instanceof CommandFailed &&
+      error.status === 1 &&
+      error.message.includes("limactl list"),
+  );
 });
 
 test("a failing call names the subcommand and keeps the status", async () => {

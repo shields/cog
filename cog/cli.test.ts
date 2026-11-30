@@ -315,7 +315,7 @@ test("grant copies the user code before opening the verification URL on first au
   const { root } = sandbox();
   const bin = path.join(root, "bin");
   for (const [command, script] of Object.entries({
-    limactl: '[ "$*" = "list -q trial" ]',
+    limactl: '[ "$*" = "--log-level error list -q" ] && echo trial',
     gh: "echo 4242",
     pbcopy: '[ "$#" -eq 0 ] && /bin/cat >> "$COG_ROOT/prompt"',
     open: 'printf "\\n%s\\n" "$@" >> "$COG_ROOT/prompt"',

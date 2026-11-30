@@ -34,7 +34,9 @@ export interface ShellOptions {
 // unless a method says otherwise.
 export interface Lima {
   list(): Promise<void>;
-  // limactl list exits non-zero when no instance matches the name.
+  // Matches the name in the list of every instance, damaged ones included:
+  // limactl list -q NAME exits 1 both for an unknown name and for a failure,
+  // so its status cannot say which. A failure of limactl throws.
   exists(name: string): Promise<boolean>;
   hasGatewaySocket(name: string, socket: string): Promise<boolean>;
   isProtected(name: string): Promise<boolean>;
@@ -118,8 +120,17 @@ export function createLima(limactl: string): Lima {
   ): string[] => [limactl, "shell", ...shellArgs(name, command, options)];
   return {
     list: () => call("list", []),
+    // At its default level limactl warns on stderr of an empty LIMA_HOME and
+    // of each directory without lima.yaml, on every call.
     exists: async (name) =>
-      (await runStatus([limactl, "list", "-q", name], { quiet: true })) === 0,
+      (
+        await capture(
+          [limactl, "--log-level", "error", "list", "-q"],
+          label("list"),
+        )
+      )
+        .split("\n")
+        .includes(name),
     hasGatewaySocket: async (name, socket) => {
       const forwards = await output("list", [
         "--format",

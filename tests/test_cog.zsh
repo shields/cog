@@ -170,15 +170,13 @@ elif [[ -n ${LIMA_STUB_BLOCK:-} && $* == *"$LIMA_STUB_BLOCK"* ]]; then
     echo 'limactl stub timed out waiting for a signal' >&2
     exit 91
 fi
+[[ $1 != --log-level ]] || shift 2
 sub=$1
 shift
 case $sub in
 list)
     case ${1:-} in
-    -q)
-        grep -qx -- "$2" "$state/instances" || exit 1
-        echo "$2"
-        ;;
+    -q) cat "$state/instances" ;;
     --format)
         case $2 in
         '{{.Protected}}') [[ -e "$state/protected-$3" ]] && echo true || echo false ;;
@@ -777,7 +775,7 @@ assert_contains "the earlier codex flag is named as unknown" "unknown option --n
 new_case
 run_base none
 assert_eq "base succeeds" 0 "$RC"
-assert_eq "base call order" "list -q test-base
+assert_eq "base call order" "--log-level error list -q
 start --tty=false --name=test-base COG/lima/dev.yaml
 list --format {{len .Config.Mounts}} test-base
 shell test-base sh -c printf %s \"\$HOME\"
@@ -971,7 +969,7 @@ new_case test-base other
 : > "$STATE/protected-test-base"
 run_base none
 assert_eq "base over a protected base succeeds" 0 "$RC"
-assert_eq "base unprotects before deleting" "list -q test-base
+assert_eq "base unprotects before deleting" "--log-level error list -q
 list --format {{.Protected}} test-base
 unprotect test-base
 delete --tty=false --force test-base" "$(limactl_log | sed -n 1,4p)"
@@ -1277,6 +1275,16 @@ assert_eq "a history scan failure touches no VM" "" "$(limactl_log)"
 assert_eq "a history scan failure removes the staging directory" 0 "$(staging_dirs_left)"
 assert_contains "a history scan failure says why" "gitleaks found secrets in the repository history, or failed" "$OUT"
 
+new_case test-base
+EXTRA_ENV+=(LIMA_STUB_FAIL="list -q")
+run_base none
+assert_eq "base fails when limactl cannot list" 1 "$RC"
+assert_contains "base shows limactl's own error" "limactl: injected failure" "$OUT"
+assert_eq "base neither deletes nor starts a VM when limactl cannot list" 0 \
+    "$(grep -cE '^(start|delete) ' "$STATE/limactl.log" || true)"
+assert_eq "base keeps the existing base when limactl cannot list" 1 "$(grep -cx test-base "$STATE/instances")"
+assert_eq "base removes the staging directory when limactl cannot list" 0 "$(staging_dirs_left)"
+
 new_case
 echo 3 > "$STATE/mounts"
 run_base none
@@ -1526,7 +1534,7 @@ start_gateway
 run_cog new t1 --no-repo --no-codex
 assert_eq "an unconfigured Claude pool stops new" 1 "$RC"
 assert_contains "an unconfigured pool says to add an account" "the Claude pool has no account; run cog account add claude NAME, or pass --no-claude" "$OUT"
-assert_eq "an unconfigured pool changes no VM" 0 "$(grep -vc '^list ' "$STATE/limactl.log" || true)"
+assert_eq "an unconfigured pool changes no VM" 0 "$(grep -vcE '^(--log-level error )?list ' "$STATE/limactl.log" || true)"
 assert_eq "an unconfigured pool registers no VM" 0 "$(gateway_dump | jq '.instances | length')"
 assert_no_secret_leak "new with an unconfigured Claude pool"
 
@@ -1536,7 +1544,7 @@ start_gateway
 run_cog new t1 --no-repo --no-codex
 assert_eq "an unusable Claude pool stops new" 1 "$RC"
 assert_contains "an unusable pool gives its reason" "the Claude pool is not usable: account work is accessible to group or other; fix that (cog account rm claude NAME removes an account), or pass --no-claude" "$OUT"
-assert_eq "an unusable pool changes no VM" 0 "$(grep -vc '^list ' "$STATE/limactl.log" || true)"
+assert_eq "an unusable pool changes no VM" 0 "$(grep -vcE '^(--log-level error )?list ' "$STATE/limactl.log" || true)"
 assert_eq "an unusable pool registers no VM" 0 "$(gateway_dump | jq '.instances | length')"
 assert_no_secret_leak "new with an unusable Claude pool"
 
@@ -1706,6 +1714,24 @@ prepare_gateway
 run_cog grant missing shields/other
 assert_eq "github refuses a missing VM" 1 "$RC"
 assert_eq "github leaves policy unchanged for a missing VM" 0 "$(gateway_dump | jq '.instances | length')"
+assert_contains "github says a missing VM does not exist" "missing does not exist" "$OUT"
+
+new_case test-base t1
+prepare_gateway
+EXTRA_ENV+=(LIMA_STUB_FAIL="list -q")
+run_cog grant t1 shields/other
+assert_eq "github fails when limactl cannot list" 1 "$RC"
+assert_contains "github shows limactl's own error" "limactl: injected failure" "$OUT"
+assert_eq "github does not call a broken limactl's answer a missing VM" 0 "$(grep -c 'does not exist' <<<"$OUT" || true)"
+EXTRA_ENV=()
+
+new_gateway_case test-base
+EXTRA_ENV+=(LIMA_STUB_FAIL="list -q")
+run_cog new t1 --no-repo
+assert_eq "new fails when limactl cannot list" 1 "$RC"
+assert_contains "new shows limactl's own error" "limactl: injected failure" "$OUT"
+assert_eq "new does not call a broken limactl's answer a missing base" 0 "$(grep -c 'does not exist' <<<"$OUT" || true)"
+EXTRA_ENV=()
 
 new_gateway_case test-base t1
 register_vm t1

@@ -613,7 +613,11 @@ that exists, and gets the same rollback. A clone that failed, that the signal
 killed or that never started is never rolled back: a VM under the name may be
 another process's, and the partial copy that a killed clone leaves has no
 `lima.yaml`, which `limactl delete --force` refuses to delete. Remove that
-directory by hand; until then `cog new` says that the name exists. The staged
+directory by hand; until then `cog new` says that the name exists, since
+`lima.exists` finds the name in `limactl list -q`, which lists such a
+directory. A `limactl list` failure (a `LIMA_HOME` that is a file or cannot be
+read) shows limactl's own message on stderr and throws `CommandFailed` instead
+of reading as absent. The staged
 dotfiles tree, its history and `guest/` are scanned
 with gitleaks before anything enters a guest. Every `limactl` call
 reads `/dev/null` unless a pipe or file is meant for it, or it is the final
