@@ -1468,12 +1468,26 @@ test("listen rejects with EADDRINUSE when another listener holds the port", asyn
 });
 
 test("the listener is on ::1 only, so 127.0.0.1 on the same port is refused", async () => {
-  const proxy = await startProxy();
-  const refused = net.connect({ host: "127.0.0.1", port: proxy.port });
-  const error = await new Promise<NodeJS.ErrnoException>((resolve) => {
-    refused.once("error", resolve);
-  });
-  assert.equal(error.code, "ECONNREFUSED");
+  // Ports on 127.0.0.1 and ::1 are given out separately, so another program
+  // can hold 127.0.0.1 at the proxy's port. One refusal shows the proxy is not
+  // on 127.0.0.1; a connection on all five tries shows that it is.
+  let proxy: ConnectProxy | undefined;
+  let outcome = "";
+  for (let attempt = 0; attempt < 5 && outcome !== "ECONNREFUSED"; attempt++) {
+    proxy = await startProxy();
+    const probe = net.connect({ host: "127.0.0.1", port: proxy.port });
+    outcome = await new Promise<string>((resolve) => {
+      probe.once("error", (error: NodeJS.ErrnoException) => {
+        resolve(error.code ?? error.message);
+      });
+      probe.once("connect", () => {
+        probe.destroy();
+        resolve("connected");
+      });
+    });
+  }
+  assert.equal(outcome, "ECONNREFUSED");
+  assert(proxy);
   const open = net.connect({ host: "::1", port: proxy.port });
   onTestFinished(() => {
     open.destroy();
