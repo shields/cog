@@ -172,11 +172,18 @@
   reading without one keeps a provider's reset for that bucket that is still
   ahead) and each account `holdEstimated` (its `heldUntil` is a stand-in: the
   five minutes for a rejection with no usable reset, or a 401's ten; null when
-  not held); a hold that a stand-in does not move keeps its flag. `Control.pool`
-  takes an account without `holdEstimated` for one from an older gateway, and a
-  bucket whose `estimated` is not a boolean for invalid. Other methods and a
-  query string go upstream as for the health path. The Fireworks host sends this
-  path upstream too, though it answers the health path itself.
+  not held); a hold that a stand-in does not move keeps its flag. `observe`
+  drops a reading whose reset has passed, since it is of a window that has
+  ended, and, within one window, a reading of a request sent before the one
+  behind the stored reading, since responses arrive in a different order from
+  the requests and the provider may compute the header at admission. Otherwise
+  the latest reading replaces the last, so a reading that falls or a reset that
+  moves takes effect at once. The time a reading's request was sent is not
+  saved, so after a restart any new reading replaces a restored one.
+  `Control.pool` takes an account without `holdEstimated` for one from an older
+  gateway, and a bucket whose `estimated` is not a boolean for invalid. Other
+  methods and a query string go upstream as for the health path. The Fireworks
+  host sends this path upstream too, though it answers the health path itself.
   The same server answers `api.anthropic.com` and `api.fireworks.ai`, the
   third and fourth names on the leaf, for a guest whose `/etc/hosts` points
   those names at the relay. `guest/setup-github-gateway` maps the two GitHub

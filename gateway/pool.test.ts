@@ -557,6 +557,139 @@ test("a later report replaces an earlier one for the same bucket, and an account
   assert.equal(pool.choose("vm-7", start + 10 * second).name, first);
 });
 
+test("within a window, a reading of a request sent earlier is dropped, whichever arrives first", () => {
+  const first = order("vm-7", trio)[0] ?? "";
+  const reset = epoch(start + hour);
+  for (const [name, earlier, later, kept, expires, estimated] of [
+    ["a higher reading", "0.6", "0.95", 0.95, start + hour, false],
+    ["a lower reading", "0.95", "0.6", 0.6, start + hour, false],
+  ] as const) {
+    for (const [order_, late] of [
+      ["in order", "earlier"],
+      ["out of order", "later"],
+    ] as const) {
+      for (const [form, withReset] of [
+        ["with the reset", true],
+        ["without one", false],
+      ] as const) {
+        const label = `${name}, ${order_}, the late one ${form}`;
+        const pool = trioPool();
+        const send = (value: string, sentAt: number, at: number): void => {
+          pool.observe(
+            first,
+            200,
+            utilization(value, withReset ? reset : undefined),
+            at,
+            sentAt,
+          );
+        };
+        pool.observe(first, 200, utilization("0.1", reset), start, start);
+        const readings = [
+          [earlier, start + second],
+          [later, start + 2 * second],
+        ] as const;
+        const arrivals = late === "earlier" ? readings : readings.toReversed();
+        for (const [index, [value, sentAt]] of arrivals.entries()) {
+          send(value, sentAt, start + (3 + index) * second);
+        }
+        assert.deepEqual(
+          firstBuckets(pool, first, start + 5 * second),
+          [{ bucket: "5h", utilization: kept, expires, estimated }],
+          label,
+        );
+      }
+    }
+  }
+});
+
+test("a stand-in keeps the reading of the request sent last", () => {
+  const first = order("vm-7", trio)[0] ?? "";
+  const pool = trioPool();
+  pool.observe(
+    first,
+    200,
+    utilization("0.6"),
+    start + 2 * second,
+    start + second,
+  );
+  pool.observe(first, 200, utilization("0.95"), start + 3 * second, start);
+  assert.deepEqual(firstBuckets(pool, first, start + 3 * second), [
+    {
+      bucket: "5h",
+      utilization: 0.6,
+      expires: start + 2 * second + hour,
+      estimated: true,
+    },
+  ]);
+});
+
+test("a reading restored after a restart gives way to any new one", () => {
+  const before = new AccountPool(makeAccounts("alpha"), null);
+  before.observe("alpha", 200, utilization("0.95", epoch(start + hour)), start);
+  const [row] = before.saved(start);
+  assert.ok(row);
+  const after = restoredFrom(row, start + second);
+  after.observe(
+    "alpha",
+    200,
+    utilization("0.6", epoch(start + hour)),
+    start + second,
+    start - hour,
+  );
+  assert.deepEqual(after.snapshot(start + second)[0]?.buckets, [
+    { bucket: "5h", utilization: 0.6, expires: start + hour, estimated: false },
+  ]);
+});
+
+test("a reading with another reset still ahead replaces the window, earlier or later", () => {
+  const first = order("vm-7", trio)[0] ?? "";
+  const pool = trioPool();
+  pool.observe(first, 200, utilization("0.3", epoch(start + 2 * hour)), start);
+  pool.observe(
+    first,
+    200,
+    utilization("0.95", epoch(start + 2 * hour - second)),
+    start + second,
+  );
+  assert.deepEqual(firstBuckets(pool, first, start + second), [
+    {
+      bucket: "5h",
+      utilization: 0.95,
+      expires: start + 2 * hour - second,
+      estimated: false,
+    },
+  ]);
+  pool.observe(
+    first,
+    200,
+    utilization("0.1", epoch(start + 7 * hour)),
+    start + 2 * second,
+  );
+  assert.deepEqual(firstBuckets(pool, first, start + 2 * second), [
+    {
+      bucket: "5h",
+      utilization: 0.1,
+      expires: start + 7 * hour,
+      estimated: false,
+    },
+  ]);
+});
+
+test("a reading after the window has passed starts a new one", () => {
+  const first = order("vm-7", trio)[0] ?? "";
+  const pool = trioPool();
+  pool.observe(first, 200, utilization("0.95", epoch(start + hour)), start);
+  pool.observe(first, 200, utilization("0.2"), start + hour);
+  assert.deepEqual(firstBuckets(pool, first, start + hour), [
+    {
+      bucket: "5h",
+      utilization: 0.2,
+      expires: start + 2 * hour,
+      estimated: true,
+    },
+  ]);
+});
+
 const unusableResets: [string, string | undefined][] = [
   ["absent", undefined],
   ["in the past", epoch(start - hour)],
@@ -573,9 +706,13 @@ const unusableResets: [string, string | undefined][] = [
   ["with a space", " 1800003600"],
 ];
 
+const passedResets = new Set(["in the past", "now", "zero"]);
+
 test("a bucket without a usable reset lasts one hour", () => {
   const first = order("vm-7", trio)[0] ?? "";
-  for (const [name, reset] of unusableResets) {
+  for (const [name, reset] of unusableResets.filter(
+    ([name]) => !passedResets.has(name),
+  )) {
     const pool = trioPool();
     pool.observe(first, 200, utilization("0.95", reset), start);
     const row = pool.snapshot(start).find((entry) => entry.name === first);
@@ -615,7 +752,9 @@ test("a reading without a reset keeps a known reset still ahead", () => {
 
 test("a reading whose reset is unusable keeps a known reset still ahead", () => {
   const first = order("vm-7", trio)[0] ?? "";
-  for (const [name, reset] of unusableResets) {
+  for (const [name, reset] of unusableResets.filter(
+    ([name]) => !passedResets.has(name),
+  )) {
     const pool = trioPool();
     pool.observe(
       first,
@@ -702,6 +841,126 @@ test("a known reset restored after a restart is kept by a reading without one", 
       bucket: "5h",
       utilization: 0.7,
       expires: start + 2 * hour,
+      estimated: false,
+    },
+  ]);
+});
+
+test("a reading whose reset has passed is of an earlier window and is dropped", () => {
+  const first = order("vm-7", trio)[0] ?? "";
+  for (const [name, reset] of unusableResets.filter(([name]) =>
+    passedResets.has(name),
+  )) {
+    const empty = trioPool();
+    empty.observe(first, 200, utilization("0.97", reset), start);
+    assert.deepEqual(firstBuckets(empty, first, start), [], name);
+    for (const value of ["0.2", "0.97"]) {
+      const pool = trioPool();
+      pool.observe(
+        first,
+        200,
+        utilization("0.5", epoch(start + 2 * hour)),
+        start,
+      );
+      pool.observe(first, 200, utilization(value, reset), start + second);
+      assert.deepEqual(
+        firstBuckets(pool, first, start + second),
+        [
+          {
+            bucket: "5h",
+            utilization: 0.5,
+            expires: start + 2 * hour,
+            estimated: false,
+          },
+        ],
+        `${name} ${value}`,
+      );
+    }
+  }
+});
+
+test("a late reading of the window that ended does not fill the next one", () => {
+  const first = order("vm-7", trio)[0] ?? "";
+  const pool = trioPool();
+  pool.observe(first, 200, utilization("0.95", epoch(start + hour)), start);
+  pool.observe(
+    first,
+    200,
+    utilization("0.02", epoch(start + 6 * hour)),
+    start + hour + second,
+  );
+  pool.observe(
+    first,
+    200,
+    utilization("0.97", epoch(start + hour)),
+    start + hour + 2 * second,
+  );
+  pool.observe(
+    first,
+    200,
+    utilization("0.03", epoch(start + 6 * hour)),
+    start + hour + 3 * second,
+  );
+  assert.deepEqual(firstBuckets(pool, first, start + hour + 3 * second), [
+    {
+      bucket: "5h",
+      utilization: 0.03,
+      expires: start + 6 * hour,
+      estimated: false,
+    },
+  ]);
+  assert.equal(pool.choose("vm-7", start + hour + 3 * second).name, first);
+});
+
+test("a reading whose reset has passed starts no stand-in once the window has ended", () => {
+  const first = order("vm-7", trio)[0] ?? "";
+  for (const [name, reset, at] of [
+    ["the window that just ended", start + hour, start + hour + second],
+    ["the window at the moment it ends", start + hour, start + hour],
+    ["a window before it", start + hour / 2, start + 2 * hour],
+    ["a later window that has ended too", start + 6 * hour, start + 6 * hour],
+  ] as const) {
+    const pool = trioPool();
+    pool.observe(first, 200, utilization("0.95", epoch(start + hour)), start);
+    pool.observe(first, 200, utilization("0.97", epoch(reset)), at);
+    assert.deepEqual(firstBuckets(pool, first, at), [], name);
+    assert.equal(pool.choose("vm-7", at).name, first, name);
+    pool.observe(
+      first,
+      200,
+      utilization("0.02", epoch(at + 5 * hour)),
+      at + second,
+    );
+    assert.deepEqual(
+      firstBuckets(pool, first, at + second),
+      [
+        {
+          bucket: "5h",
+          utilization: 0.02,
+          expires: at + 5 * hour,
+          estimated: false,
+        },
+      ],
+      name,
+    );
+  }
+});
+
+test("a reading with a reset replaces a stand-in, even when the reset is sooner", () => {
+  const first = order("vm-7", trio)[0] ?? "";
+  const pool = trioPool();
+  pool.observe(first, 200, utilization("0.5"), start);
+  pool.observe(
+    first,
+    200,
+    utilization("0.6", epoch(start + hour / 2)),
+    start + second,
+  );
+  assert.deepEqual(firstBuckets(pool, first, start + second), [
+    {
+      bucket: "5h",
+      utilization: 0.6,
+      expires: start + hour / 2,
       estimated: false,
     },
   ]);

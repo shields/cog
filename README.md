@@ -509,9 +509,11 @@ each Codex one), and works without the gateway. `cog account status` asks the
 gateway for each account's hold (`limit reached` for a request that the rate
 limit rejected, `token refused (401)`) and, for each rate-limit window, its
 utilization and the time that reading lasts until (UTC, the window's reset when
-the provider gave one, and otherwise an hour after the reading). A time that the
-gateway chose itself has `~` before it. It fails with the reason when the pool
-is configured but unusable.
+the provider gave one, and otherwise an hour after the reading). Within one
+window the gateway keeps the reading of the request sent last, since responses
+to concurrent requests arrive out of order, and it drops a reading of a window
+that has ended. A time that the gateway chose itself has `~` before it. It fails
+with the reason when the pool is configured but unusable.
 
 The gateway keys an account's hold and rate-limit readings by name, so a renamed
 account starts with none, and the audit rows of earlier requests keep the old

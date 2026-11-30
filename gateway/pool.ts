@@ -179,6 +179,8 @@ interface Bucket {
   utilization: number;
   expires: number;
   estimated: boolean;
+  // When the request behind the reading was sent; 0 for a restored one.
+  sentAt: number;
 }
 
 interface Runtime {
@@ -201,12 +203,15 @@ function headerValue(
   return undefined;
 }
 
+function resetInstant(value: string | undefined): number | null {
+  return value === undefined || !epochSeconds.test(value)
+    ? null
+    : Number(value) * 1000;
+}
+
 function resetTime(value: string | undefined, now: number): number | null {
-  if (value === undefined || !epochSeconds.test(value)) {
-    return null;
-  }
-  const at = Number(value) * 1000;
-  return at > now && at - now <= eightDays ? at : null;
+  const at = resetInstant(value);
+  return at !== null && at > now && at - now <= eightDays ? at : null;
 }
 
 function believable(at: number, now: number): boolean {
@@ -277,6 +282,7 @@ function restore(saved: SavedAccount, now: number): Runtime | null {
         utilization,
         expires,
         estimated: estimated ?? true,
+        sentAt: 0,
       });
     }
   }
@@ -405,23 +411,37 @@ export class AccountPool {
       }
       const utilization = Number(value);
       if (Number.isFinite(utilization)) {
-        const reset = resetTime(
-          headerValue(headers, `anthropic-ratelimit-unified-${bucket}-reset`),
-          now,
+        const resetHeader = headerValue(
+          headers,
+          `anthropic-ratelimit-unified-${bucket}-reset`,
         );
+        const reset = resetTime(resetHeader, now);
+        const stated = resetInstant(resetHeader);
+        // A reading whose reset has passed is of a window that has ended,
+        // which `reset` cannot tell from one with no reset.
+        if (stated !== null && stated <= now) {
+          continue;
+        }
         const known = state.buckets.get(bucket);
-        if (
-          reset === null &&
-          known &&
-          !known.estimated &&
-          known.expires > now
-        ) {
+        const sameWindow =
+          known !== undefined &&
+          known.expires > now &&
+          (reset === null || (!known.estimated && reset === known.expires));
+        // Responses arrive out of order, and the provider may compute the
+        // header at admission, so within one window a reading of a request
+        // sent before the stored reading's is the older one.
+        if (sameWindow && startedAt < known.sentAt) {
+          continue;
+        }
+        if (sameWindow && !known.estimated) {
           known.utilization = utilization;
+          known.sentAt = startedAt;
         } else {
           state.buckets.set(bucket, {
             utilization,
             expires: reset ?? now + hour,
             estimated: reset === null,
+            sentAt: startedAt,
           });
         }
       }
