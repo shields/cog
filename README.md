@@ -219,11 +219,15 @@ casks before any secret is present, installs the gateway CA, relay and
 instructions, and prepares the selected checkout. It then installs secrets with
 `/usr/local/lib/cog/setup-secrets`, which reads each value from stdin. If
 setup fails or is interrupted after a successful clone, `cog` disables its
-registration and deletes the VM. If opening the shell fails after setup, the
-VM stays ready; reconnect with `limactl shell NAME`.
-`COG_CPUS` and `COG_MEMORY` (a whole number of GiB) override the size in
-`lima/dev.yaml` (6 CPUs and 16 GiB), and `COG_BASE` replaces the name
-`cog-base`.
+registration and deletes the VM. A signal that ends the clone before it finishes
+deletes nothing, since a VM under that name may be another run's. If the killed
+`limactl clone` left a directory without `lima.yaml` (`~/.lima/NAME`, or under
+`LIMA_HOME`), which `limactl delete --force` refuses to remove, `cog` prints its
+path and the `rm -rf` that removes it; until then `cog new` says that the name
+exists. If opening the shell fails after setup, the VM stays ready; reconnect
+with `limactl shell NAME`. `COG_CPUS` and `COG_MEMORY` (a whole number of GiB)
+override the size in `lima/dev.yaml` (6 CPUs and 16 GiB), and `COG_BASE`
+replaces the name `cog-base`.
 
 Tests replace the terminal and the gateway locations with `COG_PROMPT_INPUT`
 (a file supplying the first line for a hidden credential prompt) and

@@ -612,17 +612,22 @@ successful whatever `Interrupted` says, since `limactl clone` fails on a name
 that exists, and gets the same rollback. A clone that failed, that the signal
 killed or that never started is never rolled back: a VM under the name may be
 another process's, and the partial copy that a killed clone leaves has no
-`lima.yaml`, which `limactl delete --force` refuses to delete. Remove that
-directory by hand; until then `cog new` says that the name exists, since
-`lima.exists` finds the name in `limactl list -q`, which lists such a
-directory. A `limactl list` failure (a `LIMA_HOME` that is a file or cannot be
-read) shows limactl's own message on stderr and throws `CommandFailed` instead
-of reading as absent. The staged
-dotfiles tree, its history and `guest/` are scanned
-with gitleaks before anything enters a guest. Every `limactl` call
-reads `/dev/null` unless a pipe or file is meant for it, or it is the final
-shell, so that none swallows what was typed for the shell; `tests/test_cog.zsh`
-holds a line in cog's stdin and checks that only the final shell reads it.
+`lima.yaml`, which `limactl delete --force` refuses to delete. When a signal
+ends `cog new` while `limactl clone` runs, and the directory under `LIMA_HOME`
+(default `~/.lima` under the configured `HOME`) holds no `lima.yaml`, `cog`
+prints a note naming it and the `rm -rf` of it, quoted for a shell, so that the
+user removes it by hand. A directory that cannot be examined gets a note that
+says so, not an error that replaces the interruption. `cog` never deletes it,
+and until then `cog new` says that the name exists, since `lima.exists` finds
+the name in `limactl list -q`, which lists such a directory. A clone that fails
+with no signal, or that a signal reaches before `limactl` starts, prints no
+note. A `limactl list` failure (a `LIMA_HOME` that is a file or cannot be read)
+shows limactl's own message on stderr and throws `CommandFailed` instead of
+reading as absent. The staged dotfiles tree, its history and `guest/` are
+scanned with gitleaks before anything enters a guest. Every `limactl` call reads
+`/dev/null` unless a pipe or file is meant for it, or it is the final shell, so
+that none swallows what was typed for the shell; `tests/test_cog.zsh` holds a
+line in cog's stdin and checks that only the final shell reads it.
 `cog base` never reads cog's stdin, including during staging.
 The proxy URL holds a key. cog writes it with `writeSecretFile` and never
 prints it, passes it or puts it in an environment. dotfiles' `c` exports it as

@@ -122,7 +122,9 @@ STUB
 # exists fails, as limactl's does. A call to a subcommand named in
 # $LIMA_STUB_SNAPSHOT saves the gateway's state to
 # $LIMA_STUB_STATE/snapshots/CALL.json before it does anything. The guest shell
-# check answers $LIMA_STUB_GUEST_CHECK, "done" by default.
+# check answers $LIMA_STUB_GUEST_CHECK, "done" by default. A blocked call that
+# a signal kills leaves the directory $LIMA_STUB_PARTIAL names, as a clone that
+# died during the copy does.
 cat > "$STUBS/limactl" <<'STUB'
 #!/bin/bash
 state=$LIMA_STUB_STATE
@@ -163,6 +165,7 @@ elif [[ -n ${LIMA_STUB_BLOCK:-} && $* == *"$LIMA_STUB_BLOCK"* ]]; then
     trap 'trap - INT; kill -INT "$$"' INT
     trap 'trap - TERM; kill -TERM "$$"' TERM
     trap 'trap - QUIT; kill -QUIT "$$"' QUIT
+    [[ -z ${LIMA_STUB_PARTIAL:-} ]] || mkdir -p "$LIMA_STUB_PARTIAL"
     : > "$state/blocked"
     for _ in {1..400}; do
         /bin/sleep 0.05
@@ -1906,6 +1909,20 @@ for entry in HUP:129 INT:130 TERM:143; do
     run_cog_signal "$signal" new t1 --repo shields/dotfiles
     assert_eq "$signal during a clone that is killed: new ends with the signal's status" "$expected" "$RC"
     assert_eq "$signal during a clone that is killed: nothing is deleted" 0 "$(grep -c '^delete ' "$STATE/limactl.log" || true)"
+    assert_eq "$signal during a clone that is killed with no directory: no note" 0 "$([[ $OUT == *"remove it with"* ]] && echo 1 || echo 0)"
+
+    new_gateway_case test-base
+    EXTRA_ENV+=(LIMA_STUB_BLOCK="clone --tty=false" LIMA_STUB_PARTIAL="$HOME_DIR/.lima/t1")
+    run_cog_signal "$signal" new t1 --repo shields/dotfiles
+    assert_eq "$signal during a clone that leaves a partial directory: new ends with the signal's status" "$expected" "$RC"
+    assert_contains "$signal during a clone that leaves a partial directory: new names it" "remove it with: rm -rf $HOME_DIR/.lima/t1" "$OUT"
+    assert_eq "$signal during a clone that leaves a partial directory: new leaves it" 1 "$([[ -d $HOME_DIR/.lima/t1 ]] && echo 1 || echo 0)"
+    assert_eq "$signal during a clone that leaves a partial directory: nothing is deleted" 0 "$(grep -c '^delete ' "$STATE/limactl.log" || true)"
+
+    new_gateway_case test-base
+    EXTRA_ENV+=(LIMA_STUB_BLOCK="clone --tty=false" LIMA_STUB_PARTIAL="$TMPBASE/lima home$CASE_N/t1" LIMA_HOME="$TMPBASE/lima home$CASE_N")
+    run_cog_signal "$signal" new t1 --repo shields/dotfiles
+    assert_contains "$signal during a clone with LIMA_HOME set: new names the directory there, quoted" "remove it with: rm -rf '$TMPBASE/lima home$CASE_N/t1'" "$OUT"
 
     new_gateway_case test-base
     EXTRA_ENV+=(LIMA_STUB_BLOCK="clone --tty=false" LIMA_STUB_SURVIVE=1 LIMA_STUB_RIVAL=t1)

@@ -12,6 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+import fs from "node:fs";
 import path from "node:path";
 import {
   codexPlaceholderLogin,
@@ -266,6 +267,51 @@ function cleanupNote(text: string): void {
   } catch {
     // A closed terminal cannot take a diagnostic but the VM still needs cleanup.
   }
+}
+
+// A killed limactl clone leaves a directory without lima.yaml, which
+// limactl delete --force refuses to remove. The note is only for that state: a
+// directory with lima.yaml is a VM, and a missing one means nothing was left.
+// Nothing is deleted, since the directory may be another run's clone in
+// progress.
+export function partialCloneNote(
+  name: string,
+  home: string,
+): string | undefined {
+  const configured = process.env.LIMA_HOME;
+  // Printed absolute, so that the command works from any directory.
+  const directory = path.resolve(
+    configured === undefined || configured === ""
+      ? path.join(home, ".lima")
+      : configured,
+    name,
+  );
+  const present = (target: string): boolean => {
+    try {
+      fs.lstatSync(target);
+      return true;
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === "ENOENT") return false;
+      throw error;
+    }
+  };
+  const removal = `rm -rf ${shellWord(directory)}`;
+  try {
+    return present(directory) && !present(path.join(directory, "lima.yaml"))
+      ? `cog: the clone was interrupted and may have left ${directory}; if no other cog new is cloning ${name}, remove it with: ${removal}`
+      : undefined;
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException).code ?? "an error";
+    return `cog: cannot tell whether the interrupted clone left ${directory} (${code}); if it did, and it holds no lima.yaml, and no other cog new is cloning ${name}, remove it with: ${removal}`;
+  }
+}
+
+// A path that a user pastes into a shell must stay one word whatever HOME or
+// LIMA_HOME holds.
+function shellWord(text: string): string {
+  return /^[\w@%+=:,./-]+$/u.test(text)
+    ? text
+    : `'${text.replaceAll("'", "'\\''")}'`;
 }
 
 const probe = (seconds: string, url: string): string[] => [
@@ -597,6 +643,12 @@ export async function newVM(
     const cloneSucceeded =
       error instanceof Interrupted && error.childStatus === 0;
     if (!ownsClone && !cloneSucceeded) {
+      if (error instanceof Interrupted && error.childStatus !== undefined) {
+        const leftover = partialCloneNote(name, context.config.home);
+        if (leftover !== undefined) {
+          cleanupNote(leftover);
+        }
+      }
       throw error;
     }
     // A hangup that arrived during synchronous work, such as the openssl of

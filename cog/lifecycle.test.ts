@@ -13,6 +13,7 @@
 // limitations under the License.
 
 import assert from "node:assert/strict";
+import * as fs from "node:fs";
 import {
   mkdirSync,
   mkdtempSync,
@@ -32,7 +33,7 @@ import {
 import { codexPlaceholderLogin } from "../gateway/models.ts";
 import { State } from "../gateway/state.ts";
 import { grant, list, remove } from "./commands/lifecycle.ts";
-import { newVM } from "./commands/new.ts";
+import { newVM, partialCloneNote } from "./commands/new.ts";
 import { loadConfig } from "./config.ts";
 import { CommandFailed, Interrupted } from "./errors.ts";
 import { signals } from "./proc.ts";
@@ -923,6 +924,142 @@ test.each([
     assert.ok(
       calls.every(([method]) => method !== "remove" && method !== "disable"),
     );
+  },
+);
+
+function withLimaHome(value: string | undefined): void {
+  const saved = process.env.LIMA_HOME;
+  if (value === undefined) delete process.env.LIMA_HOME;
+  else process.env.LIMA_HOME = value;
+  onTestFinished(() => {
+    if (saved === undefined) delete process.env.LIMA_HOME;
+    else process.env.LIMA_HOME = saved;
+  });
+}
+
+function captureNotes(): string[] {
+  const notes: string[] = [];
+  const write = fs.writeSync;
+  const spy = spyOn(fs, "writeSync").mockImplementation(((
+    descriptor: number,
+    data: Uint8Array,
+    offset: number | null = 0,
+  ) => {
+    const start = offset ?? 0;
+    if (descriptor !== 2) return write(descriptor, data, start);
+    notes.push(Buffer.from(data).subarray(start).toString());
+    return data.length - start;
+  }) as typeof fs.writeSync);
+  onTestFinished(() => {
+    spy.mockRestore();
+  });
+  return notes;
+}
+
+test.each([
+  ["holds no lima.yaml", true, false, true],
+  ["holds a lima.yaml", true, true, false],
+  ["does not exist", false, false, false],
+] as const)(
+  "the note for a clone killed by a signal: the directory %s",
+  (_, exists, configured, noted) => {
+    const limaHome = home();
+    if (exists) {
+      mkdirSync(path.join(limaHome, "vm"));
+    }
+    if (configured) {
+      writeFileSync(path.join(limaHome, "vm", "lima.yaml"), "");
+    }
+    withLimaHome(limaHome);
+    const text = partialCloneNote("vm", "/unused");
+    if (noted) {
+      assert.ok(
+        text?.endsWith(`remove it with: rm -rf ${path.join(limaHome, "vm")}`),
+      );
+    } else {
+      assert.equal(text, undefined);
+    }
+  },
+);
+
+test.each([
+  ["is unset", undefined],
+  ["is empty", ""],
+] as const)(
+  "the note for a clone killed by a signal looks in the home's .lima when LIMA_HOME %s",
+  (_, value) => {
+    const base = home();
+    mkdirSync(path.join(base, ".lima", "vm"), { recursive: true });
+    withLimaHome(value);
+    assert.ok(
+      partialCloneNote("vm", base)?.endsWith(
+        `rm -rf ${path.join(base, ".lima", "vm")}`,
+      ),
+    );
+  },
+);
+
+test("the note for a clone killed by a signal quotes a directory that a shell would split", () => {
+  const limaHome = path.join(home(), "it's here");
+  mkdirSync(path.join(limaHome, "vm"), { recursive: true });
+  withLimaHome(limaHome);
+  assert.ok(
+    partialCloneNote("vm", "/unused")?.endsWith(
+      `rm -rf '${limaHome.replaceAll("'", "'\\''")}/vm'`,
+    ),
+  );
+});
+
+test("the note for a clone killed by a signal gives a relative LIMA_HOME as an absolute path", () => {
+  const limaHome = home();
+  mkdirSync(path.join(limaHome, "vm"));
+  withLimaHome(path.relative(process.cwd(), limaHome));
+  assert.ok(
+    partialCloneNote("vm", "/unused")?.endsWith(
+      `rm -rf ${path.join(limaHome, "vm")}`,
+    ),
+  );
+});
+
+test("the note for a clone killed by a signal says so when it cannot look", () => {
+  const limaHome = home();
+  writeFileSync(path.join(limaHome, "file"), "");
+  withLimaHome(path.join(limaHome, "file"));
+  const text = partialCloneNote("vm", "/unused");
+  assert.ok(text?.includes("cannot tell whether"));
+  assert.ok(text?.includes("ENOTDIR"));
+});
+
+test.each([
+  ["a clone that a signal killed", new Interrupted(143, 143), true],
+  [
+    "a clone that a signal ended after it failed",
+    new Interrupted(143, 1),
+    true,
+  ],
+  ["a clone that never started", new Interrupted(143), false],
+  ["a clone that failed with no signal", new Error("clone failed"), false],
+] as const)(
+  "new names a directory that %s leaves: %s",
+  async (_, failure, noted) => {
+    const limaHome = home();
+    mkdirSync(path.join(limaHome, "vm"));
+    withLimaHome(limaHome);
+    const notes = captureNotes();
+    const { calls, context } = fixture();
+    context.lima.clone = () => {
+      if (failure instanceof Interrupted) {
+        process.emit("SIGTERM", "SIGTERM");
+      }
+      return Promise.reject(failure);
+    };
+    await assert.rejects(newVM(noSecrets, context), failure);
+    assert.equal(
+      notes.some((text) => text.includes("remove it with")),
+      noted,
+    );
+    assert.ok(calls.every(([method]) => method !== "remove"));
+    assert.ok(statSync(path.join(limaHome, "vm")).isDirectory());
   },
 );
 
