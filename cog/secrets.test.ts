@@ -23,7 +23,6 @@ import {
   readFileSync,
   rmSync,
   statSync,
-  symlinkSync,
   writeFileSync,
 } from "node:fs";
 import os from "node:os";
@@ -33,7 +32,6 @@ import { compareCodeUnits } from "../gateway/policy.ts";
 import { CogError } from "./errors.ts";
 import {
   promptClaudeToken,
-  readCodexAuth,
   setOneWord,
   toBytes,
   writeSecretFile,
@@ -122,89 +120,6 @@ describe("setOneWord", () => {
       spaces,
     );
     assert.deepEqual(toBytes(word), bytes);
-  });
-});
-
-describe("the Codex login", () => {
-  const login = (content: string | Uint8Array): string => {
-    const dir = directory();
-    const file = path.join(dir, "auth.json");
-    writeFileSync(file, content);
-    return message(() => readCodexAuth(file));
-  };
-
-  test("a JSON object is returned byte for byte", () => {
-    const file = path.join(directory(), "auth.json");
-    const bytes = Buffer.from(
-      `{"tokens": {"access_token": "${marker}"}}\n`,
-      "utf8",
-    );
-    writeFileSync(file, bytes);
-    assert.deepEqual(Buffer.from(readCodexAuth(file)), bytes);
-    writeFileSync(file, " {}  ");
-    assert.equal(Buffer.from(readCodexAuth(file)).toString(), " {}  ");
-  });
-
-  test("anything that is not one JSON object is refused without quoting it", () => {
-    for (const content of [
-      `{"tokens": {"access_token": "${marker}"`,
-      marker,
-      `["${marker}"]`,
-      `{"access_token": "${marker}"} {"again": "${marker}"}`,
-      `{"access_token": "${marker}"} trailing`,
-      `{'access_token': '${marker}'}`,
-      `{"access_token": "${marker}",}`,
-      `"${marker}"`,
-      "null",
-      "12",
-      "true",
-      Uint8Array.from([0x7b, 0xff, 0xfe]),
-    ]) {
-      const text = login(content);
-      assert.match(
-        text,
-        / is not a JSON object; run codex login on this Mac again, or pass --no-codex$/,
-      );
-      assert.equal(text.includes(marker), false);
-    }
-  });
-
-  test("the checks run in order: exists, regular, readable, not empty", () => {
-    const dir = directory();
-    const missing = path.join(dir, "missing");
-    assert.match(
-      message(() => readCodexAuth(missing)),
-      /does not exist; Codex keeps its login in the OS credential store when cli_auth_credentials_store/,
-    );
-    const dangling = path.join(dir, "dangling");
-    symlinkSync(missing, dangling);
-    assert.match(
-      message(() => readCodexAuth(dangling)),
-      /does not exist;/,
-    );
-    assert.equal(
-      message(() => readCodexAuth(dir)),
-      `${dir} is not a regular file; remove it, or pass --no-codex`,
-    );
-    const empty = path.join(dir, "empty");
-    writeFileSync(empty, "");
-    assert.equal(
-      message(() => readCodexAuth(empty)),
-      `${empty} is empty; run codex login on this Mac again, or pass --no-codex`,
-    );
-  });
-
-  test("an unreadable file says so", () => {
-    if (process.getuid?.() === 0) {
-      return;
-    }
-    const locked = path.join(directory(), "locked");
-    writeFileSync(locked, "{}");
-    chmodSync(locked, 0o000);
-    assert.equal(
-      message(() => readCodexAuth(locked)),
-      `cannot read ${locked}; run codex login on this Mac again, or pass --no-codex`,
-    );
   });
 });
 

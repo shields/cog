@@ -27,7 +27,6 @@ test("the defaults come from HOME alone", () => {
     promptInput: "",
     tailscaleFile: "/h/.config/secrets/cog/tailscale-oauth.json",
     fireworksKeyFile: "/h/.config/secrets/FIREWORKS_API_KEY",
-    codexAuthFile: "/h/.codex/auth.json",
     defaultDotfiles: "/h/src/github.com/shields/dotfiles",
   });
 });

@@ -18,6 +18,8 @@
 //   register lima:NAME SOCKET    registers a VM without telling the daemon
 //   seed-auth OWNER/REPO...      stores fake GitHub App authorizations
 //   seed-expired OWNER/REPO...   stores fake ones whose tokens have expired
+//   codex-login                  prints the placeholder Codex login for the
+//                                time zero, as cog new builds it
 
 import {
   chmodSync,
@@ -28,6 +30,7 @@ import {
 } from "node:fs";
 import path from "node:path";
 import { ensureCertificates } from "../gateway/cert.ts";
+import { codexPlaceholderLogin } from "../gateway/models.ts";
 import { normalizeRepository } from "../gateway/policy.ts";
 import { State } from "../gateway/state.ts";
 
@@ -116,6 +119,10 @@ function main(verb: string | undefined, args: string[]): void {
     ensureCertificates(location.secrets);
     return;
   }
+  if (verb === "codex-login") {
+    process.stdout.write(`${codexPlaceholderLogin(new Date(0))}\n`);
+    return;
+  }
   const state = new State(location.state);
   try {
     switch (verb) {
@@ -141,7 +148,7 @@ function main(verb: string | undefined, args: string[]): void {
       }
       default: {
         throw new Error(
-          "usage: gateway_state.ts {certificates|dump|register|seed-auth|seed-expired}",
+          "usage: gateway_state.ts {certificates|codex-login|dump|register|seed-auth|seed-expired}",
         );
       }
     }

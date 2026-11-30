@@ -18,6 +18,7 @@ import {
   classifyModel,
   codexError,
   codexPlaceholderCredential,
+  codexPlaceholderLogin,
   codexRefusal,
   hasNoBody,
   isCodexLent,
@@ -753,6 +754,34 @@ test("the Codex placeholder is an unsigned token whose only claim is an expiry i
     new Date(4_102_444_800 * 1000).toISOString(),
     "2100-01-01T00:00:00.000Z",
   );
+});
+
+test("the Codex placeholder login is one line of JSON that holds only placeholders", () => {
+  const now = new Date("2026-11-30T12:34:56.789Z");
+  const text = codexPlaceholderLogin(now);
+  assert.equal(text.includes("\n"), false);
+  const login = JSON.parse(text) as Record<string, unknown>;
+  assert.deepEqual(Object.keys(login), ["auth_mode", "tokens", "last_refresh"]);
+  assert.equal(login.auth_mode, "chatgpt");
+  assert.equal(login.last_refresh, "2026-11-30T12:34:56.789Z");
+  const tokens = login.tokens as Record<string, string>;
+  assert.deepEqual(Object.keys(tokens), [
+    "id_token",
+    "access_token",
+    "refresh_token",
+  ]);
+  assert.equal(tokens.access_token, codexPlaceholderCredential);
+  assert.equal(tokens.refresh_token, "cog");
+  const [header, claims, signature, ...rest] = (tokens.id_token ?? "").split(
+    ".",
+  );
+  assert.deepEqual(rest, []);
+  assert.equal(signature, "cog");
+  const decode = (part: string | undefined = ""): unknown =>
+    JSON.parse(Buffer.from(part, "base64url").toString());
+  assert.deepEqual(decode(header), { alg: "none", typ: "JWT" });
+  assert.deepEqual(decode(claims), {});
+  assert.notEqual(codexPlaceholderLogin(new Date(now.getTime() + 1000)), text);
 });
 
 test("the Codex login is lent only to the six method and path pairs, compared exactly", () => {

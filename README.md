@@ -463,15 +463,19 @@ affected. A base built before the gateway marker became `/etc/cog-gateway` also
 needs `cog base` again: its dotfiles read the earlier marker name, so a VM from
 it gets the new marker and its shell and hooks do not see it.
 
-At the end of setup, when Claude or Fireworks is wired, `cog new` runs the guest
-user's interactive zsh and checks that it exports `NODE_EXTRA_CA_CERTS` as the
-system bundle (`/etc/ssl/certs/ca-certificates.crt`), which holds the gateway's
-CA, and, unless `--no-claude`, `CLAUDE_CODE_OAUTH_TOKEN` as the
-placeholder `cog`. Only the words `ca`, `token` and `done` leave the guest,
-never a value. If it fails, the VM is deleted and its registration disabled,
-with a message of the form `NAME's shell is not set up for Claude through the
-gateway: PROBLEMS; the base was built from dotfiles that lack this, so update
-the dotfiles checkout and run cog base again`. When `limactl` cannot run the
+At the end of setup, when Claude, Fireworks or Codex is wired, `cog new` runs
+the guest user's interactive zsh and checks that it exports
+`NODE_EXTRA_CA_CERTS` as the system bundle
+(`/etc/ssl/certs/ca-certificates.crt`), which holds the gateway's CA, and,
+unless `--no-claude`, `CLAUDE_CODE_OAUTH_TOKEN` as the placeholder `cog`. With
+only Codex wired the check is the first alone, though Codex's client does not
+read that variable: it trusts the system's roots and the file that
+`CODEX_CA_CERTIFICATE`, or else `SSL_CERT_FILE`, names. Only the words `ca`,
+`token` and `done` leave the guest, never a value. If it fails, the VM is deleted and its
+registration disabled, with a message of the form `NAME's shell is not set up
+for Claude and Codex through the gateway: PROBLEMS; the base was built from
+dotfiles that lack this, so update the dotfiles checkout and run cog base
+again`, where the names are those that were wired. When `limactl` cannot run the
 check at all, as when the connection to the VM drops, the VM is deleted in the
 same way, and the message gives its status and says to run `cog new` again,
 since that failure shows nothing about the dotfiles.
@@ -669,16 +673,14 @@ What this does not do, and what it costs:
 
 The gateway can hold Codex logins (ChatGPT sign-ins) on the Mac and serve
 `chatgpt.com` as a third model host, as it serves `api.anthropic.com` and
-`api.fireworks.ai`. **Guests are not wired to it yet:** `cog new`, `guest/` and
-the Cloudflare code are unchanged, no VM maps `chatgpt.com` to the relay, and
-the Codex login that `cog new` copies from the Mac is the one described under
-"The rest". That does not keep a VM out: the leaf names `chatgpt.com` and each
-VM's listener picks the host by the `Host` header alone, so a program in any
-enabled VM that connects to the relay on `127.0.0.1:443` with
-`Host: chatgpt.com` (`curl --resolve` needs no `/etc/hosts` edit) is lent the
-login as soon as an account exists. Nothing here has been checked against a real
-guest or a live `chatgpt.com`; the tests use local stubs for the provider, the
-token endpoint and the revoke endpoint.
+`api.fireworks.ai`. `cog new` wires a Lima guest to it, unless `--no-codex`:
+see "Codex in a VM" below. The Cloudflare code does not wire Codex. The
+leaf names `chatgpt.com` and each VM's listener picks the host by the `Host`
+header alone, so a program in any enabled VM that connects to the relay on
+`127.0.0.1:443` with `Host: chatgpt.com` (`curl --resolve` needs no `/etc/hosts`
+edit) is lent the login as soon as an account exists, wired or not. The tests
+use local stubs for the provider, the token endpoint and the revoke endpoint, so
+the checks at the end of this README are what tries the real ones.
 
 Add an account with `cog account add codex NAME` (NAME follows the rule for
 Claude accounts). It refuses a NAME that exists, makes a login directory
@@ -788,6 +790,55 @@ forgets them.
 No token, account ID or text from the provider's error bodies reaches a log, an
 audit row, an admin answer or a message.
 
+#### Codex in a VM
+
+`cog new` asks the gateway (`GET /codex`, after a sync) before it clones the
+base, and fails when there is no account, when the store is unusable, or when no
+account is in use because every one is unusable; the message says to run
+`cog account add codex NAME` (no account), to fix the entry by hand in
+`codex-pool/` (an unusable store, which `cog account rm codex NAME` cannot
+clear), to run `cog account rm codex NAME` for each account and add one again
+(every account unusable, which the message lists with its reason), or to pass
+`--no-codex`. A gateway from an older install answers 404, and `cog new` then
+says to run `./install.sh`. When both the Claude and the Codex check run,
+`cog new` asks the gateway to sync once for the two.
+
+`setup-model-gateway codex` then maps `chatgpt.com` to `127.0.0.1` in the VM's
+`/etc/hosts`, as it does for the other names, and appends
+
+```toml
+[features]
+apps = false
+plugins = false
+```
+
+to `/etc/codex/requirements.toml`, which `setup-github-gateway` wrote for the
+push instructions. Codex reads that file above `~/.codex/config.toml`, so the
+two features stay off in a VM. The script writes a temporary file beside it and
+renames it over it with mode 0644, keeps the existing content, and changes
+nothing when the block is already there. A `[features]` table of any other
+shape, or a missing or unreadable `requirements.toml`, makes it fail before it
+changes either file. `cog new` probes `https://chatgpt.com/__cog__/health` from
+the VM, and writes a placeholder login to `~/.codex/auth.json` in the VM through
+`setup-secrets CODEX_AUTH` (directory 0700, file 0600): ChatGPT mode, the
+placeholder above as the access token, `cog` as the refresh token, and an
+unsigned ID token with no claims. No real token reaches the VM. If setup fails
+after the clone, `cog new` deletes the VM, as for the other models. The shell
+check at the end of setup (see "Claude Code") covers a VM with only Codex wired
+too.
+
+What a wired VM loses: the WebSocket transport (the gateway answers an `Upgrade`
+request with 426, and Codex falls back to HTTP), and what Codex does outside the
+six pairs above, such as apps and connectors, plugin sync, `codex cloud` and
+telemetry, since the VM maps the name and the gateway answers a placeholder
+request for any other method, path or query with 404. The ChatGPT web app is
+not lent the login either: a request with no `Authorization` goes to
+`chatgpt.com` as sent, and one with any other is refused with 403.
+`--no-codex` leaves all of it out (no check, no mapping, no placeholder), for a
+VM that will use `codex login --device-auth`. A base built before
+`setup-model-gateway` knew `codex` makes `cog new` fail and delete the VM until
+`cog base` rebuilds it, so run `cog base` again after installing this version.
+
 What a guest can read, as soon as an account exists: the gateway passes
 responses through untouched, so a request to `GET /backend-api/wham/usage`
 returns what ChatGPT reports for the account, such as its identifiers, address,
@@ -816,18 +867,12 @@ the six paths. The login's tokens stay on the Mac.
   Claude pool and GitHub are unaffected. A request with no credential goes
   through as sent. A base built before `setup-model-gateway` knew `fireworks`
   makes `cog new` fail and delete the VM until `cog base` rebuilds the base.
-- Codex's login on the Mac, `~/.codex/auth.json` (the file OpenAI documents
-  copying to a headless machine), goes to `setup-secrets CODEX_AUTH`, which
-  checks that it is a JSON object and writes it to the same path in the VM
-  (directory 0700, file 0600). `cog new` fails before it makes the VM when the
-  file is missing, not a regular file, unreadable, empty or not a JSON object.
-  The file exists only when `cli_auth_credentials_store` in
-  `~/.codex/config.toml` is `file`: with `keyring` or `auto` Codex keeps the
-  login in the Keychain, and OpenAI says the copy does not apply then. So set
-  `cli_auth_credentials_store = "file"` and run `codex login` on the Mac first.
-  `--no-codex` skips it, and then says to run `codex login --device-auth`
-  in the VM, after you turn on device code login in ChatGPT's security
-  settings.
+- Codex's login is not copied. Unless `--no-codex`, `cog new` writes the
+  placeholder login described under "Codex in a VM" to `~/.codex/auth.json` in
+  the VM through `setup-secrets CODEX_AUTH`, which checks that it is a JSON
+  object. The Mac's own `~/.codex/auth.json` is never read. `--no-codex` skips
+  it, and then says to run `codex login --device-auth` in the VM, after you turn
+  on device code login in ChatGPT's security settings.
 
 ## What is isolated
 
@@ -876,14 +921,14 @@ Not isolated:
   every possible GitHub connection through itself. It does keep its app tokens
   off the VM; the policy is a boundary around those tokens, not around arbitrary
   network traffic or credentials acquired by the guest.
-- The Codex login in the VM. Agents can read and send it to public addresses.
-  The VM has no GitHub App token or refresh token.
+- A login that a VM makes for itself, such as `codex login --device-auth` after
+  `--no-codex`. Agents can read and send it to public addresses. A wired VM
+  holds no Codex token, no GitHub App token and no refresh token.
 - What a Codex account on the Mac allows, as soon as one exists. The gateway
   lends the login for the six paths in "The Codex accounts" and passes the
   answers through, so a guest can use the account's quota and read what
-  `wham/usage` reports, until `cog disable NAME` or `cog account rm codex`. No
-  guest is wired to it yet, but any enabled VM can reach it (see "The Codex
-  accounts").
+  `wham/usage` reports, until `cog disable NAME` or `cog account rm codex`. Any
+  enabled VM can reach it, wired or not (see "The Codex accounts").
 - What a Fireworks key on the Mac allows. The gateway forwards any path on
   `api.fireworks.ai` with it, as it does for the Claude token, so anything in an
   enabled VM can do what the key allows without reading it, until
@@ -935,8 +980,10 @@ their sandboxed, prompting behavior.
 - On Lima, `setup-github-gateway` also installs the CA, the `/etc/hosts`
   mapping of the GitHub hosts to `127.0.0.1` and the relay unit
   `cog-gateway`. `setup-model-gateway` then adds the mappings of
-  `api.anthropic.com` (`claude`) and `api.fireworks.ai` (`fireworks`) to the
-  same relay. The Cloudflare image does not run it.
+  `api.anthropic.com` (`claude`), `api.fireworks.ai` (`fireworks`) and
+  `chatgpt.com` (`codex`) to the same relay, and `codex` also pins `apps` and
+  `plugins` off in `/etc/codex/requirements.toml`. The Cloudflare image does not
+  run it.
 - Both backends tell agents their exact `cog/VM-ID/*` namespace and instruct
   them to fetch and rebase onto the updated base branch before every push.
   Lima installs these instructions during gateway setup. The Cloudflare Worker
@@ -952,8 +999,9 @@ Automated tests use stubs for launchd and Lima and do not deploy to Cloudflare.
 They do not verify real launchd startup, VM network isolation, the guest relay,
 agent behavior with managed settings, live GitHub authorizations, a Wrangler
 deploy or an agent image build. After installing, run `cog base`, add a Claude
-account with `cog account add claude NAME` and run `cog new t1 --repo
-OWNER/REPO` for a public repository. Then check:
+account with `cog account add claude NAME` and a Codex account with
+`cog account add codex NAME`, and run `cog new t1 --repo OWNER/REPO` for a
+public repository. Then check:
 
 - The installed gateway starts under its Seatbelt profile
   (`launchctl print gui/$UID/dev.msrl.cog.gateway` lists
@@ -994,8 +1042,10 @@ OWNER/REPO` for a public repository. Then check:
   `~/.config/secrets/CLAUDE_CODE_OAUTH_TOKEN` in the VM holds only `cog` (no
   `sk-ant-` string is in the VM's files or environment). `cog logs t1` on the
   Mac shows `model.claude` rows that name the pool account, and
-  `cog disable t1` makes `claude -p hi` fail. `codex` runs without a
-  login too (with the Mac's `codex login`; `codex login status` says so).
+  `cog disable t1` makes `claude -p hi` fail. `codex exec "say hi"` answers
+  without a login of its own, `~/.codex/auth.json` in the VM holds only the
+  placeholder, and `cog logs t1` shows `model.codex` rows with the reason
+  `codex account NAME`.
 - `emacs -nw` starts and exits.
 - `cog new` passes its shell check with the real dotfiles. In the VM, a Python
   program that opens `https://api.anthropic.com/__cog__/health` with
@@ -1147,6 +1197,13 @@ credential.
 `/etc/ssl/certs/ca-certificates.crt` and `.zshrc` must export
 `CLAUDE_CODE_OAUTH_TOKEN` from its secrets file. It does not check
 `SSL_CERT_FILE`, `REQUESTS_CA_BUNDLE` or `cg`.
+
+For Codex, cog appends `[features]` with `apps = false` and `plugins = false` to
+`/etc/codex/requirements.toml` in a guest that it wires to `chatgpt.com`. Codex
+reads that file above `~/.codex/config.toml`, which `tools/configure_codex.py`
+writes, so dotfiles cannot turn those two features on there, and
+`setup-model-gateway codex` fails when the file already has another `[features]`
+table.
 
 On the Mac, dotfiles' `c` reads what `cog proxy enable` writes. Where
 `~/.config/secrets/cog/proxy-url` exists, it runs `cog proxy status`, starts

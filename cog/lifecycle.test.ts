@@ -29,6 +29,7 @@ import {
   locations,
   RegistrationFailedHere,
 } from "../gateway/control.ts";
+import { codexPlaceholderLogin } from "../gateway/models.ts";
 import { State } from "../gateway/state.ts";
 import { grant, list, remove } from "./commands/lifecycle.ts";
 import { newVM } from "./commands/new.ts";
@@ -70,6 +71,7 @@ function fixture() {
     interruptCleanup: false,
     fireworks: "missing" as "missing" | "usable" | "old" | { reason: string },
     pool: "usable" as "unconfigured" | "unusable" | "usable" | "old",
+    codex: "usable" as "none" | "unusable" | "spent" | "usable" | "old",
     probeFails: "",
     guestCheck: "done" as string | Error,
     syncFails: false,
@@ -176,6 +178,35 @@ function fixture() {
           accounts: [],
         });
       },
+      codex: () => {
+        mark("codex");
+        if (failures.codex === "old") {
+          return Promise.reject(
+            new Error(
+              "the running gateway is older than this cog; run ./install.sh in the cog checkout",
+            ),
+          );
+        }
+        const account = {
+          name: "work",
+          inUse: failures.codex === "usable",
+          unusable: failures.codex === "spent" ? "refresh failed" : null,
+          expires: null,
+          refreshFailure: null,
+          saveFailure: null,
+          refusedSince: null,
+          readings: [],
+        };
+        return Promise.resolve({
+          state:
+            failures.codex === "none" || failures.codex === "unusable"
+              ? failures.codex
+              : "usable",
+          reason:
+            failures.codex === "unusable" ? "account work is broken" : null,
+          accounts: failures.codex === "none" ? [] : [account],
+        } as const);
+      },
       prepareRepository: (repository) => {
         mark("prepareRepository", repository);
         return Promise.resolve("authenticated");
@@ -274,17 +305,26 @@ test("grant validates the VM and applies the selected profile", async () => {
 test("new authorizes a private repository before cloning and grants only reads", async () => {
   const { calls, context, socket, ca, id, failures } = fixture();
   failures.fireworks = "usable";
-  const { codexAuthFile, fireworksKeyFile } = context.config;
-  mkdirSync(path.dirname(codexAuthFile), { recursive: true });
+  const { fireworksKeyFile } = context.config;
   mkdirSync(path.dirname(fireworksKeyFile), { recursive: true });
-  const codex = '{"auth":"fake-codex"}\n';
-  writeFileSync(codexAuthFile, codex);
   writeFileSync(fireworksKeyFile, " fake-fireworks \n");
   const result = await newVM(["vm", "--repo=owner/repo"], context);
   assert.equal(result, 17);
   const guest = "/home/guest/src/github.com/owner/repo";
   const curl = ["curl", "--fail", "--silent", "--show-error", "--max-time"];
   const output = ["--noproxy", "*", "--output", "/dev/null"];
+  const codexLogin = new TextDecoder().decode(
+    calls
+      .filter(([method]) => method === "shell")
+      .find(
+        (call) => (call[2] as string[]).at(-1) === "CODEX_AUTH",
+      )?.[3] as Uint8Array,
+  );
+  const { last_refresh: refreshed } = JSON.parse(codexLogin) as {
+    last_refresh: string;
+  };
+  assert.equal(codexLogin, `${codexPlaceholderLogin(new Date(refreshed))}\n`);
+  assert.ok(Math.abs(Date.now() - Date.parse(refreshed)) < 60_000);
   assert.deepEqual(calls, [
     ["health"],
     ["exists", "base"],
@@ -292,6 +332,7 @@ test("new authorizes a private repository before cloning and grants only reads",
     ["fireworksKey"],
     ["sync"],
     ["pool"],
+    ["codex"],
     ["prepareRepository", "owner/repo"],
     ["clone", "base", "vm", ["--cpus", "2"]],
     ["register", "lima:vm"],
@@ -330,7 +371,13 @@ test("new authorizes a private repository before cloning and grants only reads",
     [
       "shell",
       "vm",
-      ["sudo", "/usr/local/lib/cog/setup-model-gateway", "claude", "fireworks"],
+      [
+        "sudo",
+        "/usr/local/lib/cog/setup-model-gateway",
+        "claude",
+        "fireworks",
+        "codex",
+      ],
       null,
     ],
     [
@@ -343,6 +390,12 @@ test("new authorizes a private repository before cloning and grants only reads",
       "shell",
       "vm",
       [...curl, "10", ...output, "https://api.fireworks.ai/__cog__/health"],
+      null,
+    ],
+    [
+      "shell",
+      "vm",
+      [...curl, "10", ...output, "https://chatgpt.com/__cog__/health"],
       null,
     ],
     ["grant", "lima:vm", "owner/repo", false],
@@ -368,7 +421,7 @@ test("new authorizes a private repository before cloning and grants only reads",
     ],
     ...[
       ["CLAUDE_CODE_OAUTH_TOKEN", "cog\n"],
-      ["CODEX_AUTH", codex],
+      ["CODEX_AUTH", codexLogin],
       ["FIREWORKS_API_KEY", "cog\n"],
     ].map(([key, value]) => [
       "shell",
@@ -1017,15 +1070,141 @@ test("a shell handoff failure leaves the ready VM and registration intact", asyn
   assert.ok(!methods.has("disable") && !methods.has("remove"));
 });
 
-test("new does not ask, authorize or clone when the Codex file fails validation", async () => {
-  const { calls, context } = fixture();
-  const codex = context.config.codexAuthFile;
-  mkdirSync(path.dirname(codex), { recursive: true });
-  writeFileSync(codex, 'not-json-"private-marker"');
-  await assert.rejects(newVM(["vm", "--repo", "owner/repo"], context), {
-    message: `${codex} is not a JSON object; run codex login on this Mac again, or pass --no-codex`,
+test.each([
+  [
+    "none",
+    "there is no Codex account; run cog account add codex NAME, or pass --no-codex",
+  ],
+  [
+    "unusable",
+    "the Codex accounts are not usable: account work is broken; fix that by hand in the codex-pool directory (cog account rm codex cannot remove a bad entry), or pass --no-codex",
+  ],
+  [
+    "spent",
+    "no Codex account is in use, since every account is unusable: work (refresh failed); run cog account rm codex NAME for each and cog account add codex NAME, or pass --no-codex",
+  ],
+  [
+    "old",
+    "cannot read the Codex state from the gateway: the running gateway is older than this cog; run ./install.sh in the cog checkout, or pass --no-codex",
+  ],
+] as const)(
+  "a Codex state of %s fails before any VM work, authorization or clone",
+  async (codex, message) => {
+    const { calls, context, failures } = fixture();
+    failures.codex = codex;
+    await assert.rejects(newVM(["vm", "--repo", "owner/repo"], context), {
+      message,
+    });
+    assert.deepEqual(calls, [
+      ["health"],
+      ["exists", "base"],
+      ["exists", "vm"],
+      ["fireworksKey"],
+      ["sync"],
+      ["pool"],
+      ["codex"],
+    ]);
+  },
+);
+
+test("new stops before any VM work when the gateway cannot read the Codex accounts again", async () => {
+  const { calls, context, failures } = fixture();
+  failures.syncFails = true;
+  await assert.rejects(newVM(["vm", "--no-repo", "--no-claude"], context), {
+    message:
+      "cannot make the gateway read the Codex accounts again: gateway administration failed; see ~/Library/Logs/dev.msrl.cog.gateway.err",
   });
-  assert.deepEqual(calls, [["health"], ["exists", "base"], ["exists", "vm"]]);
+  assert.deepEqual(calls.slice(-2), [["fireworksKey"], ["sync"]]);
+});
+
+test("new syncs once for both checks and still checks Codex when Claude is skipped", async () => {
+  const both = fixture();
+  await newVM(["vm", "--no-repo"], both.context);
+  assert.equal(both.calls.filter(([m]) => m === "sync").length, 1);
+  const codexOnly = fixture();
+  codexOnly.failures.pool = "unconfigured";
+  await newVM(["vm", "--no-repo", "--no-claude"], codexOnly.context);
+  assert.equal(codexOnly.calls.filter(([m]) => m === "sync").length, 1);
+  assert.equal(codexOnly.calls.filter(([m]) => m === "pool").length, 0);
+  assert.equal(codexOnly.calls.filter(([m]) => m === "codex").length, 1);
+});
+
+test("new wires only Codex when --no-claude is given without a key file", async () => {
+  const { calls, context, failures } = fixture();
+  await newVM(["vm", "--no-repo", "--no-claude"], context);
+  assert.deepEqual(
+    wiring(calls).map((argv) => argv.slice(-1)),
+    [
+      ["https://api.github.com/__cog__/health"],
+      ["codex"],
+      ["https://chatgpt.com/__cog__/health"],
+    ],
+  );
+  const secrets = calls
+    .filter(([method]) => method === "shell")
+    .filter((call) => (call[2] as string[])[0]?.endsWith("setup-secrets"));
+  assert.deepEqual(
+    secrets.map((call) => (call[2] as string[])[1]),
+    ["CODEX_AUTH"],
+  );
+  const checks = guestCheckCalls(calls);
+  assert.equal(checks.length, 1);
+  const script = (checks[0]?.[2] as string[])[4] ?? "";
+  assert.match(script, /NODE_EXTRA_CA_CERTS/);
+  assert.doesNotMatch(script, /CLAUDE_CODE_OAUTH_TOKEN/);
+  failures.guestCheck = "ca\ndone";
+  await assert.rejects(newVM(["vm", "--no-repo", "--no-claude"], context), {
+    message:
+      "vm's shell is not set up for Codex through the gateway: NODE_EXTRA_CA_CERTS is not exported as the guest's CA bundle (.zshenv); the base was built from dotfiles that lack this, so update the dotfiles checkout and run cog base again",
+  });
+});
+
+test("--no-codex skips the check, the mapping and the placeholder", async () => {
+  const { calls, context, failures } = fixture();
+  failures.codex = "none";
+  await newVM(["vm", "--no-repo", "--no-codex"], context);
+  const text = JSON.stringify(calls);
+  assert.equal(
+    calls.some(([method]) => method === "codex"),
+    false,
+  );
+  assert.equal(text.includes("chatgpt.com"), false);
+  assert.equal(text.includes("CODEX_AUTH"), false);
+});
+
+test("new never sends the Mac's own Codex login", async () => {
+  const { calls, context } = fixture();
+  const login = path.join(context.config.home, ".codex", "auth.json");
+  mkdirSync(path.dirname(login), { recursive: true });
+  writeFileSync(login, '{"tokens":{"access_token":"mac-login-marker"}}');
+  await newVM(["vm", "--no-repo"], context);
+  const sent = JSON.stringify(calls, (_key, value: unknown) =>
+    value instanceof Uint8Array ? new TextDecoder().decode(value) : value,
+  );
+  assert.equal(sent.includes("mac-login-marker"), false);
+});
+
+test("a failed Codex probe names Codex among what is wired and rolls back", async () => {
+  const { calls, context, failures } = fixture();
+  failures.probeFails = "https://chatgpt.com/__cog__/health";
+  await assert.rejects(newVM(["vm", "--no-repo"], context), {
+    message:
+      "vm cannot reach Claude and Codex through the gateway; if cog gateway health fails, start the gateway, and a base built by an older cog lacks this wiring, so run cog base again",
+  });
+  assert.deepEqual(calls.slice(-2), [
+    ["disable", "lima:vm"],
+    ["remove", "vm"],
+  ]);
+  assert.equal(JSON.stringify(calls).includes("setup-secrets"), false);
+});
+
+test("the wired names read Claude, Fireworks and Codex when all three are wired", async () => {
+  const { context, failures } = fixture();
+  failures.fireworks = "usable";
+  failures.probeFails = "https://chatgpt.com/__cog__/health";
+  await assert.rejects(newVM(["vm", "--no-repo"], context), {
+    message: /^vm cannot reach Claude, Fireworks and Codex through/,
+  });
 });
 
 test("an upgrade failure sends no inputs and keeps its status through a hangup during cleanup", async () => {

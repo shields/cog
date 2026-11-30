@@ -32,7 +32,7 @@ import { configureTailscale } from "./tailscale.ts";
 import { promptClaudeToken } from "./secrets.ts";
 
 function usage(config: Config, env: Env): string {
-  const { base, defaultDotfiles, codexAuthFile, fireworksKeyFile } = config;
+  const { base, defaultDotfiles, fireworksKeyFile } = config;
   const proxyFile = locations(env).proxy;
   return `usage: cog base [--dotfiles DIR] [MODULE...]
                               build ${base} from lima/dev.yaml and guest/ of this cog and
@@ -91,11 +91,11 @@ keeps, and the VM holds only a placeholder. new fails when the pool has no
 usable account. --no-claude does not wire Claude Code to the gateway (no pool
 check, no mapping, no placeholder), for a VM that will use claude auth login.
 
-new copies this Mac's Codex login, ${codexAuthFile}, into the VM, and
-fails when there is none: run codex login here first, with
-cli_auth_credentials_store = "file" in ~/.codex/config.toml, since with keyring
-or auto the login is in the OS credential store and no file exists.
---no-codex does not copy it, for a VM that will use codex login --device-auth.
+new gives the VM no Codex credential: its Codex reaches ChatGPT through the
+gateway, which uses an account that cog account add codex keeps, and the VM
+holds only a placeholder login. new fails when no account is in use.
+--no-codex does not wire Codex to the gateway (no check, no mapping, no
+placeholder), for a VM that will use codex login --device-auth.
 
 When ${fireworksKeyFile} exists, new asks the gateway whether it is usable,
 wires api.fireworks.ai to the gateway and gives the VM only the placeholder

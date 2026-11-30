@@ -412,8 +412,9 @@ OTHER_DIR=/home/guest/src/github.com/shields/other
 FAKE_CLAUDE='sk-ant-oat01-FAKEclaudeToken-7f3c9a'
 FAKE_LEGACY='sk-ant-oat01-FAKElegacyFile-2b8d41'
 FAKE_CODEX='FAKE-codex-access-token-4c8e'
+FAKE_CODEX_REFRESH='FAKE-codex-refresh-9d1a'
+FAKE_CODEX_ACCOUNT='FAKE-codex-account-5b2f'
 FAKE_FIREWORKS='fw_FAKEfireworksKey0123'
-CODEX_JSON=$'{\n  "OPENAI_API_KEY": null,\n  "tokens": {\n    "access_token": "'"$FAKE_CODEX"$'",\n    "refresh_token": "FAKE-codex-refresh-9d1a"\n  }\n}\n'
 # What the fake GitHub hands out, and the device code it expects back.
 GITHUB_SECRETS=(-e ghu_fake-access -e ghr_fake-refresh -e fake-device-code)
 GUEST_LIB=/usr/local/lib/cog
@@ -426,11 +427,12 @@ CERTS_ROOT="$TMPBASE/certs"
 COG_ROOT="$CERTS_ROOT" bun --no-env-file "$GATEWAY_STATE" certificates
 CERTS="$CERTS_ROOT/secrets"
 
-# new_case [INSTANCE...]: a fresh state with a home that holds a Codex login and
-# the instances that exist, and a gateway root that nothing runs in yet
-# (new_gateway_case does that). POOL_SEED says what the gateway's Claude pool
-# holds when it starts: usable (one account), unusable (an account that group
-# and other can read) or none.
+# new_case [INSTANCE...]: a fresh state with a home and the instances that exist,
+# and a gateway root that nothing runs in yet (new_gateway_case does that).
+# POOL_SEED says what the gateway's Claude pool holds when it starts: usable
+# (one account), unusable (an account that group and other can read) or none.
+# CODEX_SEED says the same for the Codex accounts, with spent (an account whose
+# refresh token the gateway has found unusable) besides.
 new_case() {
     stop_gateway
     (( ++CASE_N ))
@@ -438,12 +440,14 @@ new_case() {
     HOME_DIR="$TMPBASE/h$CASE_N"
     GATEWAY_ROOT="$TMPBASE/r$CASE_N"
     mkdir -p "$STATE/calls" "$HOME_DIR/.codex"
-    print -rn -- "$CODEX_JSON" > "$HOME_DIR/.codex/auth.json"
+    # The Mac's own Codex login, which cog new must neither read nor send.
+    print -r -- "{\"tokens\":{\"access_token\":\"$FAKE_CODEX\",\"refresh_token\":\"$FAKE_CODEX_REFRESH\"}}" > "$HOME_DIR/.codex/auth.json"
     : > "$STATE/instances"
     (( $# == 0 )) || printf '%s\n' "$@" >> "$STATE/instances"
     : > "$STATE/limactl.log"
     echo 4242 > "$STATE/gh-id"
     POOL_SEED=usable
+    CODEX_SEED=usable
     STAGE_ARGS_LOG="$STATE/stage-args"
         RUN_PATH=
     RUN_STDIN=
@@ -470,6 +474,18 @@ prepare_gateway() {
             chmod 600 "$GATEWAY_ROOT/secrets/claude-pool/work"
         else
             chmod 644 "$GATEWAY_ROOT/secrets/claude-pool/work"
+        fi
+    fi
+    if [[ $CODEX_SEED != none ]]; then
+        local record="$GATEWAY_ROOT/secrets/codex-pool/work.json" unusable=
+        [[ $CODEX_SEED != spent ]] || unusable=',"unusable":"the refresh token has expired"'
+        mkdir -p "$GATEWAY_ROOT/secrets/codex-pool"
+        chmod 700 "$GATEWAY_ROOT/secrets/codex-pool"
+        print -r -- "{\"version\":1,\"account_id\":\"$FAKE_CODEX_ACCOUNT\",\"access_token\":\"$FAKE_CODEX\",\"refresh_token\":\"$FAKE_CODEX_REFRESH\"$unusable}" > "$record"
+        if [[ $CODEX_SEED == unusable ]]; then
+            chmod 644 "$record"
+        else
+            chmod 600 "$record"
         fi
     fi
 }
@@ -669,10 +685,10 @@ assert_no_secret_leak() {
     leaks="$(cat "$STATE"/calls/*.argv(N) "$STATE"/calls/*.env(N) "$STATE/limactl.log" "$STATE"/dump.json(N) \
         "$STATE"/gateway.out(N) "$STATE"/gateway.err(N) \
         "$STATE"/gh.log "$STATE"/open.log "$STATE"/sleep.log 2>/dev/null |
-        grep -c -e "$FAKE_CLAUDE" -e "$FAKE_CODEX" -e "$FAKE_FIREWORKS" "${GITHUB_SECRETS[@]}" || true)"
+        grep -c -e "$FAKE_CLAUDE" -e "$FAKE_CODEX" -e "$FAKE_CODEX_REFRESH" -e "$FAKE_CODEX_ACCOUNT" -e "$FAKE_FIREWORKS" "${GITHUB_SECRETS[@]}" || true)"
     assert_eq "$desc: no secret in any recorded argv, environment or log" 0 "$leaks"
     assert_eq "$desc: no secret in cog's output" 0 \
-        "$(printf '%s' "$OUT" | grep -c -e "$FAKE_CLAUDE" -e "$FAKE_CODEX" -e "$FAKE_FIREWORKS" "${GITHUB_SECRETS[@]}" || true)"
+        "$(printf '%s' "$OUT" | grep -c -e "$FAKE_CLAUDE" -e "$FAKE_CODEX" -e "$FAKE_CODEX_REFRESH" -e "$FAKE_CODEX_ACCOUNT" -e "$FAKE_FIREWORKS" "${GITHUB_SECRETS[@]}" || true)"
 }
 
 # --- 1. Static checks ---
@@ -696,7 +712,7 @@ assert_contains "help names --repo" "--repo OWNER/REPO" "$OUT"
 assert_contains "help names --no-repo" "--no-repo" "$OUT"
 assert_contains "help names --no-claude" "--no-claude" "$OUT"
 assert_contains "help names --no-codex" "--no-codex" "$OUT"
-assert_contains "help says where Codex keeps its login" 'cli_auth_credentials_store = "file"' "$OUT"
+assert_contains "help says how to sign in a VM that is not wired to Codex" 'codex login --device-auth' "$OUT"
 assert_eq "help does not list claude-token" 0 "$(grep -c 'cog claude-token' <<<"$OUT" || true)"
 assert_contains "help says the VM holds only a placeholder" "holds only a placeholder" "$OUT"
 assert_contains "help lists account" "cog account add claude|codex NAME | rm claude|codex NAME | rename claude|codex OLD NEW | list | status" "$OUT"
@@ -1300,8 +1316,13 @@ assert_eq "the guest shell check follows the last secret install" 1 \
 guest_check_call=$(grep -n 'exec zsh -i -c' "$STATE/limactl.log" | head -1 | cut -d: -f1)
 assert_eq "the guest shell check reads nothing from stdin" "" "$(stdin_of "$guest_check_call")"
 assert_eq "the guest shell check never names a token value" 0 "$(grep -c 'sk-ant-' "$STATE/calls/$guest_check_call.argv" || true)"
-assert_contains "new installs the Codex login with the root-owned setup-secrets" \
+assert_contains "new installs the Codex placeholder with the root-owned setup-secrets" \
     "shell t1 $GUEST_LIB/setup-secrets CODEX_AUTH" "$(<"$STATE/limactl.log")"
+assert_contains "new wires the Claude and Codex hosts with the root-owned setup-model-gateway" \
+    "shell t1 sudo $GUEST_LIB/setup-model-gateway claude codex" "$(<"$STATE/limactl.log")"
+assert_eq "new probes the guest's Codex relay once" 1 "$(count_in_log 'https://chatgpt.com/__cog__/health')"
+assert_eq "the Codex probe follows the Anthropic probe and precedes the secrets" 1 \
+    "$(( $(grep -n 'api.anthropic.com/__cog__/health' "$STATE/limactl.log" | head -1 | cut -d: -f1) < $(grep -n 'chatgpt.com/__cog__/health' "$STATE/limactl.log" | head -1 | cut -d: -f1) && $(grep -n 'chatgpt.com/__cog__/health' "$STATE/limactl.log" | head -1 | cut -d: -f1) < $(grep -n 'setup-secrets' "$STATE/limactl.log" | head -1 | cut -d: -f1) ))"
 assert_eq "new refers to nothing in the home directory's bin" 0 "$(grep -cE '/bin/setup-|HOME/bin|/home/guest/bin' "$STATE/limactl.log" || true)"
 assert_contains "new probes the guest relay" "/__cog__/health" "$(<"$STATE/limactl.log")"
 assert_eq "a cached authorization gives the new VM no grant for a public repo" '{}' "$(instance_query t1 .grants)"
@@ -1319,7 +1340,14 @@ assert_eq "the Claude placeholder is exactly cog and a newline" "636f670a" "$(st
 assert_eq "no real-looking Claude token reaches any argument, environment or stdin" 0 \
     "$(cat "$STATE"/calls/*(N.) | grep -c 'sk-ant-' || true)"
 assert_eq "no real-looking Claude token reaches cog's output" 0 "$(printf '%s' "$OUT" | grep -c 'sk-ant-' || true)"
-assert_eq "the Codex login reaches only setup-secrets stdin" "${CODEX_JSON%$'\n'}" "$(stdin_of "$codex_call")"
+codex_login=$(stdin_of "$codex_call")
+assert_eq "the Codex placeholder login is what the gateway code builds, apart from the time" \
+    "$(gateway_state codex-login | jq -cS 'del(.last_refresh)')" "$(print -r -- "$codex_login" | jq -cS 'del(.last_refresh)')"
+assert_eq "the Codex placeholder login is one line" 1 "$(print -r -- "$codex_login" | wc -l | tr -d ' ')"
+assert_eq "the Codex placeholder login's time is the clock's" true \
+    "$(print -r -- "$codex_login" | jq -r '(.last_refresh | sub("\\.[0-9]+Z$"; "Z") | fromdateiso8601) as $t | (now - $t) | . > -60 and . < 3600')"
+assert_eq "no Codex token of the gateway reaches any stdin" 0 \
+    "$(cat "$STATE"/calls/*.stdin(N) | grep -c -e "$FAKE_CODEX" -e "$FAKE_CODEX_REFRESH" -e "$FAKE_CODEX_ACCOUNT" || true)"
 assert_no_secret_leak "new with a repository"
 assert_eq "a successful new leaves the gateway access enabled" false "$(instance_query t1 .disabled)"
 assert_eq "a successful new deletes no VM" 0 "$(count_in_log delete)"
@@ -1498,11 +1526,6 @@ start_gateway
 run_cog new t1 --no-repo --no-claude --no-codex
 assert_eq "--no-claude needs no pool" 0 "$RC"
 
-new_gateway_case test-base
-print -r -- '[]' > "$HOME_DIR/.codex/auth.json"
-run_cog new t1 --no-repo
-assert_eq "invalid Codex login fails before cloning" 1 "$RC"
-assert_eq "invalid Codex login creates no VM" 0 "$(count_in_log clone)"
 
 new_gateway_case test-base
 EXTRA_ENV+=(COG_GITHUB_WEB_URL=https://github.com)
@@ -1798,6 +1821,7 @@ for entry in HUP:129 INT:130 TERM:143; do
     new_signal_stage "$signal" "$expected" "after the registration" "start --tty=false t1" --repo shields/dotfiles
     new_signal_stage "$signal" "$expected" "during the model gateway wiring" "setup-model-gateway" --repo shields/other
     new_signal_stage "$signal" "$expected" "during the Anthropic probe" "https://api.anthropic.com/__cog__/health" --repo shields/other
+    new_signal_stage "$signal" "$expected" "during the Codex probe" "https://chatgpt.com/__cog__/health" --repo shields/other
     new_signal_stage "$signal" "$expected" "during the repository clone" "git clone" --repo shields/other
     new_signal_stage "$signal" "$expected" "during the Claude placeholder install" "setup-secrets CLAUDE_CODE_OAUTH_TOKEN" --repo shields/other
     new_signal_stage "$signal" "$expected" "during the Codex login install" "setup-secrets CODEX_AUTH" --repo shields/other
@@ -1847,28 +1871,75 @@ for entry in HUP:129 INT:130 TERM:143; do
     base_signal_stage "$signal" "$expected" "while provisioning" 1 1 LIMA_STUB_BLOCK="./provision.sh"
 done
 
-# --- 13. a file that would be quoted by a parse error is not quoted ---
-# The Codex login holds secrets, and the tool that parses it may print the text
-# around a syntax error.
-codex_contents=(
-    "{\"tokens\": {\"access_token\": \"$FAKE_CODEX\""
-    "$FAKE_CODEX"
-    "[\"$FAKE_CODEX\"]"
-    "{\"access_token\": \"$FAKE_CODEX\"} {\"again\": \"$FAKE_CODEX\"}"
-    "{\"access_token\": \"$FAKE_CODEX\"} trailing"
-    "{'access_token': '$FAKE_CODEX'}"
-    "{\"access_token\": \"$FAKE_CODEX\",}"
-)
-for content in "${codex_contents[@]}"; do
-    new_gateway_case test-base
-    print -rn -- "$content" > "$HOME_DIR/.codex/auth.json"
+# --- 13. the gateway's Codex accounts ---
+for seed in none unusable spent; do
+    new_case test-base
+    CODEX_SEED=$seed
+    start_gateway
     run_cog new t1 --no-repo --no-claude
-    assert_eq "a Codex login that is not a JSON object fails new" 1 "$RC"
-    assert_contains "a Codex login that is not a JSON object says so" "is not a JSON object" "$OUT"
-    assert_eq "a Codex login that is not a JSON object creates no VM" 0 "$(count_in_log clone)"
-    assert_eq "a Codex login that is not a JSON object registers no VM" 0 "$(gateway_dump | jq '.instances | length')"
-    assert_no_secret_leak "a Codex login that is not a JSON object"
+    assert_eq "$seed Codex accounts fail new" 1 "$RC"
+    assert_contains "$seed Codex accounts say how to skip Codex" "--no-codex" "$OUT"
+    assert_eq "$seed Codex accounts create no VM" 0 "$(count_in_log clone)"
+    assert_eq "$seed Codex accounts start no VM" 0 "$(count_in_log 'start --tty=false')"
+    assert_eq "$seed Codex accounts register no VM" 0 "$(gateway_dump | jq '.instances | length')"
+    assert_no_secret_leak "$seed Codex accounts"
 done
+new_case test-base
+CODEX_SEED=none
+start_gateway
+run_cog new t1 --no-repo --no-claude
+assert_contains "no Codex account says to add one" "cog account add codex NAME" "$OUT"
+new_case test-base
+CODEX_SEED=unusable
+start_gateway
+run_cog new t1 --no-repo --no-claude
+assert_contains "an unusable Codex store says why" "accessible to group or other" "$OUT"
+new_case test-base
+CODEX_SEED=spent
+start_gateway
+run_cog new t1 --no-repo --no-claude
+assert_contains "Codex accounts that are all unusable say none is in use" "no Codex account is in use" "$OUT"
+
+new_case test-base
+CODEX_SEED=none
+start_gateway
+run_cog new t1 --no-repo --no-claude --no-codex
+assert_eq "--no-codex needs no Codex account" 0 "$RC"
+assert_eq "--no-codex wires nothing" 0 "$(count_in_log setup-model-gateway)"
+assert_eq "--no-codex does not probe chatgpt.com" 0 "$(count_in_log chatgpt.com)"
+
+new_case test-base
+CODEX_SEED=usable
+start_gateway
+run_cog new t1 --no-repo --no-claude
+assert_eq "a Codex-only wiring succeeds" 0 "$RC"
+assert_contains "a Codex-only wiring maps only chatgpt.com" \
+    "shell t1 sudo $GUEST_LIB/setup-model-gateway codex" "$(<"$STATE/limactl.log")"
+assert_eq "a Codex-only wiring runs the wiring once" 1 "$(count_in_log setup-model-gateway)"
+assert_eq "a Codex-only wiring skips the Anthropic probe" 0 "$(count_in_log api.anthropic.com)"
+assert_eq "a Codex-only wiring installs the Codex placeholder" 1 "$(count_in_log 'setup-secrets CODEX_AUTH')"
+assert_eq "a Codex-only wiring installs no Claude placeholder" 0 "$(count_in_log CLAUDE_CODE_OAUTH_TOKEN)"
+assert_eq "a Codex-only wiring checks the guest's shell once" 1 "$(count_in_log 'exec zsh -i -c')"
+assert_no_secret_leak "a Codex-only wiring"
+
+new_case test-base
+CODEX_SEED=none
+start_gateway
+run_cog new t1 --no-repo --no-codex
+assert_eq "a missing Codex account does not stop a run that skips Codex" 0 "$RC"
+assert_contains "that run wires Claude" "shell t1 sudo $GUEST_LIB/setup-model-gateway claude" "$(<"$STATE/limactl.log")"
+assert_eq "that run wires no Codex host" 0 "$(count_in_log 'setup-model-gateway.*codex')"
+
+new_gateway_case test-base
+EXTRA_ENV+=(LIMA_STUB_FAIL=chatgpt.com/__cog__/health LIMA_STUB_SNAPSHOT=delete)
+run_cog new t1 --no-repo --no-claude
+assert_eq "a failed Codex probe stops new" 1 "$RC"
+assert_contains "a failed Codex probe says to rebuild the base" "run cog base again" "$OUT"
+assert_contains "a failed Codex probe names Codex" "Codex" "$OUT"
+assert_eq "a failed Codex probe disables gateway access" '{"disabled":true,"grants":{}}' "$(instance_query t1 '{disabled, grants}')"
+assert_contains "a failed Codex probe deletes the clone" "delete --tty=false --force t1" "$(<"$STATE/limactl.log")"
+assert_eq "a failed Codex probe installs no secret" 0 "$(count_in_log setup-secrets)"
+assert_no_secret_leak "a failed Codex probe"
 
 assert_eq "no case called security" 0 "$(cat "$TMPBASE"/s[0-9]*/security.log(N) </dev/null | wc -l | tr -d ' ')"
 

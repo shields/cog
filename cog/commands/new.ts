@@ -13,11 +13,15 @@
 // limitations under the License.
 
 import path from "node:path";
-import { placeholderCredential } from "../../gateway/models.ts";
+import {
+  codexPlaceholderLogin,
+  placeholderCredential,
+} from "../../gateway/models.ts";
 import { grantProfiles } from "../../gateway/policy.ts";
 import {
   RegistrationFailedHere,
   socketName,
+  type CodexStatus,
   type Control,
   type FireworksKeyStatus,
   type PoolStatus,
@@ -33,7 +37,7 @@ import {
   tailscaleCredential,
 } from "../tailscale.ts";
 import { signals } from "../proc.ts";
-import { readCodexAuth, toBytes } from "../secrets.ts";
+import { toBytes } from "../secrets.ts";
 import type { LifecycleContext } from "./context.ts";
 import { inferRepository } from "./lifecycle.ts";
 
@@ -50,6 +54,7 @@ type NewContext = LifecycleContext<
   | "shellOutput",
   | "certificates"
   | "close"
+  | "codex"
   | "disable"
   | "grant"
   | "health"
@@ -120,18 +125,20 @@ function parseArgs(args: readonly string[]): {
   };
 }
 
+const reason = (error: unknown): string =>
+  error instanceof Error ? error.message : "unknown error";
+
 async function requireUsablePool(
-  gateway: Pick<Control, "pool" | "sync">,
+  gateway: Pick<Control, "pool">,
+  sync: () => Promise<void>,
 ): Promise<void> {
   const skip = "or pass --no-claude";
-  const reason = (error: unknown): string =>
-    error instanceof Error ? error.message : "unknown error";
   try {
     // The gateway reads the pool directory when it starts and when it syncs,
     // so a bad entry that was fixed by hand counts only after a sync. The
     // registration syncs too, so skipping the pool does not get past a sync
     // that fails.
-    await gateway.sync();
+    await sync();
   } catch (error) {
     throw new CogError(
       `cannot make the gateway read the Claude pool again: ${reason(error)}; see ~/Library/Logs/dev.msrl.cog.gateway.err`,
@@ -156,6 +163,53 @@ async function requireUsablePool(
     );
   }
 }
+
+const unusableAccounts = (accounts: CodexStatus["accounts"]): string =>
+  accounts
+    .map((account) => `${account.name} (${account.unusable ?? "unknown"})`)
+    .join(", ");
+
+async function requireUsableCodex(
+  gateway: Pick<Control, "codex">,
+  sync: () => Promise<void>,
+): Promise<void> {
+  const skip = "or pass --no-codex";
+  try {
+    await sync();
+  } catch (error) {
+    throw new CogError(
+      `cannot make the gateway read the Codex accounts again: ${reason(error)}; see ~/Library/Logs/dev.msrl.cog.gateway.err`,
+    );
+  }
+  let status: CodexStatus;
+  try {
+    status = await gateway.codex();
+  } catch (error) {
+    throw new CogError(
+      `cannot read the Codex state from the gateway: ${reason(error)}, ${skip}`,
+    );
+  }
+  if (status.state === "none") {
+    throw new CogError(
+      `there is no Codex account; run cog account add codex NAME, ${skip}`,
+    );
+  }
+  if (status.state === "unusable") {
+    throw new CogError(
+      `the Codex accounts are not usable: ${status.reason ?? "unknown reason"}; fix that by hand in the codex-pool directory (cog account rm codex cannot remove a bad entry), ${skip}`,
+    );
+  }
+  if (status.accounts.every((account) => !account.inUse)) {
+    throw new CogError(
+      `no Codex account is in use, since every account is unusable: ${unusableAccounts(status.accounts)}; run cog account rm codex NAME for each and cog account add codex NAME, ${skip}`,
+    );
+  }
+}
+
+const joinNames = (names: readonly string[]): string =>
+  names.length < 2
+    ? names.join("")
+    : `${names.slice(0, -1).join(", ")} and ${names.at(-1) ?? ""}`;
 
 // The gateway judges the file, since it runs under a profile that allows
 // reading only the path that the installer resolved.
@@ -269,8 +323,7 @@ export async function newVM(
     noCodex,
   } = parseArgs(args);
   const name = validName(inputName);
-  const { base, githubWebUrl, cpus, memory, codexAuthFile, fireworksKeyFile } =
-    context.config;
+  const { base, githubWebUrl, cpus, memory, fireworksKeyFile } = context.config;
   if (name === base || name === "cog-base") {
     throw new CogError(`${name} is the base VM; choose another name`);
   }
@@ -313,10 +366,14 @@ export async function newVM(
     );
   }
   const credential = tailscaleCredential(context.config.tailscaleFile);
-  const codex = noCodex ? undefined : readCodexAuth(codexAuthFile);
   const fireworks = await fireworksWired(gateway, fireworksKeyFile);
+  let syncing: Promise<void> | undefined;
+  const sync = (): Promise<void> => (syncing ??= gateway.sync());
   if (!noClaude) {
-    await requireUsablePool(gateway);
+    await requireUsablePool(gateway, sync);
+  }
+  if (!noCodex) {
+    await requireUsableCodex(gateway, sync);
   }
   const access =
     repository === null
@@ -381,11 +438,13 @@ export async function newVM(
     const models = [
       ...(noClaude ? [] : ["claude"]),
       ...(fireworks ? ["fireworks"] : []),
+      ...(noCodex ? [] : ["codex"]),
     ];
-    const wired = [
+    const wired = joinNames([
       ...(noClaude ? [] : ["Claude"]),
       ...(fireworks ? ["Fireworks"] : []),
-    ].join(" and ");
+      ...(noCodex ? [] : ["Codex"]),
+    ]);
     if (models.length > 0) {
       try {
         await lima.shell(name, [
@@ -403,6 +462,12 @@ export async function newVM(
           await lima.shell(
             name,
             probe("10", "https://api.fireworks.ai/__cog__/health"),
+          );
+        }
+        if (!noCodex) {
+          await lima.shell(
+            name,
+            probe("10", "https://chatgpt.com/__cog__/health"),
           );
         }
       } catch (error) {
@@ -451,7 +516,10 @@ export async function newVM(
         "CLAUDE_CODE_OAUTH_TOKEN",
         noClaude ? undefined : toBytes(`${placeholderCredential}\n`),
       ],
-      ["CODEX_AUTH", codex],
+      [
+        "CODEX_AUTH",
+        noCodex ? undefined : toBytes(`${codexPlaceholderLogin(new Date())}\n`),
+      ],
       [
         "FIREWORKS_API_KEY",
         fireworks ? toBytes(`${placeholderCredential}\n`) : undefined,

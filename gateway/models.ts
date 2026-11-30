@@ -27,6 +27,18 @@ export const codexPlaceholderCredential = `${tokenPart({
   typ: "JWT",
 })}.${tokenPart({ exp: 4_102_444_800 })}.cog`;
 
+export function codexPlaceholderLogin(now: Date): string {
+  return JSON.stringify({
+    auth_mode: "chatgpt",
+    tokens: {
+      id_token: `${tokenPart({ alg: "none", typ: "JWT" })}.${tokenPart({})}.cog`,
+      access_token: codexPlaceholderCredential,
+      refresh_token: "cog",
+    },
+    last_refresh: now.toISOString(),
+  });
+}
+
 export type ModelRoute = "placeholder" | "direct";
 
 export interface ModelHost {

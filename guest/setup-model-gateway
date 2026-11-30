@@ -21,17 +21,138 @@ die() {
     exit 1
 }
 
+# requirements.toml also holds the push instructions as a multi-line string, so
+# a line is a header only when it starts outside one. A multi-line string ends
+# after a run of three or more of its quote characters, since TOML lets one or
+# two adjacent to the closing delimiter belong to the string, and a backslash
+# escapes the next character in a basic one. A quoted name with a \u, \U or \x
+# escape could spell features, so it counts as foreign.
+features_state() {
+    LC_ALL=C awk '
+    function closing(s, i, d,   n, c, k) {
+        n = length(s)
+        c = substr(d, 1, 1)
+        while (i <= n) {
+            if (d == dq3 && substr(s, i, 1) == "\\") i += 2
+            else if (substr(s, i, 1) == c) {
+                k = i
+                while (substr(s, k, 1) == c) k++
+                if (k - i >= 3) return k
+                i = k
+            } else i++
+        }
+        return 0
+    }
+    function scan(s,   n, i, c, t, j, k) {
+        n = length(s)
+        i = 1
+        while (i <= n) {
+            c = substr(s, i, 1)
+            t = substr(s, i, 3)
+            if (c == "#") return
+            if (t == sq3 || t == dq3) {
+                j = closing(s, i + 3, t)
+                if (j == 0) { instr = t; return }
+                i = j
+            } else if (c == sq) {
+                j = index(substr(s, i + 1), sq)
+                if (j == 0) return
+                i += j + 1
+            } else if (c == dq) {
+                k = i + 1
+                while (k <= n) {
+                    c = substr(s, k, 1)
+                    if (c == "\\") k += 2
+                    else if (c == dq) break
+                    else k++
+                }
+                i = k + 1
+            } else i++
+        }
+    }
+    BEGIN {
+        sq = "\047"; dq = "\""
+        sq3 = sq sq sq; dq3 = dq dq dq
+        name = "(" dq "features" dq "|" sq "features" sq "|features)"
+        header = "^[ \t]*\\[\\[?[ \t]*" name "[ \t]*[].]"
+        dotted = "^[ \t]*" name "[ \t]*[.=]"
+        escaped = "^[ \t]*(\\[\\[?[ \t]*)?\"[^\"]*\\\\[uUx]"
+    }
+    {
+        line = $0
+        n = length(line)
+        if (n > 0 && substr(line, n, 1) == "\r") line = substr(line, 1, n - 1)
+        if (NR == 1 && substr(line, 1, 3) == "\357\273\277") line = substr(line, 4)
+        if (instr != "") {
+            i = closing(line, 1, instr)
+            if (i == 0) next
+            instr = ""
+            scan(substr(line, i))
+            next
+        }
+        if (line ~ header) {
+            if (line == "[features]") { count++; intable = 1; body = "" }
+            else foreign = 1
+        } else if (line ~ /^[ \t]*\[/) {
+            intable = 0
+            if (line ~ escaped) foreign = 1
+        } else if (line ~ dotted || line ~ escaped) {
+            foreign = 1
+        } else if (intable && line !~ /^[ \t]*$/) {
+            body = body line "\n"
+        }
+        scan(line)
+    }
+    END {
+        if (instr != "") print "unterminated"
+        else if (foreign || count > 1) print "foreign"
+        else if (count == 1) print (body == "apps = false\nplugins = false\n" ? "ours" : "foreign")
+        else print "none"
+    }' "$1"
+}
+
+requirements=/etc/codex/requirements.toml
+features_block=$'[features]\napps = false\nplugins = false'
+
 hosts=
+pin=
 for model in "$@"; do
     case $model in
     claude) hosts+=$'127.0.0.1 api.anthropic.com # cog\n' ;;
     fireworks) hosts+=$'127.0.0.1 api.fireworks.ai # cog\n' ;;
-    *) die "unknown model $model; expected claude or fireworks" ;;
+    codex)
+        hosts+=$'127.0.0.1 chatgpt.com # cog\n'
+        pin=1
+        ;;
+    *) die "unknown model $model; expected claude, fireworks or codex" ;;
     esac
 done
-[[ -n $hosts ]] || die "expected one or more model names: claude, fireworks"
+[[ -n $hosts ]] || die "expected one or more model names: claude, fireworks, codex"
 [[ $(id -u) == 0 ]] || die "run as root"
 [[ -r /etc/hosts ]] || die "cannot read /etc/hosts"
+
+if [[ -n $pin ]]; then
+    [[ -f $requirements && -r $requirements ]] || die "cannot read $requirements"
+    state=$(features_state "$requirements")
+    case $state in
+    none) ;;
+    ours) pin= ;;
+    foreign) die "$requirements has a [features] table other than apps = false and plugins = false; remove it first" ;;
+    *) die "$requirements has an unterminated multi-line string" ;;
+    esac
+fi
+
+temporary=
+trap 'rm -f "$temporary"' EXIT
+if [[ -n $pin ]]; then
+    temporary=$(mktemp /etc/codex/.requirements.toml.XXXXXX)
+    {
+        cat -- "$requirements"
+        [[ -z $(tail -c1 "$requirements") ]] || printf '\n'
+        printf '\n%s\n' "$features_block"
+    } >"$temporary"
+    chmod 644 "$temporary"
+fi
 
 while IFS= read -r line; do
     if ! grep -qxF -- "$line" /etc/hosts; then
@@ -39,3 +160,7 @@ while IFS= read -r line; do
         printf '%s\n' "$line" >>/etc/hosts
     fi
 done <<<"${hosts%$'\n'}"
+
+if [[ -n $pin ]]; then
+    mv -f "$temporary" "$requirements"
+fi

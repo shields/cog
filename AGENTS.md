@@ -168,8 +168,25 @@
   those names at the relay. `guest/setup-github-gateway` maps the two GitHub
   names, and `guest/setup-model-gateway` (run by `cog new` after the GitHub
   health probe) maps `api.anthropic.com` for `claude`, unless
-  `--no-claude`, and `api.fireworks.ai` for `fireworks`, when the Mac
-  has a Fireworks key file. The Cloudflare image runs neither script.
+  `--no-claude`, `api.fireworks.ai` for `fireworks`, when the Mac
+  has a Fireworks key file, and `chatgpt.com` for `codex`, unless
+  `--no-codex`, in that order. `codex` also appends `[features]` with
+  `apps = false` and `plugins = false` to `/etc/codex/requirements.toml` (a
+  temporary beside it, then a rename, mode 644, nothing written when the
+  block is already there); a missing or unreadable file, a `[features]` table of
+  another shape (any form of the name, dotted or inline too) or an unterminated
+  multi-line string fails before `/etc/hosts` or the file changes, and the
+  script tells a header from a line inside the push instructions' multi-line
+  string by scanning quotes and comments (`features_state`, which ends a
+  multi-line string as TOML does, ignores a CR at a line's end and a leading
+  BOM, and takes a quoted name with a `\u`, `\U` or `\x` escape for another
+  shape). The Cloudflare image runs none of these scripts. `cog new` checks
+  Codex before the clone (`requireUsableCodex`: `GET /codex` after a sync,
+  failing for state `none`, `unusable` or no account `inUse`, and for an older
+  daemon's 404), unless `--no-codex`, and one memoized sync serves it and the
+  Claude pool check. An `unusable` store is fixed by hand in `codex-pool/`,
+  since `cog account rm codex` cannot remove an entry that the daemon has not
+  loaded, and the message says so.
   `gateway/models.ts` (pure) has no allow or deny list of paths for the Claude
   and Fireworks hosts: the relay lends the host's credential for any path, which
   a guest that held a token of its own could also use, and a list would break
@@ -279,11 +296,10 @@
   `list` prints `claude NAME` and `status` prefixes each line with `claude`.
   `chatgpt.com` is the third model host (`codexHost`, operation `model.codex`,
   credential `login`), the fifth name on the leaf; `ensureCertificates` reissues
-  a leaf that lacks a name under the same CA. Guests are not wired to it yet:
-  `cog new`, `guest/` and `cloudflare/` do not map it, and no guest was ever
-  tried against it, so milestone 3 will find what the tests cannot. That keeps
-  no VM out: the per-VM listener picks the host by the `Host` header alone and
-  the leaf names `chatgpt.com`, so a program in any enabled VM that connects to
+  a leaf that lacks a name under the same CA. `cog new` wires a Lima guest to it
+  (above); `cloudflare/` does not map it. Wiring is not what lets a VM in: the
+  per-VM listener picks the host by the `Host` header alone and the leaf names
+  `chatgpt.com`, so a program in any enabled VM, wired or not, that connects to
   the relay on `127.0.0.1:443` with that `Host` (`curl --resolve` needs no
   `/etc/hosts` edit) is lent the login as soon as an account exists. The general
   request rules of the other model hosts apply, but `Bearer cog` is not the
@@ -547,9 +563,11 @@
 
 No secret may reach an argument list, an environment, a log or a message,
 except the Mac proxy's key in the environment of the Mac's Claude Code (below).
-The Codex login goes to `guest/setup-secrets NAME` on stdin, and so do the
+The placeholder Codex login (`codexPlaceholderLogin` in `gateway/models.ts`:
+the placeholder credential as access token, `cog` as refresh token, no account
+ID) goes to `guest/setup-secrets CODEX_AUTH` on stdin, and so do the
 placeholder `cog` for Claude and, when the Mac has a Fireworks key file, for
-Fireworks; a Lima guest holds no real Claude token or Fireworks key. The
+Fireworks; a Lima guest holds no real Claude, Codex or Fireworks token. The
 gateway reads the Fireworks key on the Mac for each credentialed request, and
 `cog new` never opens the file and learns its state from the gateway.
 The CA goes to `setup-github-gateway`'s stdin. `cog new` needs a usable Claude
@@ -582,22 +600,25 @@ prints it, passes it or puts it in an environment. dotfiles' `c` exports it as
 inherit it: that is the one cog secret in an environment, because a client
 takes a proxy credential in no other way. The key keeps other users of the Mac
 out and nothing more; the bind to `::1` is what keeps guests out.
-`cog new` ends, when Claude or Fireworks is wired, with `sh -c 'exec zsh -i -c
-"$1" 2>/dev/null' sh SCRIPT` through `lima.shellOutput`, with stdin from
+`cog new` ends, when Claude, Fireworks or Codex is wired, with `sh -c 'exec zsh
+-i -c "$1" 2>/dev/null' sh SCRIPT` through `lima.shellOutput`, with stdin from
 `/dev/null`. The one-line script starts with a bare `print`, which ends any
 partial line that the startup files left on stdout, and then prints only the
 words `ca` (`NODE_EXTRA_CA_CERTS` is not exported, or does not name a readable
 file that is the same inode as `/etc/ssl/certs/ca-certificates.crt`), `token`
 (`CLAUDE_CODE_OAUTH_TOKEN` is not exported, or is not `cog`; this clause is
-left out with `--no-claude`) and `done`; no value leaves the guest. A
-missing `done` or a failing `limactl` is a `CogError`, which the rollback
+left out with `--no-claude`) and `done`; no value leaves the guest. With only
+Codex wired the script holds `ca` alone, which Codex's client does not read (it
+reads `CODEX_CA_CERTIFICATE`, then `SSL_CERT_FILE`), and the Codex-only cases in
+`cog/lifecycle.test.ts` and `tests/test_cog.zsh` pin that the check still runs.
+A missing `done` or a failing `limactl` is a `CogError`, which the rollback
 handles by disabling and deleting the VM. Only a missing `done` blames the
 dotfiles; a failing `limactl` (the connection to the VM dropped, say) says so
 with its status, since it shows nothing about them. The `2>/dev/null` belongs on
 the `exec`, since zsh's startup noise comes before the script runs.
 
-No login that the gateway holds goes into a guest yet; `cog new` still copies
-the Mac's own Codex login, as above. The gateway holds the tokens in
+No login that the gateway holds goes into a guest, and `cog new` never reads
+the Mac's `~/.codex/auth.json`. The gateway holds the tokens in
 `SECRETS/codex-pool/`; `cog account add codex` never passes them in an argument
 or an environment (the login's environment is exactly four variables, and
 `CODEX_HOME` is a throwaway directory, never `~/.codex`) and never prints them,
@@ -627,7 +648,12 @@ needs the same change there. `cog new`'s shell check reads two of them: the
 `.zshenv` must export `NODE_EXTRA_CA_CERTS` as
 `/etc/ssl/certs/ca-certificates.crt` and the `.zshrc` must export
 `CLAUDE_CODE_OAUTH_TOKEN` as the placeholder `cog`, so a change to either
-needs the same change in `cog/commands/new.ts`.
+needs the same change in `cog/commands/new.ts`. For Codex, cog appends
+`[features]` with `apps = false` and `plugins = false` to
+`/etc/codex/requirements.toml`, which Codex reads above the
+`~/.codex/config.toml` that dotfiles writes, so dotfiles cannot turn those two
+features on in a gateway guest, and `setup-model-gateway codex` refuses a
+requirements file that already has another `[features]` table.
 Renaming a marker, changing what a marker holds (`cog-gateway` is a VM
 UUID or `cloudflare`), or changing what `throwaway.sh` and
 `configure-github-access.sh` require of the settings file (a non-empty
@@ -655,15 +681,27 @@ URL, the CA copy's place or the marker needs the same change there.
   the gateway refuses socket paths over 100 bytes. It issues a common test CA,
   seeds fake authorizations and reads gateway state via `tests/gateway_state.ts`.
   The stubs record argv, environment and stdin in isolated fixture environments.
-  Tests cover umasks 000, 022 and 077, signals at the cleanup stages of `new` and
-  `base`, redaction of parse errors, and the daemon's disabling of a
-  registration outside `STATE/sock` with `cog rm` still deleting that VM. The
+  Tests cover umasks 000, 022 and 077, signals at the cleanup stages of `new`
+  and `base`, and the daemon's disabling of a registration outside `STATE/sock`
+  with `cog rm` still deleting that VM. The
   limactl stub answers the guest shell check with `LIMA_STUB_GUEST_CHECK`;
   the cases cover its success, each missing export, empty output and a failing
   call, with rollback and no secret in any output. In each Fireworks case the
   daemon, not a stub, looks for the key file under that case's `HOME` and
   answers `cog new`'s question about its state.
-  `tests/test_setup_secrets.zsh` runs in temporary guest homes.
+  In each case the daemon has a fake record in `secrets/codex-pool/` as
+  `CODEX_SEED` says (`usable`, the default, `unusable`, `spent` or `none`), and
+  the fake tokens join the leak checks; the `CODEX_AUTH` stdin must equal
+  `tests/gateway_state.ts codex-login` apart from the time, which must be the
+  clock's. Each case's `HOME` also holds a `~/.codex/auth.json` with the same
+  fake tokens, which `cog new` must neither read nor send.
+  `tests/test_setup_secrets.zsh` runs in temporary guest homes, and checks that
+  a `CODEX_AUTH` value that is not a JSON object is refused without being
+  echoed.
+- `tests/test_setup_model_gateway.py` runs the guest script with `/etc/` in its
+  text rewritten to a temporary directory and an `id` shim for root. Its
+  `features_state` cases take Python's `tomllib` as the oracle for whether a
+  top-level `features` exists.
 - `tests/test_install.py` gives the installer a temporary home and substitutes
   launchctl, Bun, plutil and sandbox-exec. The sandbox-exec stub checks the
   working directory, the profile's content and the parameters, and the

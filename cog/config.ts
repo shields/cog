@@ -31,7 +31,6 @@ export interface Config {
   readonly promptInput: string;
   readonly tailscaleFile: string;
   readonly fireworksKeyFile: string;
-  readonly codexAuthFile: string;
   readonly defaultDotfiles: string;
 }
 
@@ -62,7 +61,6 @@ export function loadConfig(env: Env): Config {
       "secrets",
       "FIREWORKS_API_KEY",
     ),
-    codexAuthFile: path.join(home, ".codex", "auth.json"),
     defaultDotfiles: path.join(home, "src", "github.com", dotfilesRepo),
   };
 }
