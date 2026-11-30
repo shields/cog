@@ -529,6 +529,11 @@ every account is held and a request then succeeds on it. Use only the
 inference-only token that `claude setup-token` makes, because the gateway
 forwards any path with it.
 
+When every Claude account has hit its limit and Anthropic has supplied a reset
+time for each, Claude Code shows the earliest reset among the accounts still in
+the pool. If a pooled 429 gives a different time, the gateway updates
+`anthropic-ratelimit-unified-reset` and adjusts `Retry-After` if present.
+
 The gateway saves each account's hold and readings in its state database after
 every pooled response, so a restarted gateway knows which accounts are spent.
 A saved row is for one name and one token. It holds a SHA-256 digest of the

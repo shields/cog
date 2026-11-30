@@ -1450,17 +1450,22 @@ export class Gateway {
           agent: this.agentFor(instanceId, secure),
         }),
       (upstreamResponse) => {
+        const outgoing = modelResponseHeaders(upstreamResponse.rawHeaders);
         if (credential?.account) {
+          const now = Date.now();
           pool?.observe(
             credential.account.name,
             upstreamResponse.statusCode ?? 0,
             upstreamResponse.rawHeaders,
-            Date.now(),
+            now,
             started,
           );
           this.savePoolAccount(credential.account.name);
+          if (upstreamResponse.statusCode === 429) {
+            this.pool?.applyPoolReset(outgoing, now);
+          }
         }
-        return modelResponseHeaders(upstreamResponse.rawHeaders);
+        return outgoing;
       },
       { buffered: Buffer.alloc(0), remaining },
       isReplayable(method, incoming.rawHeaders),

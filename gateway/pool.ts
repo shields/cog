@@ -172,6 +172,8 @@ const unifiedBucket = /^anthropic-ratelimit-unified-([a-z0-9_]+)-utilization$/u;
 const bucketName = /^[a-z0-9_]+$/u;
 const decimal = /^[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:e[+-]?\d+)?$/iu;
 const epochSeconds = /^[0-9]{1,15}$/u;
+const unifiedReset = "anthropic-ratelimit-unified-reset";
+const unifiedStatus = "anthropic-ratelimit-unified-status";
 
 interface Bucket {
   utilization: number;
@@ -421,13 +423,10 @@ export class AccountPool {
       }
     } else if (
       status === 429 &&
-      headerValue(headers, "anthropic-ratelimit-unified-status") === "rejected"
+      headerValue(headers, unifiedStatus) === "rejected"
     ) {
       state.heldAt = now;
-      const reset = resetTime(
-        headerValue(headers, "anthropic-ratelimit-unified-reset"),
-        now,
-      );
+      const reset = resetTime(headerValue(headers, unifiedReset), now);
       const until = reset ?? Math.max(state.heldUntil, now + 300_000);
       if (until !== state.heldUntil) {
         state.cause = "limit";
@@ -450,6 +449,31 @@ export class AccountPool {
         state.cause = "refused";
         state.heldUntil = now + 600_000;
         state.holdEstimated = true;
+      }
+    }
+  }
+
+  applyPoolReset(headers: string[], now: number): void {
+    const reset = resetTime(headerValue(headers, unifiedReset), now);
+    if (reset === null || headerValue(headers, unifiedStatus) !== "rejected") {
+      return;
+    }
+    let earliest = Infinity;
+    for (const { cause, heldUntil, holdEstimated } of this.runtime.values()) {
+      if (heldUntil <= now || cause !== "limit" || holdEstimated) {
+        return;
+      }
+      earliest = Math.min(earliest, heldUntil);
+    }
+    if (!Number.isFinite(earliest) || earliest === reset) {
+      return;
+    }
+    for (let index = 0; index + 1 < headers.length; index += 2) {
+      const name = headers[index]?.toLowerCase();
+      if (name === unifiedReset) {
+        headers[index + 1] = String(earliest / 1000);
+      } else if (name === "retry-after") {
+        headers[index + 1] = String(Math.ceil((earliest - now) / 1000));
       }
     }
   }

@@ -1046,6 +1046,40 @@ test("a held account is passed over for one that is near, and a near one for one
   assert.equal(pool.choose("vm-7", start).name, b);
 });
 
+test("a pool reset needs a confirmed, unexpired quota hold on every account", () => {
+  captureStderr();
+  const pool = trioPool();
+  const rejected = ["anthropic-ratelimit-unified-status", "rejected"];
+  const at = (time: number): string[] => [
+    ...rejected,
+    "anthropic-ratelimit-unified-reset",
+    epoch(time),
+  ];
+  const early = at(start + hour);
+  const late = at(start + day);
+  pool.observe("alpha", 429, early, start);
+  pool.observe("bravo", 429, late, start);
+  const relayed = (now = start): string[] => {
+    const headers = [...late];
+    pool.applyPoolReset(headers, now);
+    return headers;
+  };
+  assert.deepEqual(relayed(), late);
+  pool.observe("charlie", 401, [], start);
+  assert.deepEqual(relayed(), late);
+  pool.observe("charlie", 200, [], start);
+  pool.observe("charlie", 429, rejected, start);
+  assert.deepEqual(relayed(), late);
+  pool.observe("charlie", 429, late, start);
+  assert.deepEqual(relayed(), early);
+  assert.deepEqual(relayed(start + hour), late);
+
+  const reloaded = new AccountPool(makeAccounts("bravo", "charlie"), pool);
+  const removedAccountReply = [...early];
+  reloaded.applyPoolReset(removedAccountReply, start);
+  assert.deepEqual(removedAccountReply, late);
+});
+
 test("a single-account pool always returns its account, and an empty one has none to return", () => {
   const pool = new AccountPool(makeAccounts("only"), null);
   pool.observe(

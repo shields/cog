@@ -4546,6 +4546,69 @@ function rejected(reset: number): string[] {
   ];
 }
 
+test("a pooled 429 reports the first account to reset and saves each account's own reset", async () => {
+  const early = Math.floor(Date.now() / 1000) + 3600;
+  const late = early + 86_400;
+  const stub = await startModelStub((_request, response, entry) => {
+    const reset = stub.requests.length === 1 ? early : late;
+    void entry.ended.then(() => {
+      response
+        .writeHead(429, [
+          ...rejected(reset),
+          "Anthropic-RateLimit-Unified-7d-Reset",
+          String(reset),
+          "Retry-After",
+          "90000",
+          "request-id",
+          "req_limit",
+        ])
+        .end('{"error":{"type":"rate_limit_error"}}');
+    });
+  });
+  const { socket, state } = await startGateway({
+    models: { anthropic: stub.origin, pool: bothAccounts },
+  });
+  const post = (headers: Record<string, string>): Promise<ModelReply> =>
+    claude(socket, "POST", "/v1/messages", headers, "{}");
+  const first = await post(poolHeaders);
+  assert.equal(
+    first.headers["anthropic-ratelimit-unified-reset"],
+    String(early),
+  );
+  assert.equal(first.headers["retry-after"], "90000");
+
+  const before = Math.floor(Date.now() / 1000);
+  const last = await post(poolHeaders);
+  const after = Math.floor(Date.now() / 1000);
+  assert.equal(last.status, 429);
+  assert.equal(
+    last.headers["anthropic-ratelimit-unified-reset"],
+    String(early),
+  );
+  const retry = Number(last.headers["retry-after"]);
+  assert.ok(retry >= early - after && retry <= early - before);
+  assert.equal(
+    last.headers["anthropic-ratelimit-unified-7d-reset"],
+    String(late),
+  );
+  assert.equal(last.headers["request-id"], "req_limit");
+  assert.deepEqual(last.body, first.body);
+  assert.deepEqual(
+    state
+      .poolAccounts()
+      .map(({ heldUntil }) => heldUntil)
+      .toSorted((a, b) => a - b),
+    [early * 1000, late * 1000],
+  );
+
+  const direct = await post({});
+  assert.equal(
+    direct.headers["anthropic-ratelimit-unified-reset"],
+    String(late),
+  );
+  assert.equal(direct.headers["retry-after"], "90000");
+});
+
 test("a gateway that starts again has the holds and readings that the last one saved, and the database holds no token", async () => {
   const reset = Math.floor(Date.now() / 1000) + 3600;
   let count = 0;
