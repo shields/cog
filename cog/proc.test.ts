@@ -221,6 +221,51 @@ describe("signals", () => {
     assert.equal(signals.status, 129);
   });
 
+  describe("a hangup that is ready when a child dies of SIGPIPE", () => {
+    const hangupThenSigpipe = "sleep 0.1; kill -HUP $PPID; kill -PIPE $$";
+
+    afterEach(async () => {
+      // A failing test leaves its hangup queued for the next one.
+      await new Promise((resolve) => setImmediate(resolve));
+    });
+
+    // The loop is held in a setImmediate callback, which runs after a tick has
+    // drained the signal queue and before the poll that reports the child's
+    // death, so the hangup and the death are both pending when that poll runs.
+    async function holdTheLoop(): Promise<void> {
+      await new Promise<void>((resolve) => {
+        setImmediate(() => {
+          Bun.sleepSync(300);
+          resolve();
+        });
+      });
+    }
+
+    test.each([
+      ["run", () => run(["/bin/sh", "-c", hangupThenSigpipe], { quiet: true })],
+      [
+        "runStatus",
+        () => runStatus(["/bin/sh", "-c", hangupThenSigpipe], { quiet: true }),
+      ],
+      ["capture", () => capture(["/bin/sh", "-c", hangupThenSigpipe])],
+      [
+        "pipe",
+        () =>
+          pipe(["/bin/sh", "-c", hangupThenSigpipe], ["/usr/bin/true"], {
+            producer: { quiet: true },
+            consumer: { quiet: true },
+          }),
+      ],
+    ] as const)("%s ends as interrupted", async (_name, start) => {
+      signals.install();
+      const running = failure(start);
+      await holdTheLoop();
+      const error = await running;
+      assert.ok(error instanceof Interrupted, String(error));
+      assert.equal(error.status, 129);
+    });
+  });
+
   test("a signal lets the running child finish, then ends the next call", async () => {
     signals.install();
     const started = performance.now();

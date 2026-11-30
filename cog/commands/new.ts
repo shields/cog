@@ -593,6 +593,9 @@ export async function newVM(
     if (!ownsClone) {
       throw error;
     }
+    // A hangup that arrived during synchronous work, such as the openssl of
+    // the registration, is delivered on this turn.
+    await signals.settle();
     const status = signals.status;
     await signals.cleanup(async () => {
       if (enrollment) {

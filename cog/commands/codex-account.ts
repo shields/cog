@@ -129,19 +129,21 @@ async function runLogin(
     } catch {
       throw new CogError("cannot run codex");
     }
+    let status: number;
     try {
-      await signals.race(child.exited);
+      status = await signals.race(child.exited);
     } catch (error) {
       child.kill();
       await child.exited;
       throw error;
     }
+    await signals.settle();
     signals.check(
       typeof child.signalCode === "string" ? child.signalCode : null,
     );
-    if (child.exitCode !== 0) {
+    if (status !== 0) {
       throw new CogError(
-        `codex login failed with status ${String(child.exitCode)}; nothing was saved`,
+        `codex login failed with status ${String(status)}; nothing was saved`,
       );
     }
   } finally {

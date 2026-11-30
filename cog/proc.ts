@@ -96,6 +96,22 @@ export class Signals {
     }
   }
 
+  // A hangup reaches cog and its children together, and a child can die of
+  // SIGPIPE on the closed output before the loop has delivered the hangup;
+  // without these turns of the loop, that death is reported as the failure.
+  // The second turn runs behind a whole tick, which takes every signal that
+  // has reached the process; the first can end a busy tick that left some. A
+  // signal still on its way is not covered, and a timer is no substitute: one
+  // that is already due fires right after the poll, before the next tick.
+  async settle(): Promise<void> {
+    const turn = (): Promise<void> =>
+      new Promise<void>((resolve) => {
+        setImmediate(resolve);
+      });
+    await turn();
+    await turn();
+  }
+
   // For an await with no child to wait for: a signal rejects it at once.
   async race<T>(work: Promise<T>): Promise<T> {
     this.check();
@@ -197,6 +213,7 @@ export async function runStatus(
 ): Promise<number> {
   const child = spawn(argv, options, stdoutOf(options));
   await child.exited;
+  await signals.settle();
   signals.check(child.signalCode);
   return statusOf(child);
 }
@@ -220,6 +237,7 @@ export async function capture(
   const output = new Response(child.stdout).text();
   await child.exited;
   const text = await output;
+  await signals.settle();
   signals.check(child.signalCode);
   const status = statusOf(child);
   if (status !== 0) {
@@ -252,6 +270,7 @@ export async function pipe(
     throw error;
   }
   await Promise.all([first.exited, second.exited]);
+  await signals.settle();
   signals.check(second.signalCode);
   signals.check(first.signalCode);
   const consumed = statusOf(second);

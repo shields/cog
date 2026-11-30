@@ -1474,6 +1474,7 @@ interface StubOptions {
   link?: boolean;
   wait?: boolean;
   skip?: boolean;
+  shell?: string;
 }
 
 function stubCodex(root: string, options: StubOptions = {}) {
@@ -1490,7 +1491,8 @@ function stubCodex(root: string, options: StubOptions = {}) {
   const auth = options.auth ?? JSON.stringify({ tokens });
   writeFileSync(
     path.join(bin, "codex"),
-    `#!${process.execPath}
+    options.shell === undefined
+      ? `#!${process.execPath}
 import { appendFileSync, lstatSync, readFileSync, symlinkSync, writeFileSync } from "node:fs";
 const home = process.env.CODEX_HOME;
 writeFileSync(${JSON.stringify(seen)}, JSON.stringify({
@@ -1513,6 +1515,9 @@ if (${String(options.wait === true)}) {
   await new Promise((resolve) => setTimeout(resolve, 20000));
 }
 process.exit(${String(options.exit ?? 0)});
+`
+      : `#!/bin/sh
+${options.shell}
 `,
     { mode: 0o700 },
   );
@@ -1767,6 +1772,21 @@ test("add codex reports a failed login with a fixed message, removes the login d
   assert.equal(existsSync(path.join(root, "secrets", "codex-pool")), false);
   assert.deepEqual(calls, []);
   noCodexSecrets(message);
+});
+
+test("add codex reports a codex that a signal killed with 128 plus the signal as its status", async () => {
+  const { root, context, io, calls } = fixture();
+  stubCodex(root, { shell: "kill -KILL $$" });
+  const message = await failure(
+    accountCommand(["add", "codex", "work"], context, io),
+  );
+  assert.equal(
+    message,
+    "codex login failed with status 137; nothing was saved",
+  );
+  assert.deepEqual(loginDirectories(root), []);
+  assert.equal(existsSync(path.join(root, "secrets", "codex-pool")), false);
+  assert.deepEqual(calls, []);
 });
 
 test("add codex reports a login that leaves no auth.json", async () => {
@@ -2066,6 +2086,39 @@ test("add codex ends as interrupted on SIGINT during the login, kills codex and 
   assert.equal(existsSync(path.join(root, "secrets", "codex-pool")), false);
   assert.deepEqual(calls, []);
   assert.ok(Date.now() - started < 15_000);
+});
+
+test("add codex ends as interrupted when a hangup is ready as codex dies of SIGPIPE", async () => {
+  const { root, context, io, calls } = fixture();
+  const stub = stubCodex(root, {
+    shell: `: > '${path.join(root, "ready")}'
+sleep 0.1
+kill -HUP $PPID
+kill -PIPE $$`,
+  });
+  onTestFinished(async () => {
+    // A failing test leaves its hangup queued for the next one.
+    await new Promise((resolve) => setImmediate(resolve));
+  });
+  const pending = interrupted(
+    accountCommand(["add", "codex", "work"], context, io),
+  );
+  const started = Date.now();
+  while (!existsSync(stub.ready) && Date.now() - started < 10_000) {
+    await new Promise((resolve) => setTimeout(resolve, 5));
+  }
+  assert.ok(existsSync(stub.ready));
+  // The loop is held once codex runs, so that its hangup and its death are
+  // both ready when the next poll reports the death.
+  await new Promise<void>((resolve) => {
+    setImmediate(() => {
+      Bun.sleepSync(300);
+      resolve();
+    });
+  });
+  assert.equal(await pending, 129);
+  assert.deepEqual(loginDirectories(root), []);
+  assert.deepEqual(calls, []);
 });
 
 for (const [signal, status] of [

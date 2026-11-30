@@ -139,6 +139,9 @@ if [[ -n ${LIMA_STUB_FAIL:-} && $* == *"$LIMA_STUB_FAIL"* ]]; then
     exit 1
 fi
 if [[ -n ${LIMA_STUB_BLOCK:-} && $* == *"$LIMA_STUB_BLOCK"* ]]; then
+    # A closed stderr would turn bash's report of the killed sleep into a
+    # SIGPIPE death that hides the signal the traps resend.
+    trap '' PIPE
     trap 'trap - HUP; kill -HUP "$$"' HUP
     trap 'trap - INT; kill -INT "$$"' INT
     trap 'trap - TERM; kill -TERM "$$"' TERM
@@ -335,6 +338,9 @@ record "$0" "$@"
 printf '%s\n' "$@" > "$STAGE_ARGS_LOG"
 perl -e 'printf "%o\n", (stat $ARGV[0])[2] & 07777' "$(dirname "${@: -1}")" > "$STAGE_ARGS_LOG.mode"
 if [[ -n ${STAGE_STUB_BLOCK:-} ]]; then
+    # A closed stderr would turn bash's report of the killed sleep into a
+    # SIGPIPE death that hides the signal the traps resend.
+    trap '' PIPE
     trap 'trap - HUP; kill -HUP "$$"' HUP
     trap 'trap - INT; kill -INT "$$"' INT
     trap 'trap - TERM; kill -TERM "$$"' TERM

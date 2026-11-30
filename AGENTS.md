@@ -60,7 +60,14 @@
   under `set -u`. The TypeScript lifecycle gives children no standard input
   unless it is meant for them, inherits the environment unchanged, reads
   `HOME` from the environment, and uses fixed secret-validation and spawn
-  errors. Only `gateway serve` sets a global umask. `cog/resources.ts` embeds
+  errors. `cog/proc.ts` judges a child's exit two turns of the event loop after
+  it (`Signals.settle`), as `runLogin` does and `new` does before it reads a
+  signal after a failure: Bun runs a signal's handler on the tick after the
+  signal reaches cog, and a child can die of SIGPIPE on a closed output before
+  that. A signal that has not reached cog yet is not covered, so the blocked
+  `limactl` and stager stubs in `tests/test_cog.zsh` ignore SIGPIPE and die of
+  the hangup itself. Only `gateway serve` sets a global umask.
+  `cog/resources.ts` embeds
   `lima/dev.yaml`, `guest/` and `tools/stage_tree.sh` as text;
   a new file in `guest/` needs an import there, and `cog/embedded.d.ts` declares
   each import's type, since bun-types types `*.yaml` as a parsed object.

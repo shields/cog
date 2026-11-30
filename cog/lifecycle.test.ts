@@ -990,6 +990,26 @@ test("new says why a registration failed when it failed in this process, on one 
   assert.ok(calls.every(([method]) => method !== "disable"));
 });
 
+test("new ends as interrupted when a hangup that reached the process fails the registration", async () => {
+  const { calls, context } = fixture();
+  onTestFinished(async () => {
+    // A failing test leaves its hangup queued for the next one.
+    await new Promise((resolve) => setImmediate(resolve));
+  });
+  await assert.rejects(
+    newVM(
+      noSecrets,
+      registering(context, () => {
+        process.kill(process.pid, "SIGHUP");
+        Bun.sleepSync(50);
+        return Promise.reject(new RegistrationFailedHere("openssl was killed"));
+      }),
+    ),
+    (error: unknown) => error instanceof Interrupted && error.status === 129,
+  );
+  assert.deepEqual(calls.at(-1), ["remove", "vm"]);
+});
+
 test("new says that the socket path is too long, which only the registration finds", async () => {
   const { context } = fixture();
   const long = new Control(
