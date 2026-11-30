@@ -73,9 +73,9 @@ export class Signals {
     return this.#status;
   }
 
-  check(childSignal?: string | null, childStatus?: number): void {
+  check(childSignal?: string | number | null, childStatus?: number): void {
     if (
-      childSignal &&
+      typeof childSignal === "string" &&
       !this.#cleaning &&
       this.#handlers.has(childSignal) &&
       Object.hasOwn(interruptions, childSignal)
@@ -112,8 +112,12 @@ export class Signals {
     await turn();
   }
 
-  // For an await with no child to wait for: a signal rejects it at once.
+  // For an await that a signal should end at once, such as a child that
+  // waits on the terminal. The rejection of work that the signal outruns, or
+  // that check() abandons, is still observed here, so it cannot end cog as an
+  // unhandled rejection.
   async race<T>(work: Promise<T>): Promise<T> {
+    void Promise.allSettled([work]);
     this.check();
     let reject: ((error: Interrupted) => void) | undefined;
     const interrupted = new Promise<never>((_resolve, rejecter) => {
@@ -158,7 +162,7 @@ function stdinOf(
 interface Child {
   readonly exited: Promise<number>;
   readonly exitCode: number | null;
-  readonly signalCode: string | null;
+  readonly signalCode: string | number | null;
   readonly stdout: ReadableStream<Uint8Array>;
   kill(): void;
 }
@@ -187,16 +191,26 @@ function spawn(
   }
 }
 
-function statusOf(child: Child): number {
+export function statusOf(
+  child: Pick<Child, "exitCode" | "signalCode">,
+): number {
   if (child.exitCode !== null) {
     return child.exitCode;
   }
-  const number = child.signalCode
-    ? (constants.signals as Record<string, number | undefined>)[
-        child.signalCode
-      ]
-    : undefined;
-  return 128 + (number ?? 0);
+  const code = child.signalCode;
+  if (code === null) {
+    throw new CogError("a child ended with neither a status nor a signal");
+  }
+  if (typeof code === "number") {
+    return 128 + code;
+  }
+  const number = (constants.signals as Record<string, number | undefined>)[
+    code
+  ];
+  if (number === undefined) {
+    throw new CogError(`a child ended with the unknown signal ${code}`);
+  }
+  return 128 + number;
 }
 
 function stdoutOf(options: RunOptions): "inherit" | "ignore" | 2 {
@@ -216,8 +230,15 @@ export async function runStatus(
   const child = spawn(argv, options, stdoutOf(options));
   await child.exited;
   await signals.settle();
-  signals.check(child.signalCode, statusOf(child));
-  return statusOf(child);
+  let status: number;
+  try {
+    status = statusOf(child);
+  } catch (error) {
+    signals.check(child.signalCode);
+    throw error;
+  }
+  signals.check(child.signalCode, status);
+  return status;
 }
 
 export async function run(
@@ -236,16 +257,20 @@ export async function capture(
   options: RunOptions = {},
 ): Promise<string> {
   const child = spawn(argv, options, "pipe");
-  const output = new Response(child.stdout).text();
-  await child.exited;
-  const text = await output;
+  const [, read] = await Promise.allSettled([
+    child.exited,
+    new Response(child.stdout).text(),
+  ]);
   await signals.settle();
   signals.check(child.signalCode);
+  if (read.status === "rejected") {
+    throw read.reason;
+  }
   const status = statusOf(child);
   if (status !== 0) {
     throw new CommandFailed(labelOf(argv, options), status);
   }
-  return text.replace(/\n+$/, "");
+  return read.value.replace(/\n+$/, "");
 }
 
 // producer | consumer: either failing fails the pipeline.

@@ -14,11 +14,11 @@
 
 import assert from "node:assert/strict";
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
-import os from "node:os";
+import os, { constants } from "node:os";
 import path from "node:path";
 import { afterEach, describe, onTestFinished, test } from "bun:test";
 import { CogError, CommandFailed, Interrupted } from "./errors.ts";
-import { capture, pipe, run, runStatus, signals } from "./proc.ts";
+import { capture, pipe, run, runStatus, signals, statusOf } from "./proc.ts";
 
 function directory(): string {
   const result = mkdtempSync(path.join(os.tmpdir(), "cog-proc-"));
@@ -82,6 +82,38 @@ describe("run", () => {
         quiet: true,
       }),
       1,
+    );
+  });
+});
+
+describe("statusOf", () => {
+  test("is the exit code of a child that exited", () => {
+    assert.equal(statusOf({ exitCode: 7, signalCode: null }), 7);
+  });
+
+  test("is 128 plus the number of a signal that has a name", () => {
+    assert.equal(statusOf({ exitCode: null, signalCode: "SIGTERM" }), 143);
+  });
+
+  test("is 128 plus a signal that is a number", () => {
+    assert.equal(statusOf({ exitCode: null, signalCode: 35 }), 163);
+  });
+
+  test("refuses a signal name that the platform lacks", () => {
+    assert.throws(
+      () => statusOf({ exitCode: null, signalCode: "SIGCOG" }),
+      (error: unknown) =>
+        error instanceof CogError &&
+        error.message === "a child ended with the unknown signal SIGCOG",
+    );
+  });
+
+  test("refuses a child with neither a status nor a signal", () => {
+    assert.throws(
+      () => statusOf({ exitCode: null, signalCode: null }),
+      (error: unknown) =>
+        error instanceof CogError &&
+        error.message === "a child ended with neither a status nor a signal",
     );
   });
 });
@@ -154,6 +186,40 @@ describe("capture", () => {
     );
     assert.ok(error instanceof CommandFailed);
     assert.equal(error.status, 4);
+  });
+});
+
+describe("capture and unhandled rejections", () => {
+  test("a failed read of standard output leaves no rejection unobserved", async () => {
+    const script = `
+      import { capture } from ${JSON.stringify(path.resolve(import.meta.dir, "proc.ts"))};
+      const original = globalThis.Response;
+      globalThis.Response = class {
+        constructor() {}
+        text() { return Promise.reject(new Error("read failed")); }
+      };
+      const marker = ${JSON.stringify(path.join(os.tmpdir(), `cog-capture-${String(process.pid)}`))};
+      try {
+        await capture(["/bin/sh", "-c", 'sleep 0.2; : > "$1"', "sh", marker]);
+      } catch (error) {
+        console.log("caught " + error.message);
+      }
+      console.log(await Bun.file(marker).exists() ? "child ended" : "child running");
+      await Bun.file(marker).delete();
+      globalThis.Response = original;
+    `;
+    const child = Bun.spawn([process.execPath, "-e", script], {
+      stdout: "pipe",
+      stderr: "pipe",
+    });
+    const [out, err, status] = await Promise.all([
+      new Response(child.stdout).text(),
+      new Response(child.stderr).text(),
+      child.exited,
+    ]);
+    assert.equal(err, "");
+    assert.equal(out, "caught read failed\nchild ended\n");
+    assert.equal(status, 0);
   });
 });
 
@@ -288,6 +354,27 @@ describe("signals", () => {
     }, Interrupted);
   });
 
+  test("a recorded signal wins over a child status that cannot be read", async () => {
+    const signalNumbers = constants.signals as Record<string, number>;
+    const usr2 = signalNumbers.SIGUSR2;
+    assert.ok(usr2 !== undefined);
+    delete signalNumbers.SIGUSR2;
+    onTestFinished(() => {
+      signalNumbers.SIGUSR2 = usr2;
+    });
+    signals.install();
+    const running = failure(() =>
+      runStatus(["/bin/sh", "-c", "sleep 0.2; kill -USR2 $$"]),
+    );
+    await new Promise((resolve) => {
+      setTimeout(resolve, 50);
+    });
+    process.emit("SIGTERM", "SIGTERM");
+    const error = await running;
+    assert.ok(error instanceof Interrupted);
+    assert.equal(error.status, 143);
+  });
+
   test.each([
     ["exits 0", "exit 0", 0],
     ["exits 3", "exit 3", 3],
@@ -334,6 +421,26 @@ describe("signals", () => {
     const error = await failure(() => waiting);
     assert.ok(error instanceof Interrupted);
     assert.equal(error.status, 130);
+  });
+
+  test("race observes the rejection of work that a recorded signal abandons", async () => {
+    signals.install();
+    process.emit("SIGINT", "SIGINT");
+    const unhandled: unknown[] = [];
+    const record = (reason: unknown): void => {
+      unhandled.push(reason);
+    };
+    process.on("unhandledRejection", record);
+    try {
+      const work = Promise.withResolvers<never>();
+      const error = await failure(() => signals.race(work.promise));
+      assert.ok(error instanceof Interrupted);
+      work.reject(new Error("late"));
+      await new Promise<void>((resolve) => setTimeout(resolve, 20));
+    } finally {
+      process.off("unhandledRejection", record);
+    }
+    assert.deepEqual(unhandled, []);
   });
 
   test("race passes the result through when nothing arrives", async () => {

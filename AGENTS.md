@@ -67,7 +67,12 @@
   that. A signal that has not reached cog yet is not covered, so the blocked
   `limactl` and stager stubs in `tests/test_cog.zsh` ignore SIGPIPE and die of
   the hangup itself, except that the `limactl` stub with `LIMA_STUB_SURVIVE`
-  finishes its call. Only `gateway serve` sets a global umask.
+  finishes its call. A child that a signal ended reports 128 plus the signal's
+  number, including one Bun cannot name (it gives a number, not a name). A name
+  that `os.constants.signals` lacks, or no status and no signal, is a
+  `CogError`. `capture` and `Signals.race` observe the rejection of the promise
+  they wait on, so none ends cog with an unhandled rejection. Only
+  `gateway serve` sets a global umask.
   `cog/resources.ts` embeds
   `lima/dev.yaml`, `guest/` and `tools/stage_tree.sh` as text;
   a new file in `guest/` needs an import there, and `cog/embedded.d.ts` declares
