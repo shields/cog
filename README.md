@@ -494,14 +494,20 @@ tells the running gateway to reload the directory. `cog account rm claude NAME`
 removes an account and reloads. `cog account rename claude OLD NEW` gives an
 account another name without a new token: it links the file to NEW, refusing to
 replace an existing entry, then removes OLD, never opening the file, so its
-content, mode and owner stay, and it reloads. `cog account list` prints one
-line, `claude NAME`, for each Claude account (and `codex NAME` for each Codex
-one), and works without the gateway. `cog account status` asks the gateway for
-each account's hold (`limit reached` for a request that the rate limit rejected,
-`token refused (401)`) and, for each rate-limit window, its utilization and the
-time that reading lasts until (UTC, the window's reset when the provider gave
-one, and otherwise an hour after the reading). A time that the gateway chose
-itself has `~` before it. It fails with the reason when the pool is configured but unusable.
+content, mode and owner stay, and it reloads. If the reload itself fails, the
+command exits non-zero and says that the gateway could not reload the change; if
+the reload worked but the gateway's answer about the pool or Codex accounts
+cannot be read (a gateway older than the `cog` binary, say), it says that the
+change is saved and reloaded but the state could not be read. Either way it
+exits non-zero and `cog account status` shows the state. `cog account list`
+prints one line, `claude NAME`, for each Claude account (and `codex NAME` for
+each Codex one), and works without the gateway. `cog account status` asks the
+gateway for each account's hold (`limit reached` for a request that the rate
+limit rejected, `token refused (401)`) and, for each rate-limit window, its
+utilization and the time that reading lasts until (UTC, the window's reset when
+the provider gave one, and otherwise an hour after the reading). A time that the
+gateway chose itself has `~` before it. It fails with the reason when the pool
+is configured but unusable.
 
 The gateway keys an account's hold and rate-limit readings by name, so a renamed
 account starts with none, and the audit rows of earlier requests keep the old

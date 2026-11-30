@@ -676,7 +676,11 @@ test("add says that the token is saved when the pool state cannot be read", asyn
   const message = await failure(
     accountCommand(["add", "claude", "work"], context, io),
   );
-  assert.match(message, /is saved in .*could not reload it/);
+  assert.match(
+    message,
+    /is saved in .* and the gateway reloaded it, but the pool could not be read: gateway administration failed; check it with cog account status$/,
+  );
+  assert.doesNotMatch(message, /could not reload it/);
   assert.deepEqual(calls, ["sync", "pool"]);
   assert.equal(existsSync(path.join(pool, "work")), true);
 });
@@ -743,6 +747,19 @@ test("rm says what happened when the gateway cannot be told", async () => {
   );
   assert.match(message, /account alpha is removed from .*could not reload it/);
   assert.equal(existsSync(path.join(pool, "alpha")), false);
+});
+
+test("rm says that the gateway reloaded but the pool could not be read", async () => {
+  const { pool, context, calls, io } = fixture({ statusFails: true });
+  seed(pool, { alpha, bravo });
+  const message = await failure(
+    accountCommand(["rm", "claude", "alpha"], context, io),
+  );
+  assert.match(
+    message,
+    /^account alpha is removed from .* and the gateway reloaded it, but the pool could not be read: gateway administration failed/,
+  );
+  assert.deepEqual(calls, ["sync", "pool"]);
 });
 
 test("rm refuses a missing entry, a bad name, and an entry that is not a regular file", async () => {
@@ -1368,7 +1385,7 @@ test("rename saves the new name when the gateway cannot reload", async () => {
         status.io,
       ),
     ),
-    /but the gateway could not reload it: gateway administration failed; check it with cog account status$/,
+    /^account alpha is renamed to work in .* and the gateway reloaded it, but the pool could not be read: gateway administration failed; check it with cog account status$/,
   );
 });
 
@@ -2033,7 +2050,7 @@ test("add codex says that the login is saved when the gateway cannot give the st
   stubCodex(root);
   assert.match(
     await failure(accountCommand(["add", "codex", "work"], context, io)),
-    /is saved in .*, but the gateway could not reload it: gateway administration failed/,
+    /is saved in .* and the gateway reloaded it, but the Codex accounts could not be read: gateway administration failed; check it with cog account status$/,
   );
 });
 

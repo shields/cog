@@ -394,13 +394,19 @@ export async function addCodex(
   }
   const saved = `the login for ${name} (plan ${plan}) is saved in ${directory}`;
   const gateway = context.gateway();
-  let status;
   try {
     await gateway.sync();
-    status = await gateway.codex();
   } catch (error) {
     throw new CogError(
       `${saved}, but the gateway could not reload it: ${reasonOf(error)}; check it with cog account status`,
+    );
+  }
+  let status;
+  try {
+    status = await gateway.codex();
+  } catch (error) {
+    throw new CogError(
+      `${saved} and the gateway reloaded it, but the Codex accounts could not be read: ${reasonOf(error)}; check it with cog account status`,
     );
   }
   if (status.state !== "usable") {

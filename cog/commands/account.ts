@@ -221,13 +221,21 @@ async function reload(
   options: { mayBeEmpty: boolean },
 ): Promise<PoolStatus> {
   const gateway = context.gateway();
-  let status: PoolStatus;
+  const reason = (error: unknown): string =>
+    error instanceof Error ? error.message : "unknown error";
   try {
     await gateway.sync();
+  } catch (error) {
+    throw new CogError(
+      `${saved}, but the gateway could not reload it: ${reason(error)}; check it with cog account status`,
+    );
+  }
+  let status: PoolStatus;
+  try {
     status = await gateway.pool();
   } catch (error) {
     throw new CogError(
-      `${saved}, but the gateway could not reload it: ${error instanceof Error ? error.message : "unknown error"}; check it with cog account status`,
+      `${saved} and the gateway reloaded it, but the pool could not be read: ${reason(error)}; check it with cog account status`,
     );
   }
   if (

@@ -590,7 +590,10 @@ handlers in a `finally`; a signal that arrived ends the command with
 gateway reload. A failure to unlink the temporary after the link (ENOENT is
 none) is not a failed write: the entry is complete, so `writeEntry` says that
 the token is saved and names the temporary, and the gateway is not asked to
-reload. `add`, `rm` and `rename` call `removeStrayTemporaries`, which
+reload. The shared reload helpers keep two failures apart, both exit 1: a failed
+`sync()` says the gateway could not reload the change, and a failed `pool()` (or
+`codex()`) after a good sync says it was saved and reloaded but the state could
+not be read. `add`, `rm` and `rename` call `removeStrayTemporaries`, which
 deletes regular files named `.NAME.<12 hex>` over 60 seconds old without reading
 them (`rm` skips the name it was given); the loader already skips every dot
 name. `rm` and `rename`, like `add`, refuse a pool location that is not a real
