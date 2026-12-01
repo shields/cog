@@ -332,6 +332,23 @@ describe("signals", () => {
     });
   });
 
+  test("settle records a hangup that arrives after the tick took its signals", async () => {
+    signals.install();
+    // This callback runs in the same batch of immediates as settle's first
+    // turn, after the tick has taken the signals that reached it.
+    setImmediate(() => {
+      process.kill(process.pid, "SIGHUP");
+    });
+    await signals.settle();
+    const status = signals.status;
+    // A hangup that settle missed is still queued, and would otherwise reach
+    // the next test.
+    for (let turn = 0; turn < 2; turn++) {
+      await new Promise((resolve) => setImmediate(resolve));
+    }
+    assert.equal(status, 129);
+  });
+
   test("a signal lets the running child finish, then ends the next call", async () => {
     signals.install();
     const started = performance.now();
