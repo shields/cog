@@ -57,6 +57,7 @@ import {
 import {
   AccountPool,
   accountName,
+  isRejection,
   loadPool,
   unconfiguredReason,
   type Account,
@@ -1080,6 +1081,7 @@ export class Gateway {
             instanceId,
             target,
             remaining,
+            requestId,
           );
         }
       } else if (host === "github.com" || host === "api.github.com") {
@@ -1413,6 +1415,7 @@ export class Gateway {
     instanceId: string,
     target: string,
     remaining: AsyncIterator<Buffer>,
+    requestId: string,
   ): Promise<Settlement> {
     const base = new URL(this.options[model.upstreamOption] ?? model.upstream);
     if (
@@ -1451,34 +1454,67 @@ export class Gateway {
         }),
       (upstreamResponse) => {
         const outgoing = modelResponseHeaders(upstreamResponse.rawHeaders);
-        if (credential?.account) {
-          const now = Date.now();
-          pool?.observe(
-            credential.account.name,
-            upstreamResponse.statusCode ?? 0,
-            upstreamResponse.rawHeaders,
-            now,
-            started,
-          );
-          this.savePoolAccount(credential.account.name);
-          if (upstreamResponse.statusCode === 429) {
-            this.pool?.applyPoolReset(outgoing, now);
-          }
+        if (credential?.account && upstreamResponse.statusCode === 429) {
+          this.pool?.applyPoolReset(outgoing, Date.now());
         }
         return outgoing;
       },
       { buffered: Buffer.alloc(0), remaining },
       isReplayable(method, incoming.rawHeaders),
-      credential?.codex === undefined
-        ? undefined
-        : (upstreamResponse) =>
-            this.codexAnswer(
+      credential?.account
+        ? (upstreamResponse) =>
+            this.poolAnswer(
               upstreamResponse,
-              credential.token,
-              credential.codex?.account ?? "",
-              incoming,
-            ),
+              pool,
+              credential.account?.name ?? "",
+              instanceId,
+              requestId,
+              started,
+            )
+        : credential?.codex === undefined
+          ? undefined
+          : (upstreamResponse) =>
+              this.codexAnswer(
+                upstreamResponse,
+                credential.token,
+                credential.codex?.account ?? "",
+                incoming,
+              ),
     );
+  }
+
+  // A rejection would end the guest's turn, so while another account is free
+  // the guest gets a 503, which its client sends again, and the next request
+  // goes to that account.
+  private poolAnswer(
+    upstreamResponse: IncomingMessage,
+    pool: AccountPool | null,
+    account: string,
+    instanceId: string,
+    requestId: string,
+    started: number,
+  ): Replacement | null {
+    const status = upstreamResponse.statusCode ?? 0;
+    const now = Date.now();
+    pool?.observe(account, status, upstreamResponse.rawHeaders, now, started);
+    this.savePoolAccount(account);
+    if (
+      !isRejection(status, upstreamResponse.rawHeaders) ||
+      this.pool?.movesOn(instanceId, account, now) !== true
+    ) {
+      return null;
+    }
+    const answer = modelRefusal(
+      503,
+      "a Claude pool account reached its limit; the retry goes to another",
+      requestId,
+      false,
+    );
+    return {
+      status: 503,
+      headers: { ...answer.headers, "retry-after": "1" },
+      body: answer.body,
+    };
   }
 
   // The 401 answered to the guest is a 503, which its client retries, where a

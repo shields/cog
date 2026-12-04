@@ -228,15 +228,27 @@
   directory, one file per account, at start and on `/sync`, which `register`,
   `disable` and `cog new`'s pool check request; a missing or empty directory
   means no pool, one bad entry disables the pool, and either way a `Bearer cog`
-  request to the Claude host answers 503. Each VM gets a stable account order
-  and stays on an account until the rate-limit headers show it near its limit or
-  rejected. A 401 holds the account for ten minutes; a guest picks the path and
-  headers of the request that draws one, so a hold only steers VMs, never
-  refuses one. A 2xx clears it, but a held account is chosen only when every
-  account is held, so otherwise the hold lasts its ten minutes. The holds, their
-  causes and the readings are also in the `pool_accounts` table of the state
-  database, one row per account name with a SHA-256 of the token behind a fixed
-  prefix (`fingerprint` in `gateway/pool.ts`), never a token. Each entry of the
+  request to the Claude host answers 503. `choose` puts first the account whose
+  latest provider-given reset among its open weekly windows (buckets `7d` and
+  `7d_*`) comes soonest, since a window's clock runs whether or not the account
+  is used and what is left in it is lost at the reset. While some account's
+  weekly reset is known, one with none that has not answered since the pool
+  was built goes before them, so that a request learns it, and one that has
+  answered without one (a 403, say) goes after them, or it would take every
+  request; with none known the order is the hash order. A tie keeps each VM's
+  hash order. It passes over an account that is held or that a reading shows at 1 or
+  more, which also keeps an account with extra usage from paying for overage
+  while another has quota. A rejected 429 would end Claude Code's turn, so when
+  `movesOn` says the VM's next request would go to another account that is not
+  held, the guest gets a 503 with `Retry-After: 1` (`poolAnswer`), and the
+  audit row keeps 429; otherwise the 429 goes through. A 401 holds the account
+  for ten minutes; a guest picks the path and headers of the request that
+  draws one, so a hold only steers VMs, never refuses one. A 2xx clears it,
+  but a held account is chosen only when every account is held, so otherwise
+  the hold lasts its ten minutes. The holds, their causes and the readings are
+  also in the `pool_accounts` table of the state database, one row per account
+  name with a SHA-256 of the token behind a fixed prefix (`fingerprint` in
+  `gateway/pool.ts`), never a token. Each entry of the
   row's `buckets` JSON carries `estimated`. The hold's `holdEstimated` (0 or 1)
   is in `pool_hold_estimates`, one row per name with the `held_until` it goes
   with, and not a column of `pool_accounts`: install.sh's rollback can restore a

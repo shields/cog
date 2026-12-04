@@ -4370,7 +4370,7 @@ test("the pool path answers the accounts' readings and holds and the account thi
   const names = Object.keys(bothAccounts);
   const preferred = firstAccount(instance.id);
   const other = names.find((name) => name !== preferred);
-  assert.equal((await post()).status, 429);
+  assert.equal((await post()).status, 503);
   assert.equal((await post()).status, 200);
   await within("the audit rows", audit.all);
   const rows = state.logs(instance.id).length;
@@ -4433,7 +4433,7 @@ test("the pool path answers the accounts' readings and holds and the account thi
   assert.deepEqual(JSON.parse(aged.body.toString()) as unknown, {
     state: "usable",
     now: future,
-    current: preferred,
+    current: other,
     accounts: names.map((name) => ({
       name,
       held: false,
@@ -4565,17 +4565,29 @@ test("a pooled 429 reports the first account to reset and saves each account's o
         .end('{"error":{"type":"rate_limit_error"}}');
     });
   });
-  const { socket, state } = await startGateway({
+  const { socket, state, instance } = await startGateway({
     models: { anthropic: stub.origin, pool: bothAccounts },
   });
+  const audit = recordFinishes(state, 1);
   const post = (headers: Record<string, string>): Promise<ModelReply> =>
     claude(socket, "POST", "/v1/messages", headers, "{}");
   const first = await post(poolHeaders);
-  assert.equal(
-    first.headers["anthropic-ratelimit-unified-reset"],
-    String(early),
-  );
-  assert.equal(first.headers["retry-after"], "90000");
+  assert.equal(first.status, 503);
+  assert.equal(first.headers["retry-after"], "1");
+  assert.equal(first.headers["x-should-retry"], undefined);
+  assert.equal(first.headers["anthropic-ratelimit-unified-reset"], undefined);
+  assert.equal(first.headers["request-id"], undefined);
+  const answer = JSON.parse(first.body.toString()) as {
+    type: string;
+    error: { type: string; message: string };
+  };
+  assert.equal(answer.type, "error");
+  assert.equal(answer.error.type, "api_error");
+  assert.match(answer.error.message, /^cog gateway: /u);
+  await within("the audit row", audit.all);
+  assert.deepEqual(auditRows(state, instance), [
+    { outcome: "completed", upstreamStatus: 429 },
+  ]);
 
   const before = Math.floor(Date.now() / 1000);
   const last = await post(poolHeaders);
@@ -4592,7 +4604,7 @@ test("a pooled 429 reports the first account to reset and saves each account's o
     String(late),
   );
   assert.equal(last.headers["request-id"], "req_limit");
-  assert.deepEqual(last.body, first.body);
+  assert.equal(last.body.toString(), '{"error":{"type":"rate_limit_error"}}');
   assert.deepEqual(
     state
       .poolAccounts()
@@ -4607,6 +4619,35 @@ test("a pooled 429 reports the first account to reset and saves each account's o
     String(late),
   );
   assert.equal(direct.headers["retry-after"], "90000");
+});
+
+test("a pooled 429 that the provider does not call rejected reaches the client as sent and holds no account, though another is free", async () => {
+  const stub = await startModelStub((_request, response, entry) => {
+    void entry.ended.then(() => {
+      response
+        .writeHead(429, [
+          "content-type",
+          "application/json",
+          "retry-after",
+          "7",
+          "request-id",
+          "req_busy",
+        ])
+        .end('{"error":{"type":"rate_limit_error"}}');
+    });
+  });
+  const { socket } = await startGateway({
+    models: { anthropic: stub.origin, pool: bothAccounts },
+  });
+  const reply = await claude(socket, "POST", "/v1/messages", poolHeaders, "{}");
+  assert.equal(reply.status, 429);
+  assert.equal(reply.headers["retry-after"], "7");
+  assert.equal(reply.headers["request-id"], "req_busy");
+  assert.equal(reply.body.toString(), '{"error":{"type":"rate_limit_error"}}');
+  assert.deepEqual(
+    (await poolAnswer(socket)).accounts.map(({ hold }) => hold),
+    [null, null],
+  );
 });
 
 test("a gateway that starts again has the holds and readings that the last one saved, and the database holds no token", async () => {
@@ -4638,7 +4679,7 @@ test("a gateway that starts again has the holds and readings that the last one s
   const post = (): Promise<ModelReply> =>
     claude(socket, "POST", "/v1/messages", poolHeaders, "{}");
   const preferred = firstAccount(instance.id);
-  assert.equal((await post()).status, 429);
+  assert.equal((await post()).status, 503);
   assert.equal((await post()).status, 200);
   const before = await poolAnswer(socket);
   assert.deepEqual(
@@ -4686,7 +4727,7 @@ test("saved state is not given to a token that changed while the gateway was dow
   assert.ok(preferred !== undefined && other !== undefined);
   const post = (): Promise<ModelReply> =>
     claude(socket, "POST", "/v1/messages", poolHeaders, "{}");
-  assert.equal((await post()).status, 429);
+  assert.equal((await post()).status, 503);
   assert.equal((await post()).status, 429);
   const holds = async (): Promise<(string | null)[]> =>
     (await poolAnswer(socket)).accounts.map(({ hold }) => hold);
@@ -5130,7 +5171,7 @@ test("one bad entry disables the whole pool, and nothing of the file reaches std
   noSecrets(state.logs(instance.id), stderr, reply.body.toString());
 });
 
-test("the account a VM uses changes after a response that reports utilization of 0.95, and after a rejected 429", async () => {
+test("the account a VM uses changes after a response that reports utilization of 1, and after a rejected 429, which the client gets as a 503 to retry", async () => {
   for (const kind of ["utilization", "rejected"] as const) {
     const stub = await startModelStub((_request, response, entry) => {
       void entry.ended.then(() => {
@@ -5139,7 +5180,7 @@ test("the account a VM uses changes after a response that reports utilization of
         if (first && kind === "utilization") {
           response
             .writeHead(200, {
-              "anthropic-ratelimit-unified-5h-utilization": "0.95",
+              "anthropic-ratelimit-unified-5h-utilization": "1",
               "anthropic-ratelimit-unified-5h-reset": reset,
             })
             .end("{}");
@@ -5166,7 +5207,7 @@ test("the account a VM uses changes after a response that reports utilization of
       );
     }
     assert.deepEqual(statuses, [
-      kind === "utilization" ? 200 : 429,
+      kind === "utilization" ? 200 : 503,
       200,
       200,
       200,
@@ -5207,7 +5248,7 @@ test("a response to a request sent before an account was held does not release t
   await delay(20);
   assert.equal(
     (await claude(socket, "POST", "/limit", poolHeaders, "{}")).status,
-    429,
+    503,
   );
   release.resolve();
   assert.equal((await slow).status, 200);
@@ -5759,7 +5800,7 @@ test("a hold survives a reload that finds the pool unusable in between", async (
   const adminSocket = path.join(root, "admin.sock");
   const post = async (): Promise<ModelReply> =>
     claude(socket, "POST", "/v1/messages", poolHeaders, "{}");
-  assert.equal((await post()).status, 429);
+  assert.equal((await post()).status, 503);
   const first = tokenSeen(lastRequest(stub));
   assert.equal((await post()).status, 200);
   const second = tokenSeen(lastRequest(stub));
@@ -5803,7 +5844,7 @@ test("a hold is forgotten once every account is removed, with the tokens it belo
   const adminSocket = path.join(root, "admin.sock");
   const post = async (): Promise<ModelReply> =>
     claude(socket, "POST", "/v1/messages", poolHeaders, "{}");
-  assert.equal((await post()).status, 429);
+  assert.equal((await post()).status, 503);
   const first = tokenSeen(lastRequest(stub));
   assert.equal((await post()).status, 200);
   assert.notEqual(tokenSeen(lastRequest(stub)), first);

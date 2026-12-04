@@ -462,6 +462,17 @@ function epoch(milliseconds: number): string {
 
 const vms = Array.from({ length: 40 }, (_, index) => `vm-${String(index)}`);
 
+function readAll(
+  pool: AccountPool,
+  reset: number,
+  at: number,
+  except?: string,
+): void {
+  for (const name of trio.filter((name) => name !== except)) {
+    pool.observe(name, 200, utilization("0.1", epoch(reset), "7d"), at);
+  }
+}
+
 test("the order of accounts is the hash order for each VM, stable for one VM and different between VMs", () => {
   const pool = trioPool();
   const chosen = new Set<string>();
@@ -497,27 +508,192 @@ test("choose returns the account with its token, and never reads the clock", () 
   assert.equal(clock.mock.calls.length, 0);
 });
 
-test("a VM leaves an account at 0.9 and returns when the bucket's reset has passed", () => {
+test("a VM leaves an account at 1 and returns when the bucket's reset has passed", () => {
   const pool = trioPool();
   const vm = vms[0] ?? "";
   const [first, second_] = order(vm, trio);
   assert.ok(first && second_);
-  pool.observe(first, 200, utilization("0.95", epoch(start + 2 * hour)), start);
+  readAll(pool, start + 6 * hour, start);
+  pool.observe(first, 200, utilization("1", epoch(start + 2 * hour)), start);
   assert.equal(pool.choose(vm, start).name, second_);
   assert.equal(pool.choose(vm, start + 2 * hour - 1).name, second_);
   assert.equal(pool.choose(vm, start + 2 * hour).name, first);
   assert.equal(pool.choose(vm, start + 3 * hour).name, first);
 });
 
-test("the threshold is 0.9 inclusive, on any bucket, and every bucket is tracked", () => {
+test("accounts go in the order of their latest known reset, soonest first, whatever each VM's hash order", () => {
+  for (const vm of vms) {
+    const pool = trioPool();
+    pool.observe(
+      "alpha",
+      200,
+      utilization("0.5", epoch(start + 3 * day), "7d"),
+      start,
+    );
+    pool.observe(
+      "bravo",
+      200,
+      utilization("0.9", epoch(start + day), "7d"),
+      start,
+    );
+    pool.observe(
+      "charlie",
+      200,
+      [
+        ...utilization("0.1", epoch(start + 2 * day), "7d"),
+        ...utilization("0.1", epoch(start + hour), "5h"),
+      ],
+      start,
+    );
+    assert.equal(pool.choose(vm, start).name, "bravo", vm);
+    pool.observe(
+      "bravo",
+      200,
+      utilization("1", epoch(start + day), "7d"),
+      start,
+    );
+    assert.equal(pool.choose(vm, start).name, "charlie", vm);
+    pool.observe(
+      "charlie",
+      429,
+      ["anthropic-ratelimit-unified-status", "rejected"],
+      start,
+    );
+    assert.equal(pool.choose(vm, start).name, "alpha", vm);
+  }
+});
+
+test("while some weekly reset is known, an account that has not answered goes first and one that answered without a weekly reset goes last", () => {
+  const [a, b, c] = order("vm-7", trio);
+  assert.ok(a && b && c);
+  const pool = trioPool();
+  const weekly = (name: string, reset: number | undefined): void => {
+    pool.observe(
+      name,
+      200,
+      utilization("0.1", reset === undefined ? undefined : epoch(reset), "7d"),
+      start,
+    );
+  };
+  weekly(b, start + day);
+  weekly(a, start + hour);
+  assert.equal(pool.choose("vm-7", start).name, c);
+  weekly(c, undefined);
+  assert.equal(pool.choose("vm-7", start).name, a);
+  pool.observe(c, 403, [], start);
+  assert.equal(pool.choose("vm-7", start).name, a);
+  assert.equal(pool.choose("vm-7", start + hour).name, b);
+  weekly(c, start + 2 * day);
+  assert.equal(pool.choose("vm-7", start + hour).name, b);
+  pool.observe(b, 200, utilization("1", epoch(start + day), "7d"), start);
+  assert.equal(pool.choose("vm-7", start + hour).name, c);
+
+  const fiveHour = trioPool();
+  fiveHour.observe(
+    a,
+    200,
+    utilization("0.1", epoch(start + hour), "5h"),
+    start,
+  );
+  fiveHour.observe(b, 200, utilization("0.1", epoch(start + day), "7d"), start);
+  assert.equal(fiveHour.choose("vm-7", start).name, c);
+  fiveHour.observe(c, 403, [], start);
+  assert.equal(fiveHour.choose("vm-7", start).name, b);
+
+  const none = trioPool();
+  for (const name of trio) {
+    none.observe(name, 200, utilization("0.1", epoch(start + hour)), start);
+  }
+  none.observe(c, 403, [], start);
+  assert.equal(none.choose("vm-7", start).name, a);
+});
+
+test("only the weekly windows' resets order the accounts", () => {
+  const pool = trioPool();
+  pool.observe(
+    "alpha",
+    200,
+    [
+      ...utilization("0.1", epoch(start + day), "7d"),
+      ...utilization("0.1", epoch(start + 6 * day), "overage"),
+      ...utilization("0.1", epoch(start + 6 * day), "5h"),
+    ],
+    start,
+  );
+  pool.observe(
+    "bravo",
+    200,
+    [
+      ...utilization("0.1", epoch(start + 3 * day), "7d"),
+      ...utilization("0.1", epoch(start + 2 * day), "7d_opus"),
+    ],
+    start,
+  );
+  pool.observe(
+    "charlie",
+    200,
+    utilization("0.1", epoch(start + 4 * day), "7d_oi"),
+    start,
+  );
+  for (const vm of vms) {
+    assert.equal(pool.choose(vm, start).name, "alpha", vm);
+  }
+  pool.observe("alpha", 200, utilization("1", epoch(start + day), "7d"), start);
+  for (const vm of vms) {
+    assert.equal(pool.choose(vm, start).name, "bravo", vm);
+  }
+  pool.observe(
+    "bravo",
+    200,
+    utilization("0.1", epoch(start + 5 * day), "7d_opus"),
+    start + second,
+  );
+  for (const vm of vms) {
+    assert.equal(pool.choose(vm, start + second).name, "charlie", vm);
+  }
+});
+
+test("accounts whose resets are the same keep each VM's hash order", () => {
+  for (const vm of vms) {
+    const pool = trioPool();
+    readAll(pool, start + day, start);
+    assert.equal(pool.choose(vm, start).name, order(vm, trio)[0], vm);
+  }
+});
+
+test("movesOn says whether the VM's next request would go to another account that is not held", () => {
+  const pool = trioPool();
+  const [a, b, c] = order("vm-7", trio);
+  assert.ok(a && b && c);
+  const reject = (name: string): void => {
+    pool.observe(
+      name,
+      429,
+      ["anthropic-ratelimit-unified-status", "rejected"],
+      start,
+    );
+  };
+  assert.equal(pool.movesOn("vm-7", a, start), false);
+  assert.equal(pool.movesOn("vm-7", b, start), true);
+  reject(a);
+  assert.equal(pool.movesOn("vm-7", a, start), true);
+  reject(b);
+  assert.equal(pool.movesOn("vm-7", a, start), true);
+  reject(c);
+  assert.equal(pool.movesOn("vm-7", c, start), false);
+  assert.equal(pool.movesOn("vm-7", "gone", start), false);
+  assert.equal(pool.movesOn("vm-7", c, start + 5 * 60_000), true);
+});
+
+test("the threshold is 1 inclusive, on any bucket, and every bucket is tracked", () => {
   for (const [value, leaves] of [
-    ["0.89", false],
-    ["0.8999", false],
-    ["0.9", true],
-    ["0.90", true],
+    ["0.9", false],
+    ["0.99", false],
+    ["0.9999", false],
     ["1", true],
+    ["1.00", true],
     ["1.7", true],
-    ["9e-1", true],
+    ["1e0", true],
     ["0", false],
   ] as const) {
     for (const bucket of ["5h", "7d", "7d_opus", "overage"]) {
@@ -537,7 +713,7 @@ test("the threshold is 0.9 inclusive, on any bucket, and every bucket is tracked
   pool.observe(
     first,
     200,
-    [...utilization("0.1"), ...utilization("0.99", undefined, "7d")],
+    [...utilization("0.1"), ...utilization("1", undefined, "7d")],
     start,
   );
   assert.notEqual(pool.choose("vm-7", start).name, first);
@@ -546,7 +722,8 @@ test("the threshold is 0.9 inclusive, on any bucket, and every bucket is tracked
 test("a later report replaces an earlier one for the same bucket, and an account can come back sooner than it left", () => {
   const pool = trioPool();
   const first = order("vm-7", trio)[0] ?? "";
-  pool.observe(first, 200, utilization("0.95", epoch(start + hour)), start);
+  readAll(pool, start + hour, start);
+  pool.observe(first, 200, utilization("1", epoch(start + hour)), start);
   assert.notEqual(pool.choose("vm-7", start).name, first);
   pool.observe(
     first,
@@ -815,11 +992,12 @@ test("a reading keeps the known reset of one bucket and replaces that of another
   ]);
 });
 
-test("a known reset keeps an account near its limit unchosen until the reset", () => {
+test("a known reset keeps a spent account unchosen until the reset", () => {
   const first = order("vm-7", trio)[0] ?? "";
   const pool = trioPool();
-  pool.observe(first, 200, utilization("0.95", epoch(start + 3 * hour)), start);
-  pool.observe(first, 200, utilization("0.96"), start + hour);
+  readAll(pool, start + 6 * hour, start);
+  pool.observe(first, 200, utilization("1", epoch(start + 3 * hour)), start);
+  pool.observe(first, 200, utilization("1.1"), start + hour);
   assert.notEqual(pool.choose("vm-7", start + 2 * hour + second).name, first);
   assert.equal(pool.choose("vm-7", start + 3 * hour).name, first);
 });
@@ -882,7 +1060,8 @@ test("a reading whose reset has passed is of an earlier window and is dropped", 
 test("a late reading of the window that ended does not fill the next one", () => {
   const first = order("vm-7", trio)[0] ?? "";
   const pool = trioPool();
-  pool.observe(first, 200, utilization("0.95", epoch(start + hour)), start);
+  readAll(pool, start + 6 * hour, start);
+  pool.observe(first, 200, utilization("1", epoch(start + hour)), start);
   pool.observe(
     first,
     200,
@@ -892,7 +1071,7 @@ test("a late reading of the window that ended does not fill the next one", () =>
   pool.observe(
     first,
     200,
-    utilization("0.97", epoch(start + hour)),
+    utilization("1.2", epoch(start + hour)),
     start + hour + 2 * second,
   );
   pool.observe(
@@ -902,6 +1081,12 @@ test("a late reading of the window that ended does not fill the next one", () =>
     start + hour + 3 * second,
   );
   assert.deepEqual(firstBuckets(pool, first, start + hour + 3 * second), [
+    {
+      bucket: "7d",
+      utilization: 0.1,
+      expires: start + 6 * hour,
+      estimated: false,
+    },
     {
       bucket: "5h",
       utilization: 0.03,
@@ -921,8 +1106,8 @@ test("a reading whose reset has passed starts no stand-in once the window has en
     ["a later window that has ended too", start + 6 * hour, start + 6 * hour],
   ] as const) {
     const pool = trioPool();
-    pool.observe(first, 200, utilization("0.95", epoch(start + hour)), start);
-    pool.observe(first, 200, utilization("0.97", epoch(reset)), at);
+    pool.observe(first, 200, utilization("1", epoch(start + hour)), start);
+    pool.observe(first, 200, utilization("1.2", epoch(reset)), at);
     assert.deepEqual(firstBuckets(pool, first, at), [], name);
     assert.equal(pool.choose("vm-7", at).name, first, name);
     pool.observe(
@@ -1019,7 +1204,8 @@ test("a new known reset replaces the old one", () => {
 test("a reset up to eight days ahead is believed", () => {
   const first = order("vm-7", trio)[0] ?? "";
   const pool = trioPool();
-  pool.observe(first, 200, utilization("0.95", epoch(start + 8 * day)), start);
+  readAll(pool, start + 8 * day, start);
+  pool.observe(first, 200, utilization("1", epoch(start + 8 * day)), start);
   assert.equal(
     pool.snapshot(start).find(({ name }) => name === first)?.buckets[0]
       ?.expires,
@@ -1028,7 +1214,7 @@ test("a reset up to eight days ahead is believed", () => {
   assert.notEqual(pool.choose("vm-7", start + 8 * day - 1).name, first);
   assert.equal(pool.choose("vm-7", start + 8 * day).name, first);
   const sooner = trioPool();
-  sooner.observe(first, 200, utilization("0.95", epoch(start + second)), start);
+  sooner.observe(first, 200, utilization("1", epoch(start + second)), start);
   assert.equal(sooner.choose("vm-7", start + second).name, first);
 });
 
@@ -1392,7 +1578,7 @@ test("a 2xx clears a hold, a 403 changes nothing, and other statuses leave a hol
   }
   const forbidden = trioPool();
   forbidden.observe(first, 403, [], start);
-  forbidden.observe(first, 403, utilization("0.99"), start);
+  forbidden.observe(first, 403, utilization("1"), start);
   forbidden.observe(
     first,
     403,
@@ -1422,11 +1608,11 @@ test("a 2xx clears a hold, a 403 changes nothing, and other statuses leave a hol
   assert.notEqual(held.choose("vm-7", start + second).name, first);
 });
 
-test("when every account is near its limit the first in the order is not held is chosen, and when every account is held the first in the order", () => {
+test("when every account is spent the first in the order is not held is chosen, and when every account is held the first in the order", () => {
   const pool = trioPool();
   const ranked = order("vm-7", trio);
   for (const name of trio) {
-    pool.observe(name, 200, utilization("0.95", epoch(start + hour)), start);
+    pool.observe(name, 200, utilization("1", epoch(start + hour)), start);
   }
   assert.equal(pool.choose("vm-7", start).name, ranked[0]);
   pool.observe(
@@ -1453,7 +1639,7 @@ test("when every account is near its limit the first in the order is not held is
   assert.equal(pool.choose("vm-8", start).name, order("vm-8", trio)[0]);
 });
 
-test("a held account is passed over for one that is near, and a near one for one that is free", () => {
+test("a held account is passed over for one that is spent, and a spent one for one that is free", () => {
   const pool = trioPool();
   const [a, b, c] = order("vm-7", trio);
   assert.ok(a && b && c);
@@ -1463,9 +1649,9 @@ test("a held account is passed over for one that is near, and a near one for one
     ["anthropic-ratelimit-unified-status", "rejected"],
     start,
   );
-  pool.observe(b, 200, utilization("0.95"), start);
+  pool.observe(b, 200, utilization("1"), start);
   assert.equal(pool.choose("vm-7", start).name, c);
-  pool.observe(c, 200, utilization("0.95"), start);
+  pool.observe(c, 200, utilization("1"), start);
   assert.equal(pool.choose("vm-7", start).name, b);
 });
 

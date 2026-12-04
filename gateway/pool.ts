@@ -165,9 +165,9 @@ export function loadPool(directory: string): PoolLoad {
     : { usable: true, accounts };
 }
 
-const nearLimit = 0.9;
 const hour = 3_600_000;
 const eightDays = 8 * 86_400_000;
+const weeklyBucket = /^7d(?:_|$)/u;
 const unifiedBucket = /^anthropic-ratelimit-unified-([a-z0-9_]+)-utilization$/u;
 const bucketName = /^[a-z0-9_]+$/u;
 const decimal = /^[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:e[+-]?\d+)?$/iu;
@@ -189,6 +189,7 @@ interface Runtime {
   holdEstimated: boolean;
   cause: HoldCause;
   buckets: Map<string, Bucket>;
+  answered: boolean;
 }
 
 function headerValue(
@@ -201,6 +202,13 @@ function headerValue(
     }
   }
   return undefined;
+}
+
+export function isRejection(
+  status: number,
+  headers: readonly string[],
+): boolean {
+  return status === 429 && headerValue(headers, unifiedStatus) === "rejected";
 }
 
 function resetInstant(value: string | undefined): number | null {
@@ -289,6 +297,7 @@ function restore(saved: SavedAccount, now: number): Runtime | null {
   return {
     heldAt: 0,
     heldUntil: believable(saved.heldUntil, now) ? saved.heldUntil : 0,
+    answered: false,
     holdEstimated: saved.holdEstimated === 1,
     cause: saved.cause,
     buckets,
@@ -320,6 +329,7 @@ export class AccountPool {
           this.restored(name, mark, saved) ?? {
             heldAt: 0,
             heldUntil: 0,
+            answered: false,
             holdEstimated: false,
             cause: "limit",
             buckets: new Map(),
@@ -360,27 +370,61 @@ export class AccountPool {
     return this.state(name).heldUntil > now;
   }
 
-  private near(name: string, now: number): boolean {
+  private spent(name: string, now: number): boolean {
     return this.state(name)
       .buckets.values()
-      .some(
-        (bucket) => bucket.expires > now && bucket.utilization >= nearLimit,
-      );
+      .some((bucket) => bucket.expires > now && bucket.utilization >= 1);
   }
 
+  // The latest reset that the provider gave for a weekly window still open,
+  // whose capacity is lost if unused by then.
+  private resets(name: string, now: number): number | null {
+    let latest: number | null = null;
+    for (const [bucket, { estimated, expires }] of this.state(name).buckets) {
+      if (weeklyBucket.test(bucket) && !estimated && expires > now) {
+        latest = Math.max(latest ?? 0, expires);
+      }
+    }
+    return latest;
+  }
+
+  // Each window's clock runs whether or not the account is used, so the
+  // account whose weekly capacity expires first goes first. While another's
+  // reset is known, one whose reset is unknown goes before them so that a
+  // request learns it, but once it has answered without one (a 403, say) it
+  // goes after them, or it would take every request.
   choose(instanceId: string, now: number): Account {
+    const resets = new Map(
+      this.accounts.map(({ name }) => [name, this.resets(name, now)]),
+    );
+    const anyKnown = resets.values().some((reset) => reset !== null);
     const order = this.accounts
-      .map((account) => ({
-        account,
-        rank: createHash("sha256")
-          .update(`${instanceId}\0${account.name}`)
-          .digest("hex"),
-      }))
-      .toSorted((a, b) => compareCodeUnits(a.rank, b.rank))
+      .map((account) => {
+        const reset = resets.get(account.name) ?? null;
+        return {
+          account,
+          tier:
+            reset === null
+              ? anyKnown && this.state(account.name).answered
+                ? 2
+                : 0
+              : 1,
+          reset: reset ?? 0,
+          rank: createHash("sha256")
+            .update(`${instanceId}\0${account.name}`)
+            .digest("hex"),
+        };
+      })
+      .toSorted(
+        (a, b) =>
+          a.tier - b.tier ||
+          a.reset - b.reset ||
+          compareCodeUnits(a.rank, b.rank),
+      )
       .map(({ account }) => account);
     const chosen =
       order.find(
-        ({ name }) => !this.held(name, now) && !this.near(name, now),
+        ({ name }) => !this.held(name, now) && !this.spent(name, now),
       ) ??
       order.find(({ name }) => !this.held(name, now)) ??
       order[0];
@@ -388,6 +432,11 @@ export class AccountPool {
       throw new Error("the pool has no account");
     }
     return chosen;
+  }
+
+  movesOn(instanceId: string, name: string, now: number): boolean {
+    const next = this.choose(instanceId, now);
+    return next.name !== name && !this.held(next.name, now);
   }
 
   observe(
@@ -398,7 +447,11 @@ export class AccountPool {
     startedAt = now,
   ): void {
     const state = this.runtime.get(name);
-    if (state === undefined || status === 403) {
+    if (state === undefined) {
+      return;
+    }
+    state.answered = true;
+    if (status === 403) {
       return;
     }
     for (let index = 0; index + 1 < headers.length; index += 2) {
@@ -451,10 +504,7 @@ export class AccountPool {
       if (startedAt >= state.heldAt) {
         state.heldUntil = 0;
       }
-    } else if (
-      status === 429 &&
-      headerValue(headers, unifiedStatus) === "rejected"
-    ) {
+    } else if (isRejection(status, headers)) {
       state.heldAt = now;
       const reset = resetTime(headerValue(headers, unifiedReset), now);
       const until = reset ?? Math.max(state.heldUntil, now + 300_000);
