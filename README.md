@@ -517,10 +517,10 @@ with the reason when the pool is configured but unusable.
 
 The gateway keys an account's hold and rate-limit readings by name, so a renamed
 account starts with none, and the audit rows of earlier requests keep the old
-name. An account with no reading goes first until a request to it is answered, so
-VMs may move to a renamed one once. Accounts whose resets are the same go in an
-order that is a hash of the VM's ID and the account names. Between the link and
-the removal the directory holds two entries with one token, which the loader
+name. An account with no reading goes first until a request to it is answered,
+so VMs may move to a renamed one once. Accounts whose resets are the same go in
+an order that is a hash of the VM's ID and the account names. Between the link
+and the removal the directory holds two entries with one token, which the loader
 accepts as two accounts; a crash in that instant leaves both. The gateway
 reloads only when asked, so it sees them only if another command triggers a
 reload before you finish, and then counts the account twice. `cog account list`
@@ -543,18 +543,19 @@ its own clock whether or not the account is used, and what is left in it is lost
 at its reset, so the gateway sends each request to the account whose latest
 known weekly reset comes soonest. An account whose weekly reset is unknown goes
 first, so that one request learns it, unless it has already answered without
-one, as an account whose token gets a 403 does; then it goes last. An account is passed over while a reading shows it at 100% or more,
-which also keeps an account with extra usage from paying for overage while
-another has quota left. When the provider rejects a request for an account's
-limit and another account is free, the client gets a 503 with `Retry-After: 1`
-instead of the 429, which would end Claude Code's turn, and its retry goes to
-that account; the audit row keeps the 429. A 401 from the provider holds that
-account for ten minutes, and a request that a VM sends can draw one, so
-`cog account status` may show a hold on a working account. A held account gets
-no request while another is free, so the hold lasts its ten minutes unless
-every account is held and a request then succeeds on it. Use only the
-inference-only token that `claude setup-token` makes, because the gateway
-forwards any path with it.
+one, as an account whose token gets a 403 does; then it goes last. An account
+is passed over while a reading shows it at 98% or more, so that VMs move to the
+next account before the limit rejects a request, and an account with extra
+usage does not pay for overage while another has quota left. If the provider
+still rejects a request for an account's limit and another account is free, the
+client gets a 503 with `Retry-After: 1` instead of the 429, which would end
+Claude Code's turn, and its retry goes to that account; the audit row still
+records the 429. A 401 from the provider holds that account for ten minutes, and
+a request that a VM sends can draw one, so `cog account status` may show a hold
+on a working account. A held account gets no request while another is free, so
+the hold lasts its ten minutes unless every account is held and a request then
+succeeds on it. Use only the inference-only token that `claude setup-token`
+makes, because the gateway forwards any path with it.
 
 When every Claude account has hit its limit and Anthropic has supplied a reset
 time for each, Claude Code shows the earliest reset among the accounts still in

@@ -165,6 +165,8 @@ export function loadPool(directory: string): PoolLoad {
     : { usable: true, accounts };
 }
 
+// Short of 1 so that a VM moves on before the limit rejects its requests.
+const spentAt = 0.98;
 const hour = 3_600_000;
 const eightDays = 8 * 86_400_000;
 const weeklyBucket = /^7d(?:_|$)/u;
@@ -373,7 +375,7 @@ export class AccountPool {
   private spent(name: string, now: number): boolean {
     return this.state(name)
       .buckets.values()
-      .some((bucket) => bucket.expires > now && bucket.utilization >= 1);
+      .some((bucket) => bucket.expires > now && bucket.utilization >= spentAt);
   }
 
   // The latest reset that the provider gave for a weekly window still open,

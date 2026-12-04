@@ -685,15 +685,16 @@ test("movesOn says whether the VM's next request would go to another account tha
   assert.equal(pool.movesOn("vm-7", c, start + 5 * 60_000), true);
 });
 
-test("the threshold is 1 inclusive, on any bucket, and every bucket is tracked", () => {
+test("the threshold is 0.98 inclusive, on any bucket, and every bucket is tracked", () => {
   for (const [value, leaves] of [
     ["0.9", false],
-    ["0.99", false],
-    ["0.9999", false],
+    ["0.97", false],
+    ["0.9799", false],
+    ["0.98", true],
+    ["0.980", true],
+    ["98e-2", true],
     ["1", true],
-    ["1.00", true],
     ["1.7", true],
-    ["1e0", true],
     ["0", false],
   ] as const) {
     for (const bucket of ["5h", "7d", "7d_opus", "overage"]) {
@@ -713,7 +714,7 @@ test("the threshold is 1 inclusive, on any bucket, and every bucket is tracked",
   pool.observe(
     first,
     200,
-    [...utilization("0.1"), ...utilization("1", undefined, "7d")],
+    [...utilization("0.1"), ...utilization("0.98", undefined, "7d")],
     start,
   );
   assert.notEqual(pool.choose("vm-7", start).name, first);
