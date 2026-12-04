@@ -19,7 +19,7 @@ import net from "node:net";
 import os from "node:os";
 import path from "node:path";
 import YAML from "yaml";
-import { AppAuth, defaultApiUrl, type DeviceCodePrompt } from "./auth.ts";
+import { AppAuth, defaultApiUrl } from "./auth.ts";
 import { ensureCertificates, type Certificates } from "./cert.ts";
 import type { AccountState, Window } from "./codex.ts";
 import { accountName, type AccountSnapshot } from "./pool.ts";
@@ -861,22 +861,32 @@ export class Control {
 
   async grant(
     name: string,
-    repositoryName: string,
+    repositoryNames: string | readonly string[],
     grant: Grant,
-    prompt?: DeviceCodePrompt,
+    prompt?: (
+      userCode: string,
+      verificationUri: string,
+      repository: string,
+    ) => Promise<void>,
   ): Promise<number> {
-    const repository = normalizeRepository(repositoryName);
+    const names =
+      typeof repositoryNames === "string" ? [repositoryNames] : repositoryNames;
+    const repositories = new Set(names.map(normalizeRepository));
     const instance = this.active(name);
-    if (!this.auth.has(repository)) {
-      await this.auth.authorize(repository, prompt);
+    const grants = this.state.grants(instance.id);
+    for (const repository of repositories) {
+      if (!this.auth.has(repository)) {
+        await this.auth.authorize(
+          repository,
+          prompt &&
+            ((userCode, verificationUri) =>
+              prompt(userCode, verificationUri, repository)),
+        );
+      }
+      await this.auth.token(repository);
+      grants[repository] = grant;
     }
-    await this.auth.token(repository);
-    return this.state.update(
-      name,
-      instance.revision,
-      { ...this.state.grants(instance.id), [repository]: grant },
-      this.actor,
-    );
+    return this.state.update(name, instance.revision, grants, this.actor);
   }
 
   revoke(name: string, repositoryName: string): number {

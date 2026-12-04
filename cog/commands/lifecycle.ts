@@ -114,18 +114,19 @@ export async function remove(
   say(`cog: ${name} is deleted and its GitHub grants are disabled.`);
 }
 
-const grantUsage = "usage: cog grant NAME [OWNER/REPO] [--profile read|cog]";
+const grantUsage =
+  "usage: cog grant NAME [OWNER/REPO ...] [--profile read|cog]";
 
 function parseGrant(args: readonly string[]): {
   name: string;
-  repository: string;
+  repositories: string[];
   profile: Profile;
 } {
   const [name, ...rest] = args;
   if (name === undefined) {
     throw new CogError(grantUsage);
   }
-  let repository: string | undefined;
+  const repositories: string[] = [];
   let profile: Profile | undefined;
   const options = rest.values();
   for (const argument of options) {
@@ -141,43 +142,43 @@ function parseGrant(args: readonly string[]): {
         throw new CogError(grantUsage);
       }
       profile = value;
-    } else if (argument.startsWith("-") || repository !== undefined) {
+    } else if (argument.startsWith("-")) {
       throw new CogError(grantUsage);
     } else {
-      repository = argument;
+      repositories.push(argument);
     }
   }
-  return { name, repository: repository ?? "", profile: profile ?? "cog" };
+  return { name, repositories, profile: profile ?? "cog" };
 }
 
 export async function grant(
   args: readonly string[],
   context: LifecycleContext<"exists", "grant">,
 ): Promise<void> {
-  const {
-    name: inputName,
-    repository: inputRepository,
-    profile,
-  } = parseGrant(args);
+  const { name: inputName, repositories, profile } = parseGrant(args);
   const name = validName(inputName);
   const { base, githubWebUrl } = context.config;
   if (name === base || name === "cog-base") {
     throw new CogError(`${name} is the base VM; it gets no GitHub access`);
   }
-  let repository = inputRepository;
-  if (repository === "") {
+  if (
+    repositories.length === 0 ||
+    (repositories.length === 1 && repositories[0] === "")
+  ) {
     const inferred = await inferRepository(githubWebUrl);
     if (inferred === null) {
       throw new CogError(
         `the current directory has no git origin on ${githubHost(githubWebUrl)}; run cog grant ${name} OWNER/REPO`,
       );
     }
-    repository = inferred;
+    repositories.splice(0, repositories.length, inferred);
     note(
-      `cog: GitHub access for ${repository}, from the origin of this checkout`,
+      `cog: GitHub access for ${inferred}, from the origin of this checkout`,
     );
   }
-  validRepository(repository);
+  for (const repository of repositories) {
+    validRepository(repository);
+  }
   if (!(await context.lima.exists(name))) {
     throw new CogError(`${name} does not exist`);
   }
@@ -185,9 +186,9 @@ export async function grant(
     .gateway()
     .grant(
       gatewayName(name),
-      repository,
+      repositories,
       grantProfiles[profile],
-      async (userCode, verificationUri) => {
+      async (userCode, verificationUri, repository) => {
         await run(["pbcopy"], { stdin: Buffer.from(userCode), quiet: true });
         note(
           `cog: Paste the copied code ${userCode} at ${verificationUri} to authorize ${repository}.`,
@@ -197,6 +198,6 @@ export async function grant(
     );
   say(`policy revision ${String(revision)}`);
   say(
-    `cog: ${name} can now ${profile === "cog" ? "read and push cog branches on" : "read"} ${repository}.`,
+    `cog: ${name} can now ${profile === "cog" ? "read and push cog branches on" : "read"} ${repositories.join(", ")}.`,
   );
 }

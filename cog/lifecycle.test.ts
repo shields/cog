@@ -288,7 +288,14 @@ test("grant validates the VM and applies the selected profile", async () => {
       },
     },
   };
-  await grant(["vm", "owner/repo", "--profile", "read"], running);
+  await grant(
+    ["vm", "owner/repo", "--profile", "read", "owner/other"],
+    running,
+  );
+  await assert.rejects(
+    grant(["vm", "owner/repo", "invalid"], running),
+    /invalid repository/,
+  );
   await grant(["vm", "owner/repo"], running);
   await assert.rejects(
     grant(["vm", "owner/repo", "--profile=other"], running),
@@ -297,9 +304,9 @@ test("grant validates the VM and applies the selected profile", async () => {
   assert.deepEqual(calls, [
     ["exists", "vm"],
     ["exists", "vm"],
-    ["grant", "lima:vm", "owner/repo", false],
+    ["grant", "lima:vm", ["owner/repo", "owner/other"], false],
     ["exists", "vm"],
-    ["grant", "lima:vm", "owner/repo", true],
+    ["grant", "lima:vm", ["owner/repo"], true],
   ]);
 });
 

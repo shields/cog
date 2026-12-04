@@ -276,6 +276,26 @@ test("grant checks the repository and then the VM", async () => {
   );
 });
 
+test("grant leaves policy unchanged when a later repository has invalid authorization", async () => {
+  const directory = root();
+  authorization(directory, "shields/dotfiles");
+  const repository = "shields/other";
+  const record = `${Buffer.from(repository).toString("base64url")}.json`;
+  writeFileSync(path.join(directory, "secrets", record), "{}");
+  const result = control(directory);
+  const instance = result.state.register(
+    "lima:t1",
+    path.join(directory, "t1.sock"),
+    "tester",
+  );
+  await assert.rejects(
+    result.grant("lima:t1", ["shields/dotfiles", repository], cog),
+    /invalid authorization record for shields\/other/,
+  );
+  assert.deepEqual(result.state.grants(instance.id), {});
+  assert.equal(result.state.byName("lima:t1")?.revision, instance.revision);
+});
+
 test("grant and revoke change the policy one revision at a time", async () => {
   const directory = root();
   authorization(directory, "shields/dotfiles");

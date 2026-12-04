@@ -735,7 +735,7 @@ run_cog help
 assert_eq "help succeeds" 0 "$RC"
 assert_contains "help lists base" "cog base" "$OUT"
 assert_contains "help lists new" "cog new" "$OUT"
-assert_contains "help lists the grant command" "cog grant NAME [OWNER/REPO] [--profile read|cog]" "$OUT"
+assert_contains "help lists the grant command" "cog grant NAME [OWNER/REPO ...] [--profile read|cog]" "$OUT"
 assert_contains "help names --repo" "--repo OWNER/REPO" "$OUT"
 assert_contains "help names --no-repo" "--no-repo" "$OUT"
 assert_contains "help names --no-claude" "--no-claude" "$OUT"
@@ -1709,6 +1709,10 @@ EXTRA_ENV=()
 run_cog grant t1 shields/other
 assert_eq "github adds an additional repository" 0 "$RC"
 assert_eq "github grants the cog profile" '{"shields/other":{"read":true,"pushCogBranches":true}}' "$(instance_query t1 .grants)"
+run_cog grant t1 shields/other shields/dotfiles --profile read
+assert_eq "grant accepts multiple repositories" 0 "$RC"
+assert_contains "grant reports a single policy revision for both repositories" "policy revision 2" "$OUT"
+assert_eq "grant applies the read profile to both repositories" '{"shields/dotfiles":{"read":true,"pushCogBranches":false},"shields/other":{"read":true,"pushCogBranches":false}}' "$(instance_query t1 '.grants | to_entries | sort_by(.key) | from_entries')"
 assert_eq "github does not copy a credential into the guest" 0 "$(count_in_log setup-secrets)"
 assert_eq "github does not start a stopped VM" 0 "$(count_in_log start)"
 

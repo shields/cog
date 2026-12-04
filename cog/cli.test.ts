@@ -687,7 +687,7 @@ test("lifecycle verbs reject invalid arguments before using a VM", () => {
       "option --dotfiles must come before the modules",
     ],
     [["new", "invalid name"], "invalid VM name: invalid name"],
-    [["grant"], "usage: cog grant NAME [OWNER/REPO] [--profile read|cog]"],
+    [["grant"], "usage: cog grant NAME [OWNER/REPO ...] [--profile read|cog]"],
     [
       ["account"],
       "usage: cog account add claude|codex NAME | rm claude|codex NAME | rename claude|codex OLD NEW | list | status",

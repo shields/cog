@@ -50,8 +50,9 @@
   `cog/commands/`. `cog disable NAME` (`cog/commands/lifecycle.ts`) calls
   `Control.disable` and cuts the VM off from the gateway for good; there is no
   enable, and `cog rm NAME` then deletes it. `cog gateway` has only `serve` and
-  `health`. `cog ls` is `cog list`. `grant` takes a bare VM name and optionally
-  `--profile read|cog`; the gateway (`gatewayName`) stores `lima:NAME`. The
+  `health`. `cog ls` is `cog list`. `grant` takes a bare VM name, any number of
+  repositories, and optionally `--profile read|cog`. It applies one profile in a
+  single policy update. The gateway (`gatewayName`) stores `lima:NAME`. The
   gateway commands use `gateway/control.ts` in-process; the daemon runs as
   `cog gateway serve`.
   `make build` type-checks and compiles `build/cog`. The installer uses Bash

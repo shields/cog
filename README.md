@@ -143,7 +143,7 @@ this `PATH` order does not hold.
 ```
 cog base [--dotfiles DIR] [MODULE...]
 cog new [NAME] [--repo OWNER/REPO | --no-repo] [--no-claude] [--no-codex]
-cog grant NAME [OWNER/REPO] [--profile read|cog]
+cog grant NAME [OWNER/REPO ...] [--profile read|cog]
 cog account add claude|codex NAME | rm claude|codex NAME | rename claude|codex OLD NEW | list | status
 cog proxy enable | disable | status | logs [--follow|--all]
 cog tailscale config CLIENT-ID
@@ -154,11 +154,12 @@ cog list | ls
 
 `cog base` builds the base VM `cog-base` once, and again to refresh it; it takes
 tens of minutes. `cog new` makes a VM from a clone of the base, installs the
-secrets and the repository, and opens a shell in it. `cog grant` adds a
-repository grant to a running VM. `cog account` keeps the Claude accounts that
-every VM uses through the gateway, and the Codex logins that the gateway holds
-(see "The Codex accounts"). `cog proxy` lets the Claude Code that runs on
-the Mac use those accounts too (see "Claude Code on the Mac"). `cog disable`
+secrets and the repository, and opens a shell in it. `cog grant` grants access
+to one or more repositories for a running VM. `cog account` keeps the Claude
+accounts that every VM uses through the gateway, and the Codex logins that the
+gateway holds (see "The Codex accounts"). `cog proxy` lets the Claude Code
+that runs on the Mac use those accounts too (see "Claude Code on the Mac").
+`cog disable`
 cuts a VM off from the gateway (GitHub and the models) for good: there is no
 enable, and `cog rm NAME` then deletes the VM. `cog rm` disables the VM's
 gateway access itself and deletes it, and refuses the base. `cog list`, also
@@ -381,7 +382,7 @@ Use these commands on the Mac to change a running VM immediately:
 
 ```
 cog show NAME
-cog grant NAME OWNER/REPO --profile read|cog
+cog grant NAME OWNER/REPO [OWNER/REPO ...] --profile read|cog
 cog revoke NAME OWNER/REPO
 cog edit NAME
 cog logs NAME|VM-ID [--follow|--all]
@@ -392,7 +393,10 @@ cog authorize OWNER/REPO
 stale revision. Adding a repository runs the GitHub authorization on the Mac
 before applying the edit. When `cog grant` needs GitHub authorization, it
 copies the user code to the Mac clipboard and opens the verification URL in
-your browser. Paste the code there to authorize the repository.
+your browser. Paste the code there to authorize the repository. The same
+profile applies to every repository in the command. The gateway saves them
+together after authorization succeeds for all of them. If you omit the
+repositories, the command uses the current checkout’s GitHub origin.
 The gateway reads grants for every request, so changes take effect without a VM
 restart. `cog rm` disables access before deleting the VM. A new VM with the same
 display name receives a new ID and no old grants. `cog logs VM-ID` can

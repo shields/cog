@@ -41,8 +41,8 @@ function usage(config: Config, env: Env): string {
                               clone ${base}, install secrets, clone the repository, open a shell
        cog tailscale config CLIENT-ID
                               configure automatic Tailscale SSH access to new VMs
-       cog grant NAME [OWNER/REPO] [--profile read|cog]
-                              grant a repository through the Mac gateway
+       cog grant NAME [OWNER/REPO ...] [--profile read|cog]
+                              grant repository access through the Mac gateway
        cog revoke NAME OWNER/REPO
                               take a repository's grant away
        cog show NAME          print the policy of a VM
