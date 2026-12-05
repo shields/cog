@@ -12,7 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-minimumLimaVersion: 2.2.1
+minimumLimaVersion: 2.3.0
 
 # Only the image list: the stock debian-13 template also mounts the home
 # directory.
@@ -33,6 +33,11 @@ ssh:
   forwardAgent: false
 
 propagateProxyEnv: false
+
+# Lima's own gateway at 192.168.5.2 refuses to pass a connection on to the
+# Mac's loopback. Root in the guest can delete the filter below, but not this.
+networkOpts:
+  hostLoopback: false
 
 # The catch-all rule ends rule matching, so nothing a guest process listens on
 # is forwarded to the host.
@@ -95,15 +100,29 @@ provision:
         ln -sf herdr-core /usr/local/bin/hc
       fi
 
+      # Only the rootless daemon runs, and the packages start the system
+      # services as they are installed unless those are masked first.
+      if [ ! -x /usr/bin/dockerd-rootless-setuptool.sh ]; then
+        systemctl mask docker.service docker.socket containerd.service
+        curl -fsSLo /usr/share/keyrings/docker.asc https://download.docker.com/linux/debian/gpg
+        echo 'deb [signed-by=/usr/share/keyrings/docker.asc] https://download.docker.com/linux/debian trixie stable' >/etc/apt/sources.list.d/docker.list
+        apt_update
+        apt-get -o DPkg::Lock::Timeout=300 install -y --no-install-recommends \
+          docker-ce docker-ce-cli containerd.io docker-buildx-plugin \
+          docker-compose-plugin docker-ce-rootless-extras uidmap
+      fi
+
   # Egress filter. nftables.service loads the file before the network comes up,
   # so the rules are in force from the start of every boot, and this script
   # rewrites and reloads them in case the file changed. 192.168.5.2 is the
-  # host (host.lima.internal): its other ports reach the Mac's loopback. Lima
-  # also answers DNS and DHCP there, and those are the only ports the guest
-  # may use, so the accepts come before the reject of 192.168.0.0/16, which
-  # holds the host. Replies on connections the host opened, such as SSH, are
-  # accepted as established. The guest's IPv6 link has no neighbor, the host
-  # included, so fc00::/7 is the one IPv6 range that needs a rule.
+  # host (host.lima.internal). Lima answers DNS and DHCP there, and those are
+  # the only ports the guest may use, so the accepts come before the reject of
+  # 192.168.0.0/16, which holds the host. Replies on connections the host
+  # opened, such as SSH, are accepted as established. The guest's IPv6 link has
+  # no neighbor, the host included, so fc00::/7 is the one IPv6 range that needs
+  # a rule. The guest routes nothing: a packet that a bridge of containers or
+  # another network namespace sends on its way out never passes the output
+  # chain, so the forward chain rejects it.
   - mode: system
     script: |
       #!/bin/bash
@@ -119,8 +138,9 @@ provision:
           iifname "tailscale0" drop
         }
         chain forward {
-          type filter hook forward priority filter; policy accept;
+          type filter hook forward priority filter; policy drop;
           iifname "tailscale0" drop
+          reject
         }
         chain output {
           type filter hook output priority filter; policy accept;
@@ -137,9 +157,42 @@ provision:
       systemctl enable nftables.service
       systemctl reload-or-restart nftables.service
 
+  # Rootless Docker. Its bridges and its NAT are in RootlessKit's network
+  # namespace, and what leaves that is the connections of an unprivileged
+  # process in this one, so the output chain filters a container as it does
+  # every other process. dockerd-rootless.sh takes slirp4netns or pasta when
+  # some later package installs one, so the driver is named. Docker's own
+  # resolver, which serves every network but the default bridge, otherwise
+  # asks systemd-resolved, which answers from /etc/hosts: a name that the
+  # gateway setup maps to 127.0.0.1 would be the container itself. Lima's own
+  # boot script enables lingering, which keeps the daemon and its containers
+  # running with no session open, and lets every user bind a port below 1024;
+  # the probe checks both.
+  - mode: system
+    script: |
+      #!/bin/bash
+      set -eux -o pipefail
+      mkdir -p /etc/systemd/user/docker.service.d
+      cat >/etc/systemd/user/docker.service.d/cog.conf <<'EOF'
+      [Service]
+      Environment=DOCKERD_ROOTLESS_ROOTLESSKIT_NET=gvisor-tap-vsock
+      ExecStart=
+      ExecStart=/usr/bin/dockerd-rootless.sh --dns 192.168.5.2
+      EOF
+      docker_host='DOCKER_HOST=unix:///run/user/{{.UID}}/docker.sock'
+      grep -qxF "$docker_host" /etc/environment 2>/dev/null || echo "$docker_host" >>/etc/environment
+
+  - mode: user
+    script: |
+      #!/bin/bash
+      set -eux -o pipefail
+      if ! systemctl --user is-enabled --quiet docker.service; then
+        dockerd-rootless-setuptool.sh install
+      fi
+
 probes:
   - mode: readiness
-    description: the egress filter, DNS behind it and the packages cog and its guest scripts need
+    description: the egress filter, DNS behind it, the packages cog and its guest scripts need and rootless Docker
     script: |
       #!/bin/bash
       set -eux -o pipefail
@@ -150,6 +203,11 @@ probes:
       done
       tailscale version
       hc --version
+      loginctl show-user "$(id -un)" --property=Linger | grep -qx Linger=yes
+      test "$(cat /proc/sys/net/ipv4/ip_unprivileged_port_start)" = 0
+      docker info --format json | jq -e '.SecurityOptions | index("name=rootless")'
+      pgrep -f -- 'rootlesskit .*--net=gvisor-tap-vsock .*--disable-host-loopback .*--dns 192\.168\.5\.2' >/dev/null
     hint: |
-      The firewall script or the package step failed, or the filter blocks the
-      DNS server. See /var/log/cloud-init-output.log in the guest.
+      The firewall script or the package step failed, the filter blocks the
+      DNS server, or the rootless Docker daemon is not running. See
+      /var/log/cloud-init-output.log in the guest.

@@ -2,7 +2,7 @@
 
 cog makes throwaway machines where Claude Code and Codex run with no sandbox and
 no permission prompts, and keeps what those agents can reach outside the machine
-small. A machine is a Debian 13 VM on a Mac (Lima 2.2.1 or later, vz, arm64) or
+small. A machine is a Debian 13 VM on a Mac (Lima 2.3.0 or later, vz, arm64) or
 a Cloudflare container. Its GitHub access goes through a gateway that holds the
 GitHub App tokens on the Mac or in a Cloudflare Worker, so the machine itself
 never has one.
@@ -916,11 +916,21 @@ Isolated, with `lima/dev.yaml` as the source:
   does not accept subnet routes.
 - The SSH agent is not forwarded, and the proxy environment is not propagated.
 - An nftables filter in the guest rejects connections to the Mac
-  (`192.168.5.2`, also `host.lima.internal`, whose other ports reach the Mac's
-  loopback), to the private ranges `10.0.0.0/8`, `172.16.0.0/12` and
-  `192.168.0.0/16`, to `100.64.0.0/10`, to `169.254.0.0/16` and to `fc00::/7`.
-  The VM may use only DNS and DHCP at `192.168.5.2`. The rules load before the
+  (`192.168.5.2`, also `host.lima.internal`), to the private ranges
+  `10.0.0.0/8`, `172.16.0.0/12` and `192.168.0.0/16`, to `100.64.0.0/10`, to
+  `169.254.0.0/16` and to `fc00::/7`. The VM may use only DNS and DHCP at
+  `192.168.5.2`. The rules load before the
   network comes up on every boot, and Lima rewrites them on every boot.
+- The guest routes nothing. Those rejects are in the filter's output chain,
+  which a packet that the guest forwards for a container bridge or another
+  network namespace never passes, so the forward chain rejects every packet.
+  A container runtime that needs the guest to route, such as rootful Docker,
+  has no network (see "Docker in a VM").
+- Lima itself refuses to pass a connection from the guest on to the Mac's
+  loopback (`networkOpts.hostLoopback: false`), for services bound to
+  `127.0.0.1` or to every address. This is on the Mac's side, so it holds for
+  a guest whose filter is gone. It does not cover the Mac's LAN address, which
+  only the filter rejects.
 
 A VM holds no real Claude credential: its Claude Code sends the placeholder
 `cog`, and the gateway adds a pool token on the Mac. While the `/etc/hosts`
@@ -943,7 +953,9 @@ Not isolated:
   work, and so does DNS, through Lima's resolver on the Mac.
 - Anything with root in the VM. `sudo` needs no password, so a process there can
   delete the filter or the GitHub hosts mapping. These controls stop ordinary
-  clients, not a determined attacker.
+  clients, not a determined attacker. Without the filter the VM reaches the
+  Mac's LAN address and the private ranges, though still not the Mac's
+  loopback.
 - Direct connections to GitHub IPs, other GitHub hostnames or a new outbound
   proxy. General internet access is unrestricted, so the gateway cannot force
   every possible GitHub connection through itself. It does keep its app tokens
@@ -963,6 +975,43 @@ Not isolated:
   `cog disable NAME` or removing the key file stops it.
 - The Mac's own public address, if it has one. Only the private ranges are
   rejected.
+
+## Docker in a VM
+
+A Lima VM has Docker Engine from Docker's apt repository, with the Compose and
+buildx plugins, running in rootless mode as the VM's user. The system
+`docker.service`, `docker.socket` and `containerd.service` are masked and never
+run. `/etc/environment` sets `DOCKER_HOST` to the user's socket,
+`/run/user/UID/docker.sock`, for clients that do not read the `rootless`
+context that the CLI uses, and nothing listens on `/var/run/docker.sock`. The
+daemon starts at boot and keeps running with no session open. The Cloudflare
+container has no Docker.
+
+Rootless mode is what keeps the filter above in force for containers. The
+bridges and the NAT are in the daemon's own network namespace, and a
+container's connection leaves it as a connection of an unprivileged process in
+the VM, through the same output chain as every other process: a container
+reaches the internet and Lima's DNS, and not the Mac or the private ranges.
+
+- A container on a bridge network, the default one or one that Compose makes,
+  and a `RUN` step of a build have their own loopback and `/etc/hosts`. They
+  do not see the relay on `127.0.0.1:443`, the mappings of `github.com` and
+  the model hosts, or the gateway's CA, so `github.com` there is the real one,
+  with no credential. The daemon sends their DNS queries to Lima's resolver
+  and not to the VM's, which would answer with the mappings.
+- A container with `--network host` is in the VM's own network namespace. It
+  reaches the relay and gets the mappings, as any process in the VM does, but
+  not the CA.
+- A container reaches a service in the VM that listens on every address, such
+  as sshd, at the VM's address.
+- A container's address cannot be reached from the VM. Publish a port: any
+  port may be published, since the VM lets every user bind those below 1024.
+- Only arm64 images run. The VM has no emulator for another architecture.
+- Docker Hub counts anonymous pulls by address, so every VM behind the Mac
+  shares one limit.
+
+A base built before `lima/dev.yaml` installed Docker has none, and neither do
+its clones, until `cog base` rebuilds it.
 
 ## What the agents may do
 
@@ -1087,7 +1136,13 @@ public repository. Then check:
 - From the VM, `curl -m3 host.lima.internal:PORT` fails at once for a server on
   the Mac, and `lsof -nP -iTCP -sTCP:LISTEN` on the Mac shows only Lima's
   `127.0.0.1` ports and, while the proxy is enabled, the gateway's
-  `[::1]:17443`.
+  `[::1]:17443`. For a server on the Mac's loopback it still fails after
+  `sudo nft delete table inet lima_isolation`.
+- In the VM, `docker info` lists `rootless` among the security options,
+  `docker run --rm alpine wget -qO /dev/null https://example.com` succeeds,
+  and `docker run --rm alpine wget -T3 -qO- http://host.lima.internal:PORT`
+  fails at once for a server on the Mac. A Compose service resolves
+  `github.com` to a public address.
 - After `cog proxy enable`, `c -p hi` on the Mac answers with no login,
   `cog proxy logs` shows `model.claude` rows that name a pool account, and
   `curl -x 'http://[::1]:17443' https://example.com/` (no key) gets a 407. From

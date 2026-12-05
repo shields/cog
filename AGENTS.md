@@ -473,12 +473,13 @@
   replaced only when the key or the socket changes, so a sync for something else
   cuts no tunnel.
   It listens on `::1` alone, and that is what keeps guests out: a guest that
-  removes its firewall reaches the Mac's `127.0.0.1` through 192.168.5.2, and
-  nothing forwards to `::1`. Never bind `127.0.0.1` or a name. The port is a
-  constant (`proxyPort`) and a literal in the profile, pinned together by a
-  test; `COG_PROXY_PORT` moves it for the tests, which must not take the port
-  of a gateway installed on the same Mac, and the installed daemon can bind no
-  other.
+  removes its firewall, in a VM whose template lacks
+  `networkOpts.hostLoopback: false` (a clone of an older base, say), reaches
+  the Mac's `127.0.0.1` through 192.168.5.2, and nothing forwards to `::1`.
+  Never bind `127.0.0.1` or a name. The port is a constant (`proxyPort`) and a
+  literal in the profile, pinned together by a test; `COG_PROXY_PORT` moves it
+  for the tests, which must not take the port of a gateway installed on the
+  same Mac, and the installed daemon can bind no other.
   The request head is parsed by hand: at most 8 KiB within 5 seconds, and at
   most 64 callers that have not yet shown the key (a program without the key can
   fill those places and keep the proxy from answering). Only `CONNECT host:443`
@@ -593,6 +594,41 @@
   paths it names needs the matching change in `install.sh` and the README.
 - `guest/throwaway.sh` requires `--claude-settings FILE`, since cog has no
   `.claude/settings.json`; the tests use `tests/fixtures/claude-settings.json`.
+- `lima/dev.yaml` installs Docker Engine from Docker's apt repository and runs
+  it only in rootless mode. The isolation depends on that: the filter's rejects
+  are in the output chain, which a routed packet never passes, and a rootless
+  container's connection is one that an unprivileged process (RootlessKit, with
+  the `gvisor-tap-vsock` driver) opens in the VM's namespace. The forward chain
+  rejects everything (`policy drop` and a final `reject`), so a rootful runtime
+  that an agent installs with `sudo` has no network instead of a way around the
+  filter; a change that makes the guest route (a rootful bridge, `ip_forward`)
+  needs the output chain's rejects in the forward chain first. The system units
+  are masked before the packages are installed, because their postinst starts
+  them, and a mask that `systemctl` made is one that `deb-systemd-helper unmask`
+  leaves alone. `/etc/systemd/user/docker.service.d/cog.conf` names the network
+  driver, since `dockerd-rootless.sh` prefers `slirp4netns` and `pasta` when
+  either is installed, and replaces `ExecStart` to add `--dns 192.168.5.2`:
+  Docker's embedded resolver, which every network but the default bridge uses,
+  otherwise asks systemd-resolved, which answers from `/etc/hosts`, and a name
+  that `setup-github-gateway` or `setup-model-gateway` maps to `127.0.0.1` is
+  then the container itself. The `ExecStart` there must follow the one that
+  `dockerd-rootless-setuptool.sh` writes. The launcher's
+  default `--disable-host-loopback` is what keeps a bridge container from the
+  relay on `127.0.0.1:443`; `--network host` is the VM's own namespace (the
+  launcher's `--detach-netns`), which reaches it. Lima's own boot script
+  (`20-rootless-base.sh`, which runs whatever `containerd` says) delegates
+  every cgroup controller to the user manager (`user@.service.d/lima.conf`),
+  gives the user its subuid and subgid ranges, enables lingering and sets
+  `ip_unprivileged_port_start` to 0, so the template sets none of them, and the
+  readiness probe checks the two that nothing else would miss, with the driver,
+  `--disable-host-loopback` and `--dns` in the running RootlessKit's arguments. The `mode: user` script runs
+  on every boot of every clone, so it runs the setup tool only while the unit
+  is not enabled. `/etc/environment` is read when an SSH connection opens, and
+  Lima's connection to a new VM opens before the script writes it, so
+  `DOCKER_HOST` is set from the next boot, which for a clone is its first, and
+  the readiness probe relies on the CLI's `rootless` context instead.
+  `networkOpts.hostLoopback: false` needs Lima 2.3.0 and does not affect the
+  gateway's reverse socket forward.
 
 ## Secrets
 
@@ -754,6 +790,17 @@ URL, the CA copy's place or the marker needs the same change there.
   `tests/test_setup_secrets.zsh` runs in temporary guest homes, and checks that
   a `CODEX_AUTH` value that is not a JSON object is refused without being
   echoed.
+- `tests/test_lima_dev_yaml.py` reads `lima/dev.yaml` through
+  `limactl template yq`, which expands `{{.UID}}` and `{{.User}}` to the
+  caller's and puts the Debian image template's own `system` script first, so
+  the tests pick a script by what it contains and read the template variables
+  from the file's text. To see the template work, start a VM from it under a
+  scratch `LIMA_HOME` with a short path
+  (`limactl start --tty=false --name=NAME lima/dev.yaml`), which the Bash
+  tool's sandbox forbids; the checks are in the README's "Checks to run once
+  with real credentials", and a clone of it after
+  `sudo truncate -s 0 /etc/machine-id` and `limactl stop` is what `cog new`
+  starts from.
 - `tests/test_setup_model_gateway.py` runs the guest script with `/etc/` in its
   text rewritten to a temporary directory and an `id` shim for root. Its
   `features_state` cases take Python's `tomllib` as the oracle for whether a
