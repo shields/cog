@@ -72,6 +72,7 @@ import {
   readProxyUrl,
   type ProxyStatus,
 } from "./proxy.ts";
+import type { Secret } from "./secret.ts";
 import { macInstance, State } from "./state.ts";
 
 interface RequestBody {
@@ -112,7 +113,7 @@ export interface GatewayOptions {
 }
 
 interface ModelCredential {
-  token: string;
+  token: Secret;
   reason: string;
   account: Account | null;
   codex?: { account: string; accountId: string };
@@ -328,7 +329,7 @@ export async function sendBody(
 
 function requestHeaders(
   headers: IncomingHttpHeaders,
-  token: string | null,
+  token: Secret | null,
   host: string,
   forwardEncoding: boolean,
 ): http.OutgoingHttpHeaders {
@@ -345,8 +346,8 @@ function requestHeaders(
   if (token) {
     outgoing.authorization =
       host === "github.com"
-        ? `Basic ${Buffer.from(`x-access-token:${token}`).toString("base64")}`
-        : `Bearer ${token}`;
+        ? `Basic ${Buffer.from(`x-access-token:${token.reveal()}`).toString("base64")}`
+        : `Bearer ${token.reveal()}`;
   }
   return outgoing;
 }
@@ -624,7 +625,7 @@ export class Gateway {
         : readProxyUrl(file, port);
     const mac = this.state.byName(macInstance);
     let reason: string | null = null;
-    let wanted: { key: string; socket: string } | null = null;
+    let wanted: { key: Secret; socket: string } | null = null;
     if (read.kind === "unusable") {
       reason = `the proxy URL file ${read.reason}`;
     } else if (read.kind === "missing") {
@@ -637,7 +638,8 @@ export class Gateway {
     const running = this.proxy;
     if (
       running !== null &&
-      (running.key !== wanted?.key || running.socket !== wanted.socket)
+      (running.key.reveal() !== wanted?.key.reveal() ||
+        running.socket !== wanted.socket)
     ) {
       this.proxy = null;
       await running.close();
@@ -1373,7 +1375,11 @@ export class Gateway {
       file === undefined ? ({ kind: "missing" } as const) : readKeyFile(file);
     if (result.kind === "key") {
       this.fireworksReason = null;
-      return { token: result.key, reason: "fireworks key", account: null };
+      return {
+        token: result.key,
+        reason: "fireworks key",
+        account: null,
+      };
     }
     const reason = result.kind === "missing" ? null : result.reason;
     if (reason !== null && reason !== this.fireworksReason) {
@@ -1521,7 +1527,7 @@ export class Gateway {
   // 401 would end its turn.
   private codexAnswer(
     upstreamResponse: IncomingMessage,
-    token: string,
+    token: Secret,
     account: string,
     incoming: IncomingMessage,
   ): Replacement | null {

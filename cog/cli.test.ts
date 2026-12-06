@@ -40,6 +40,7 @@ import YAML from "yaml";
 import { Control, controlOptions, locations } from "../gateway/control.ts";
 import { compareCodeUnits, grantProfiles } from "../gateway/policy.ts";
 import { proxyUrl } from "../gateway/proxy.ts";
+import { Secret } from "../gateway/secret.ts";
 import { macInstance, State } from "../gateway/state.ts";
 import { toBytes, writeSecretFile } from "./secrets.ts";
 
@@ -1014,7 +1015,7 @@ test("gateway serve starts the Mac's proxy from the URL file, on the port that C
     assert.deepEqual(await control.proxy(), { state: "off", reason: null });
     writeSecretFile(
       control.location.proxy,
-      toBytes(`${proxyUrl("k".repeat(43), port)}\n`),
+      toBytes(`${proxyUrl(new Secret("k".repeat(43)), port)}\n`),
     );
     await control.register("mac");
     assert.deepEqual(await control.proxy(), {

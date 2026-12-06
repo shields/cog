@@ -38,6 +38,7 @@ import {
   type Lend,
   type UpstreamResponse,
 } from "./codex.ts";
+import { Secret } from "./secret.ts";
 
 const marker = "zq7x-made-up-part";
 const second = 1000;
@@ -173,7 +174,7 @@ function response(
   token: string,
   headers: string[] = [],
 ): UpstreamResponse {
-  return { account, status, token, headers };
+  return { account, status, token: new Secret(token), headers };
 }
 
 function refreshed(name: string, refresh = `new-refresh-${name}-${marker}`) {
@@ -194,19 +195,19 @@ test("token helpers read the payload without verifying and fail to null", () => 
     exp: 4_102_444_800,
     "https://api.openai.com/auth": { chatgpt_plan_type: "pro" },
   });
-  assert.equal(accessTokenExpiry(token), 4_102_444_800_000);
-  assert.equal(chatgptPlanType(token), "pro");
+  assert.equal(accessTokenExpiry(new Secret(token)), 4_102_444_800_000);
+  assert.equal(chatgptPlanType(new Secret(token)), "pro");
   for (const bad of ["", "cog", "a.b", "a.%%%.c", `a.${btoa("[1]")}.c`]) {
-    assert.equal(accessTokenPayload(bad), null, bad);
-    assert.equal(accessTokenExpiry(bad), null, bad);
-    assert.equal(chatgptPlanType(bad), null, bad);
+    assert.equal(accessTokenPayload(new Secret(bad)), null, bad);
+    assert.equal(accessTokenExpiry(new Secret(bad)), null, bad);
+    assert.equal(chatgptPlanType(new Secret(bad)), null, bad);
   }
-  assert.equal(accessTokenExpiry(jwt({ exp: "soon" })), null);
+  assert.equal(accessTokenExpiry(new Secret(jwt({ exp: "soon" }))), null);
   assert.equal(
-    chatgptPlanType(jwt({ "https://api.openai.com/auth": 3 })),
+    chatgptPlanType(new Secret(jwt({ "https://api.openai.com/auth": 3 }))),
     null,
   );
-  assert.equal(chatgptPlanType(jwt({})), null);
+  assert.equal(chatgptPlanType(new Secret(jwt({}))), null);
 });
 
 test("a missing or empty directory means no account, silently", async () => {
@@ -384,13 +385,16 @@ test("a reload keeps accounts in memory, reads new names and drops gone ones", a
   f.store.report(response("alpha", 401, accessFor("alpha"), []));
   await f.store.settled();
   const memory = lent(await f.store.lend());
-  assert.equal(memory.accessToken, accessFor("new-alpha"));
+  assert.equal(memory.accessToken.reveal(), accessFor("new-alpha"));
 
   f.record("alpha", { access_token: accessFor("stale") });
   f.record("gamma");
   rmSync(f.file("beta"));
   assert.deepEqual(f.store.load(), { kind: "usable" });
-  assert.equal(lent(await f.store.lend()).accessToken, accessFor("new-alpha"));
+  assert.equal(
+    lent(await f.store.lend()).accessToken.reveal(),
+    accessFor("new-alpha"),
+  );
   assert.deepEqual(
     f.store.snapshot().accounts.map(({ name }) => name),
     ["alpha", "gamma"],
@@ -469,7 +473,7 @@ test("a refresh answer whose refresh token is null keeps the old one", async () 
     },
   });
   const result = lent(await f.store.lend());
-  assert.equal(result.accessToken, saved(f, "alpha").access_token);
+  assert.equal(result.accessToken.reveal(), saved(f, "alpha").access_token);
   assert.equal(saved(f, "alpha").refresh_token, `refresh-alpha-${marker}`);
   assert.equal(f.store.snapshot().accounts[0]?.refreshFailure, null);
 });
@@ -510,12 +514,16 @@ test("a token that is not near expiry is lent with no request", async () => {
   f.record("alpha");
   f.store.load();
   const result = lent(await f.store.lend());
-  assert.deepEqual(result, {
-    kind: "lent",
-    account: "alpha",
-    accessToken: accessFor("alpha"),
-    accountId: `id-alpha-${marker}`,
-  });
+  assert.deepEqual(
+    { ...result, accessToken: result.accessToken.reveal() },
+    {
+      kind: "lent",
+      account: "alpha",
+      accessToken: accessFor("alpha"),
+      accountId: `id-alpha-${marker}`,
+    },
+  );
+  assert.equal(String(result.accessToken), "[redacted]");
   assert.equal(f.calls.length, 0);
 });
 
@@ -523,7 +531,7 @@ test("an unreadable expiry is never refreshed proactively", async () => {
   const f = fixture();
   f.record("alpha", { access_token: "not.a-jwt" });
   f.store.load();
-  assert.equal(lent(await f.store.lend()).accessToken, "not.a-jwt");
+  assert.equal(lent(await f.store.lend()).accessToken.reveal(), "not.a-jwt");
   assert.equal(f.calls.length, 0);
   assert.equal(f.store.snapshot().accounts[0]?.expires, null);
 });
@@ -539,7 +547,7 @@ test("a token within ten minutes of expiry is refreshed first and saved", async 
       userAgent: "codex/1.0 (Mac)",
     }),
   );
-  assert.equal(result.accessToken, accessFor("new-alpha"));
+  assert.equal(result.accessToken.reveal(), accessFor("new-alpha"));
   assert.equal(f.calls.length, 1);
   const [call] = f.calls;
   assert.equal(call?.url, "http://token.test/oauth/token");
@@ -645,7 +653,7 @@ test("requests that arrive during a refresh share it and wait for it", async () 
   gate.resolve(Response.json(refreshed("alpha").body));
   const results = await Promise.all([first, second]);
   for (const result of results) {
-    assert.equal(lent(result).accessToken, accessFor("new-alpha"));
+    assert.equal(lent(result).accessToken.reveal(), accessFor("new-alpha"));
   }
   assert.equal(f.calls.length, 1);
 });
@@ -664,7 +672,7 @@ test("a 401 for the current token refreshes once, with the guest's headers", asy
   assert.equal(f.store.snapshot().accounts[0]?.refusedSince, start);
   f.clock.now += 5 * second;
   const next = lent(await f.store.lend());
-  assert.equal(next.accessToken, accessFor("new-alpha"));
+  assert.equal(next.accessToken.reveal(), accessFor("new-alpha"));
   assert.equal(f.calls.length, 1);
   assert.equal(f.calls[0]?.body.refresh_reason, "unauthorized_recovery");
   assert.deepEqual(f.calls[0].init.headers, {
@@ -758,7 +766,10 @@ test("a lend that arrives after a 401 waits for the refresh it started", async (
   await new Promise((resolve) => setTimeout(resolve, 10));
   assert.equal(done, false);
   gate.resolve(Response.json(refreshed("alpha").body));
-  assert.equal(lent(await waiting).accessToken, accessFor("new-alpha"));
+  assert.equal(
+    lent(await waiting).accessToken.reveal(),
+    accessFor("new-alpha"),
+  );
   assert.equal(f.calls.length, 1);
 });
 
@@ -910,7 +921,7 @@ for (const [title, answer, reason] of transient) {
     f.store.load();
     f.answers.push(answer);
     const result = lent(await f.store.lend());
-    assert.equal(result.accessToken, nearExpiry("alpha"));
+    assert.equal(result.accessToken.reveal(), nearExpiry("alpha"));
     const account = f.store.snapshot().accounts[0];
     assert.equal(account?.unusable, null);
     assert.equal(account.inUse, true);
@@ -958,7 +969,7 @@ test("a failed save keeps the tokens in memory, says so once and retries at the 
   chmodSync(f.directory, 0o500);
   f.answers.push(refreshed("alpha"));
   const first = lent(await f.store.lend());
-  assert.equal(first.accessToken, accessFor("new-alpha"));
+  assert.equal(first.accessToken.reveal(), accessFor("new-alpha"));
   assert.equal(
     f.store.snapshot().accounts[0]?.saveFailure,
     "the record cannot be saved (EACCES)",
@@ -974,7 +985,7 @@ test("a failed save keeps the tokens in memory, says so once and retries at the 
 
   chmodSync(f.directory, 0o700);
   const next = lent(await f.store.lend());
-  assert.equal(next.accessToken, accessFor("new-alpha"));
+  assert.equal(next.accessToken.reveal(), accessFor("new-alpha"));
   assert.equal(saved(f, "alpha").access_token, accessFor("new-alpha"));
   assert.equal(saved(f, "alpha").refresh_token, `new-refresh-alpha-${marker}`);
   assert.equal(f.store.snapshot().accounts[0]?.saveFailure, null);
@@ -1480,4 +1491,14 @@ test("a token whose 401-refresh failed is not refreshed for a 401 again", async 
   f.store.report(response("alpha", 401, token));
   await f.store.settled();
   assert.equal(f.calls.length, 1);
+});
+
+test("a snapshot serializes with no token in it", async () => {
+  const f = fixture();
+  f.record("alpha");
+  f.store.load();
+  lent(await f.store.lend());
+  const text = JSON.stringify(f.store.snapshot());
+  assert.equal(text.includes(accessFor("alpha")), false);
+  assert.equal(text.includes(`refresh-alpha-${marker}`), false);
 });

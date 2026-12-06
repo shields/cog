@@ -28,6 +28,7 @@ import {
 import path from "node:path";
 import { accountName } from "./pool.ts";
 import { compareCodeUnits } from "./policy.ts";
+import { Secret } from "./secret.ts";
 
 export const tokenEndpoint = "https://auth.openai.com/oauth/token";
 export const revokeEndpoint = "https://auth.openai.com/oauth/revoke";
@@ -38,7 +39,12 @@ export type RefreshReason = "proactive_expiry" | "unauthorized_recovery";
 export type Unavailable = "no account" | "store unusable" | "account unusable";
 
 export type Lend =
-  | { kind: "lent"; account: string; accessToken: string; accountId: string }
+  | {
+      kind: "lent";
+      account: string;
+      accessToken: Secret;
+      accountId: string;
+    }
   | { kind: "unavailable"; reason: Unavailable };
 
 export interface LendRequest {
@@ -49,7 +55,7 @@ export interface LendRequest {
 export interface UpstreamResponse extends LendRequest {
   account: string;
   status: number;
-  token: string;
+  token: Secret;
   // Flat list of name, value, name, value.
   headers: readonly string[];
 }
@@ -153,9 +159,9 @@ function describe(about: string, error: unknown): string {
 // The payload is read without verifying the signature, only to learn when a
 // token expires and what plan it names.
 export function accessTokenPayload(
-  token: string,
+  token: Secret,
 ): Record<string, unknown> | null {
-  const parts = token.split(".");
+  const parts = token.reveal().split(".");
   if (parts.length !== 3) {
     return null;
   }
@@ -171,12 +177,12 @@ export function accessTokenPayload(
   }
 }
 
-export function accessTokenExpiry(token: string): number | null {
+export function accessTokenExpiry(token: Secret): number | null {
   const exp = accessTokenPayload(token)?.exp;
   return typeof exp === "number" && Number.isFinite(exp) ? exp * 1000 : null;
 }
 
-export function chatgptPlanType(token: string): string | null {
+export function chatgptPlanType(token: Secret): string | null {
   const auth = accessTokenPayload(token)?.["https://api.openai.com/auth"];
   if (typeof auth !== "object" || auth === null) {
     return null;
@@ -199,16 +205,16 @@ export const personalPlans: ReadonlySet<string> = new Set([
 
 export function loginProblem(login: {
   accountId: string;
-  accessToken: string;
-  refreshToken: string;
+  accessToken: Secret;
+  refreshToken: Secret;
 }): string | null {
   if (!token(login.accountId) || login.accountId.length > 128) {
     return "the account ID";
   }
-  if (!token(login.accessToken)) {
+  if (!token(login.accessToken.reveal())) {
     return "the access token";
   }
-  return token(login.refreshToken) ? null : "the refresh token";
+  return token(login.refreshToken.reveal()) ? null : "the refresh token";
 }
 
 function headerValue(
@@ -265,15 +271,15 @@ function readWindow(
 interface Account {
   name: string;
   accountId: string;
-  accessToken: string;
-  refreshToken: string;
+  accessToken: Secret;
+  refreshToken: Secret;
   unusable: string | null;
   dirty: boolean;
   saveFailure: string | null;
   refreshing: Promise<void> | null;
   refreshFailure: string | null;
   retryAfter: number;
-  unauthorizedFor: string | null;
+  unauthorizedFor: Secret | null;
   unauthorizedAt: number | null;
   refusedSince: number | null;
   readings: Map<string, Reading>;
@@ -282,9 +288,13 @@ interface Account {
 
 interface StoredLogin {
   accountId: string;
-  accessToken: string;
-  refreshToken: string;
+  accessToken: Secret;
+  refreshToken: Secret;
   unusable: string | null;
+}
+
+function sameToken(a: Secret, b: Secret | null): boolean {
+  return b !== null && a.reveal() === b.reveal();
 }
 
 function token(value: unknown): value is string {
@@ -348,14 +358,14 @@ function readRecord(
   }
   return {
     accountId: account_id,
-    accessToken: access_token,
-    refreshToken: refresh_token,
+    accessToken: new Secret(access_token),
+    refreshToken: new Secret(refresh_token),
     unusable: unusable ?? null,
   };
 }
 
 type Verdict =
-  | { kind: "ok"; accessToken: string; refreshToken: string }
+  | { kind: "ok"; accessToken: Secret; refreshToken: Secret | null }
   | { kind: "permanent"; reason: string }
   | { kind: "transient"; reason: string };
 
@@ -402,8 +412,8 @@ function judge(status: number, text: string): Verdict {
     }
     return {
       kind: "ok",
-      accessToken: access,
-      refreshToken: kept ? "" : refresh,
+      accessToken: new Secret(access),
+      refreshToken: kept ? null : new Secret(refresh),
     };
   }
   const code = errorCodeOf(body);
@@ -662,7 +672,7 @@ export class CodexStore {
     }
     const now = this.clock();
     if (response.status === 401) {
-      if (response.token !== account.accessToken) {
+      if (!sameToken(response.token, account.accessToken)) {
         return;
       }
       if (account.refusedSince === null) {
@@ -675,7 +685,7 @@ export class CodexStore {
       if (
         account.unusable === null &&
         account.refreshing === null &&
-        account.unauthorizedFor !== response.token &&
+        !sameToken(response.token, account.unauthorizedFor) &&
         (account.unauthorizedAt === null ||
           now - account.unauthorizedAt >= unauthorizedIntervalMs) &&
         now >= account.retryAfter
@@ -689,7 +699,7 @@ export class CodexStore {
     if (
       response.status >= 200 &&
       response.status < 300 &&
-      response.token === account.accessToken
+      sameToken(response.token, account.accessToken)
     ) {
       account.refusedSince = null;
       this.note(`refused:${account.name}`, null);
@@ -787,7 +797,7 @@ export class CodexStore {
         body: JSON.stringify({
           grant_type: "refresh_token",
           client_id: clientId,
-          refresh_token: account.refreshToken,
+          refresh_token: account.refreshToken.reveal(),
           refresh_reason: reason,
         }),
         signal: AbortSignal.timeout(this.refreshTimeout),
@@ -814,7 +824,7 @@ export class CodexStore {
     const key = `refresh:${account.name}`;
     if (verdict.kind === "ok") {
       account.accessToken = verdict.accessToken;
-      if (verdict.refreshToken !== "") {
+      if (verdict.refreshToken !== null) {
         account.refreshToken = verdict.refreshToken;
       }
       account.refreshFailure = null;
@@ -855,8 +865,8 @@ export class CodexStore {
         `${JSON.stringify({
           version: 1,
           account_id: account.accountId,
-          access_token: account.accessToken,
-          refresh_token: account.refreshToken,
+          access_token: account.accessToken.reveal(),
+          refresh_token: account.refreshToken.reveal(),
           ...(account.unusable === null ? {} : { unusable: account.unusable }),
         })}\n`,
       );
@@ -959,14 +969,14 @@ export class CodexStore {
     });
   }
 
-  private async revoke(refreshToken: string): Promise<boolean> {
+  private async revoke(refreshToken: Secret): Promise<boolean> {
     try {
       const response = await this.fetcher(this.revokeUrl, {
         method: "POST",
         redirect: "manual",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
-          token: refreshToken,
+          token: refreshToken.reveal(),
           token_type_hint: "refresh_token",
           client_id: clientId,
         }),

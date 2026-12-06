@@ -12,6 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+import { Secret } from "./secret.ts";
 import {
   closeSync,
   constants,
@@ -25,7 +26,7 @@ export const keyFileLimit = 4096;
 
 // A reason never holds the file's content or any part of it.
 export type KeyFileResult =
-  | { kind: "key"; key: string }
+  | { kind: "key"; key: Secret }
   | { kind: "missing" }
   | { kind: "unusable"; reason: string };
 
@@ -103,7 +104,7 @@ export function readKeyFile(file: string): KeyFileResult {
     if (!visibleWord.test(word)) {
       return unusable("holds a character that is not visible ASCII");
     }
-    return { kind: "key", key: word };
+    return { kind: "key", key: new Secret(word) };
   } catch (error) {
     return unusable(`cannot be read (${errorCode(error)})`);
   } finally {

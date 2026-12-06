@@ -634,6 +634,18 @@
 
 No secret may reach an argument list, an environment, a log or a message,
 except the Mac proxy's key in the environment of the Mac's Claude Code (below).
+A credential held as a string is a `Secret` (`gateway/secret.ts`) from where
+it is read, prompted for or parsed until its sink (a header, a request body,
+a file write, a child's stdin, a hash or comparison), where `reveal()` is
+called inline. Conversion to a string gives `[redacted]`, `toJSON` throws, so
+a record is saved or sent by building a plain object with `reveal()`, and the
+type-checked lint rules refuse a `Secret` in a template literal, a `+` or a
+spread. Durable Object storage drops the value and an RPC reply that holds one
+fails with `DataCloneError`, so `cloudflare/` reveals before it stores or
+replies and wraps again on load or receipt. Placeholders (`cog`, the Codex
+placeholder login) and identifiers (account IDs, key IDs, fingerprints) stay
+strings. `assert.deepEqual` cannot see a `Secret`'s value and passes for any
+two, so a test compares `reveal()`.
 The placeholder Codex login (`codexPlaceholderLogin` in `gateway/models.ts`:
 the placeholder credential as access token, `cog` as refresh token, no account
 ID) goes to `guest/setup-secrets CODEX_AUTH` on stdin, and so do the

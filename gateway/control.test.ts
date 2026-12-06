@@ -47,6 +47,7 @@ import {
 } from "./control.ts";
 import { compareCodeUnits, type Grant } from "./policy.ts";
 import { proxyPort } from "./proxy.ts";
+import { Secret } from "./secret.ts";
 import { State } from "./state.ts";
 
 const read: Grant = { read: true, pushCogBranches: false };
@@ -1371,9 +1372,9 @@ test("the profile admits the authorization records, temporaries and locks that t
       auth.save({
         client_id: "Iv-test",
         repository,
-        access_token: "ghu_old",
+        access_token: new Secret("ghu_old"),
         access_expires_at: now,
-        refresh_token: "ghr_old",
+        refresh_token: new Secret("ghr_old"),
         refresh_expires_at: now,
         web_url: "https://github.com",
         api_url: "https://api.github.com",

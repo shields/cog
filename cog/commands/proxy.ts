@@ -21,6 +21,7 @@ import {
   proxyUrl,
   type ProxyStatus,
 } from "../../gateway/proxy.ts";
+import { Secret } from "../../gateway/secret.ts";
 import { macInstance } from "../../gateway/state.ts";
 import { CogError } from "../errors.ts";
 import { say } from "../output.ts";
@@ -145,7 +146,10 @@ async function enable(control: Control): Promise<void> {
   writeSecretFile(
     file,
     toBytes(
-      `${proxyUrl(randomBytes(32).toString("base64url"), control.proxyPort)}\n`,
+      `${proxyUrl(
+        new Secret(randomBytes(32).toString("base64url")),
+        control.proxyPort,
+      )}\n`,
     ),
   );
   try {

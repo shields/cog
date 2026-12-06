@@ -14,6 +14,7 @@
 
 import { DurableObject, WorkerEntrypoint } from "cloudflare:workers";
 import { PolicyError, type Classification } from "../gateway/policy.ts";
+import { Secret } from "../gateway/secret.ts";
 import {
   CloudAuthority,
   type AllowResult,
@@ -33,6 +34,12 @@ interface Env {
 function authority(env: Env): DurableObjectStub<AuthorityDO> {
   return env.AUTHORITY.get(env.AUTHORITY.idFromName("global"));
 }
+
+type WireAllowResult =
+  | Exclude<AllowResult, { allowed: true }>
+  | (Omit<Extract<AllowResult, { allowed: true }>, "token"> & {
+      token: string | null;
+    });
 
 export class AuthorityDO extends DurableObject<Env> {
   private readonly state = new CloudAuthority(
@@ -72,8 +79,14 @@ export class AuthorityDO extends DurableObject<Env> {
     return this.state.installAuthorization(record);
   }
 
-  allow(id: string, classification: Classification): Promise<AllowResult> {
-    return this.state.allow(id, classification);
+  async allow(
+    id: string,
+    classification: Classification,
+  ): Promise<WireAllowResult> {
+    const result = await this.state.allow(id, classification);
+    return result.allowed
+      ? { ...result, token: result.token?.reveal() ?? null }
+      : result;
   }
 
   deny(
@@ -121,7 +134,7 @@ export class Outbound extends WorkerEntrypoint<Env, { instanceId: string }> {
         }
         return {
           requestId: result.requestId,
-          token: result.token,
+          token: result.token === null ? null : new Secret(result.token),
           access: result.access,
         };
       },
@@ -197,8 +210,8 @@ export class AgentContainer extends DurableObject<Env> {
   }
 }
 
-async function authorized(request: Request, secret: string): Promise<boolean> {
-  if (!secret || secret.length < 32) {
+async function authorized(request: Request, secret: Secret): Promise<boolean> {
+  if (!secret.reveal() || secret.reveal().length < 32) {
     return false;
   }
   const supplied = request.headers.get("authorization");
@@ -207,7 +220,7 @@ async function authorized(request: Request, secret: string): Promise<boolean> {
   }
   const encoder = new TextEncoder();
   const [expected, actual] = await Promise.all([
-    crypto.subtle.digest("SHA-256", encoder.encode(secret)),
+    crypto.subtle.digest("SHA-256", encoder.encode(secret.reveal())),
     crypto.subtle.digest("SHA-256", encoder.encode(supplied.slice(7))),
   ]);
   const left = new Uint8Array(expected);
@@ -241,7 +254,7 @@ async function route(request: Request, env: Env): Promise<Response> {
   if (url.pathname === "/health" && request.method === "GET") {
     return Response.json({ ready: true });
   }
-  if (!(await authorized(request, env.ADMIN_TOKEN))) {
+  if (!(await authorized(request, new Secret(env.ADMIN_TOKEN)))) {
     return new Response(null, { status: 401 });
   }
   const state = authority(env);

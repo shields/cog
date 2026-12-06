@@ -16,6 +16,7 @@ import assert from "node:assert/strict";
 import * as fs from "node:fs";
 import {
   mkdirSync,
+  readFileSync,
   mkdtempSync,
   rmSync,
   statSync,
@@ -31,6 +32,7 @@ import {
   RegistrationFailedHere,
 } from "../gateway/control.ts";
 import { codexPlaceholderLogin } from "../gateway/models.ts";
+import { Secret } from "../gateway/secret.ts";
 import { State } from "../gateway/state.ts";
 import { grant, list, remove } from "./commands/lifecycle.ts";
 import { newVM, partialCloneNote } from "./commands/new.ts";
@@ -1456,6 +1458,10 @@ async function tailnetVM() {
   writeFileSync(promptInput, clientSecret);
   await configureTailscale(["config", "client"], { ...config, promptInput });
   assert.equal(statSync(config.tailscaleFile).mode & 0o777, 0o600);
+  assert.deepEqual(JSON.parse(readFileSync(config.tailscaleFile, "utf8")), {
+    clientId: "client",
+    clientSecret,
+  });
   const gateway = context.gateway();
   const { state } = gateway;
   const remote = {
@@ -1640,6 +1646,8 @@ test("each clone gets its own device and reports the assigned MagicDNS name", as
   const { context, state, remote } = await tailnetVM();
   const credential = tailscaleCredential(context.config.tailscaleFile);
   assert.ok(credential);
+  assert.ok(credential.clientSecret instanceof Secret);
+  assert.equal(credential.clientSecret.reveal(), "tskey-client-test");
   for (const [name, nodeId] of [
     ["A_1", "first"],
     ["A.1", "second"],

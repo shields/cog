@@ -28,32 +28,38 @@ import {
 import path from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { normalizeRepository } from "./policy.ts";
+import { Secret } from "./secret.ts";
 
 export const defaultApiUrl = "https://api.github.com";
 
 export interface AuthRecord {
   client_id: string;
   repository: string;
-  access_token: string;
+  access_token: Secret;
   access_expires_at: number;
-  refresh_token: string;
+  refresh_token: Secret;
   refresh_expires_at: number;
   web_url: string;
   api_url: string;
 }
 
 interface TokenReply {
-  access_token: string;
+  access_token: Secret;
   expires_in: number;
-  refresh_token: string;
+  refresh_token: Secret;
   refresh_token_expires_in: number;
+}
+
+function isToken(value: unknown): value is Secret {
+  return value instanceof Secret && tokenPattern.test(value.reveal());
 }
 
 const tokenPattern = /^[A-Za-z0-9_.~+/=-]+$/;
 const clientIdPattern = /^[A-Za-z0-9._-]+$/;
 
 export class DeviceFlowError extends Error {
-  readonly reason: "gh" | "refused" | "inaccessible" | "expired";
+  readonly reason:
+    "gh" | "refused" | "inaccessible" | "uninstalled" | "expired";
 
   constructor(reason: DeviceFlowError["reason"], message: string) {
     super(message);
@@ -75,10 +81,8 @@ function tokenReply(payload: unknown): TokenReply {
   }
   const reply = payload as Record<string, unknown>;
   if (
-    typeof reply.access_token !== "string" ||
-    !tokenPattern.test(reply.access_token) ||
-    typeof reply.refresh_token !== "string" ||
-    !tokenPattern.test(reply.refresh_token) ||
+    !isToken(reply.access_token) ||
+    !isToken(reply.refresh_token) ||
     !Number.isSafeInteger(reply.expires_in) ||
     Number(reply.expires_in) <= 0 ||
     !Number.isSafeInteger(reply.refresh_token_expires_in) ||
@@ -86,22 +90,42 @@ function tokenReply(payload: unknown): TokenReply {
   ) {
     throw new Error("GitHub returned an incomplete token response");
   }
-  return reply as unknown as TokenReply;
+  return {
+    access_token: reply.access_token,
+    expires_in: Number(reply.expires_in),
+    refresh_token: reply.refresh_token,
+    refresh_token_expires_in: Number(reply.refresh_token_expires_in),
+  };
+}
+
+function wrapSecrets(
+  payload: Record<string, unknown>,
+  names: string[],
+): Record<string, unknown> {
+  const wrapped = { ...payload };
+  for (const name of names) {
+    const value = wrapped[name];
+    if (typeof value === "string") {
+      wrapped[name] = new Secret(value);
+    }
+  }
+  return wrapped;
 }
 
 function recordFrom(payload: unknown, repository: string): AuthRecord {
   if (!payload || typeof payload !== "object" || Array.isArray(payload)) {
     throw new Error(`invalid authorization record for ${repository}`);
   }
-  const record = payload as Record<string, unknown>;
+  const record = wrapSecrets(payload as Record<string, unknown>, [
+    "access_token",
+    "refresh_token",
+  ]);
   if (
     record.repository !== repository ||
     typeof record.client_id !== "string" ||
     !clientIdPattern.test(record.client_id) ||
-    typeof record.access_token !== "string" ||
-    !tokenPattern.test(record.access_token) ||
-    typeof record.refresh_token !== "string" ||
-    !tokenPattern.test(record.refresh_token) ||
+    !isToken(record.access_token) ||
+    !isToken(record.refresh_token) ||
     !Number.isSafeInteger(record.access_expires_at) ||
     !Number.isSafeInteger(record.refresh_expires_at) ||
     typeof record.web_url !== "string" ||
@@ -138,7 +162,7 @@ export type DeviceCodePrompt = (
 
 async function postForm(
   url: string,
-  form: Record<string, string>,
+  form: Record<string, string | Secret>,
   request: AuthRequest = fetch,
 ): Promise<Record<string, unknown>> {
   const response = await request(url, {
@@ -148,7 +172,12 @@ async function postForm(
       "Content-Type": "application/x-www-form-urlencoded",
       "User-Agent": "cog",
     },
-    body: new URLSearchParams(form),
+    body: new URLSearchParams(
+      Object.entries(form).map(([name, value]) => [
+        name,
+        value instanceof Secret ? value.reveal() : value,
+      ]),
+    ),
     redirect: "manual",
     signal: AbortSignal.timeout(30_000),
   });
@@ -164,7 +193,11 @@ async function postForm(
   if (!payload || typeof payload !== "object" || Array.isArray(payload)) {
     throw new Error("GitHub returned an invalid authorization response");
   }
-  return payload as Record<string, unknown>;
+  return wrapSecrets(payload as Record<string, unknown>, [
+    "access_token",
+    "refresh_token",
+    "device_code",
+  ]);
 }
 
 export class AppAuth {
@@ -228,7 +261,14 @@ export class AppAuth {
     const temporary = `${file}.${String(process.pid)}.${String(Date.now())}.tmp`;
     const descriptor = openSync(temporary, "wx", 0o600);
     try {
-      writeFileSync(descriptor, `${JSON.stringify(record)}\n`);
+      writeFileSync(
+        descriptor,
+        `${JSON.stringify({
+          ...record,
+          access_token: record.access_token.reveal(),
+          refresh_token: record.refresh_token.reveal(),
+        })}\n`,
+      );
       fsyncSync(descriptor);
       renameSync(temporary, file);
     } catch (error) {
@@ -280,7 +320,7 @@ export class AppAuth {
     }
   }
 
-  async token(repository: string): Promise<string> {
+  async token(repository: string): Promise<Secret> {
     const key = normalizeRepository(repository);
     const record = this.load(key);
     if (record.access_expires_at - Math.floor(Date.now() / 1000) >= 600) {
@@ -366,8 +406,8 @@ export class AppAuth {
     let interval = device.interval;
     const expiresIn = device.expires_in;
     if (
-      typeof deviceCode !== "string" ||
-      !/^[A-Za-z0-9_-]+$/.test(deviceCode) ||
+      !(deviceCode instanceof Secret) ||
+      !/^[A-Za-z0-9_-]+$/.test(deviceCode.reveal()) ||
       typeof userCode !== "string" ||
       userCode.length > 32 ||
       userCode.trim() === "" ||
@@ -417,6 +457,12 @@ export class AppAuth {
       if (reply.error === "expired_token") {
         break;
       }
+      if (reply.error === "repository_not_found") {
+        throw new DeviceFlowError(
+          "uninstalled",
+          `GitHub App cannot reach ${key}: it is not installed for the repository's owner, its installation does not include the repository, or the repository is a security advisory's temporary private fork, which no app can reach`,
+        );
+      }
       if (reply.error !== undefined) {
         throw new DeviceFlowError(
           "refused",
@@ -427,7 +473,7 @@ export class AppAuth {
       const verification = await request(`${this.apiUrl}/repos/${key}`, {
         headers: {
           Accept: "application/vnd.github+json",
-          Authorization: `Bearer ${tokens.access_token}`,
+          Authorization: `Bearer ${tokens.access_token.reveal()}`,
           "User-Agent": "cog",
         },
         redirect: "manual",

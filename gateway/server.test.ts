@@ -68,6 +68,7 @@ import { codexPlaceholderCredential } from "./models.ts";
 import { Control } from "./control.ts";
 import { compareCodeUnits } from "./policy.ts";
 import { proxyUrl } from "./proxy.ts";
+import { Secret } from "./secret.ts";
 import { Gateway, sendBody } from "./server.ts";
 import { macInstance, State, type Instance } from "./state.ts";
 
@@ -1949,10 +1950,10 @@ for (const [name, mode] of [
     const asked = signal();
     const resume = signal();
     defer(resume.resolve);
-    spyOn(auth, "token").mockImplementation(async (): Promise<string> => {
+    spyOn(auth, "token").mockImplementation(async (): Promise<Secret> => {
       asked.resolve();
       await resume.promise;
-      return "ghu_secret";
+      return new Secret("ghu_secret");
     });
     const { request, response } = open(socket, mode);
     const hungUp = assert.rejects(response, { message: "socket hang up" });
@@ -1985,9 +1986,9 @@ for (const [name, mode] of [
     listener.prependOnceListener("request", (request) => {
       serverSide = request.socket;
     });
-    spyOn(auth, "token").mockImplementation((): Promise<string> => {
+    spyOn(auth, "token").mockImplementation((): Promise<Secret> => {
       serverSide?.destroy();
-      return Promise.resolve("ghu_secret");
+      return Promise.resolve(new Secret("ghu_secret"));
     });
     const { request, response } = open(socket, mode);
     const hungUp = assert.rejects(response, { message: "socket hang up" });
@@ -2369,11 +2370,11 @@ async function holdAuthorization(): Promise<
   const asked = signal();
   const resume = signal();
   defer(resume.resolve);
-  spyOn(started.auth, "token").mockImplementation(async (): Promise<string> => {
+  spyOn(started.auth, "token").mockImplementation(async (): Promise<Secret> => {
     asked.resolve();
     await resume.promise;
     events.push("token");
-    return "ghu_secret";
+    return new Secret("ghu_secret");
   });
   const { request, response } = open(started.socket);
   const hungUp = assert.rejects(response, { message: "socket hang up" });
@@ -2922,10 +2923,10 @@ test("stop() waits for the server of a VM that was disabled, and for its idle ke
   const asked = signal();
   const resume = signal();
   defer(resume.resolve);
-  spyOn(auth, "token").mockImplementation(async (): Promise<string> => {
+  spyOn(auth, "token").mockImplementation(async (): Promise<Secret> => {
     asked.resolve();
     await resume.promise;
-    return "ghu_secret";
+    return new Secret("ghu_secret");
   });
   const { response } = open(socket, "get", agent);
   await within("the gateway to ask for a token", asked.promise);
@@ -3049,11 +3050,11 @@ test("stop() waits for a request that is dispatched after it closed the idle con
   const asked = signal();
   const resume = signal();
   defer(resume.resolve);
-  spyOn(auth, "token").mockImplementation(async (): Promise<string> => {
+  spyOn(auth, "token").mockImplementation(async (): Promise<Secret> => {
     asked.resolve();
     await resume.promise;
     events.push("token");
-    return "ghu_secret";
+    return new Secret("ghu_secret");
   });
   const held = holdRequests(listener);
   const { request, response } = open(socket);
@@ -7622,7 +7623,7 @@ async function startProxied(options: ProxiedOptions = {}) {
   if (options.file !== null) {
     writeProxyFile(
       proxyFile,
-      options.file ?? proxyUrl(macKey, port),
+      options.file ?? proxyUrl(new Secret(macKey), port),
       options.mode,
     );
   }
@@ -8034,7 +8035,7 @@ const proxyCases: {
   },
   {
     name: "a malformed file",
-    options: () => ({ file: proxyUrl(macKey, 1) }),
+    options: () => ({ file: proxyUrl(new Secret(macKey), 1) }),
     state: "unusable",
     reason: "the proxy URL file does not hold a proxy URL that this cog wrote",
   },
@@ -8137,7 +8138,7 @@ test("the periodic refresh starts the listener once the port that was held is fr
 test("a proxy URL file that appears after the start makes the listener start at the next sync", async () => {
   const p = await startProxied({ file: null });
   assert.equal(await connectCode(p.port), "ECONNREFUSED");
-  writeProxyFile(p.proxyFile, proxyUrl(macKey, p.port));
+  writeProxyFile(p.proxyFile, proxyUrl(new Secret(macKey), p.port));
   await syncOk(p);
   assert.deepEqual(await proxyState(p), { state: "listening", reason: null });
   await healthOn(await intercepted(p));
@@ -8172,7 +8173,7 @@ const closers: {
   {
     name: "a changed key",
     act: (p) => {
-      writeProxyFile(p.proxyFile, proxyUrl(otherKey, p.port));
+      writeProxyFile(p.proxyFile, proxyUrl(new Secret(otherKey), p.port));
     },
     reason: null,
   },
@@ -8374,7 +8375,7 @@ test("Control.proxy reads what a running gateway answers", async () => {
     state: "unusable",
     reason: "the proxy URL file is missing",
   });
-  writeProxyFile(p.proxyFile, proxyUrl(macKey, p.port));
+  writeProxyFile(p.proxyFile, proxyUrl(new Secret(macKey), p.port));
   await control.sync();
   assert.deepEqual(await control.proxy(), { state: "listening", reason: null });
 });

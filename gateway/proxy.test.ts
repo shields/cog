@@ -38,9 +38,17 @@ import {
   type Decision,
   type ProxyOptions,
   type ProxyRequest,
+  type ProxyUrlResult,
 } from "./proxy.ts";
+import { Secret } from "./secret.ts";
 
 const key = "k".repeat(43);
+const secret = new Secret(key);
+
+function revealedKey(result: ProxyUrlResult): { kind: "key"; key: string } {
+  assert.equal(result.kind, "key");
+  return { ...result, key: result.key.reveal() };
+}
 const wrongKey = "j".repeat(43);
 
 function basicFor(user: string, secret: string): string {
@@ -80,17 +88,17 @@ async function freePort(host: string): Promise<number> {
 
 test("proxyUrl round-trips through readProxyUrl, with a trailing newline", () => {
   const file = path.join(scratch(), "proxy-url");
-  writeFileSync(file, `${proxyUrl(key, 4242)}\n`, { mode: 0o600 });
+  writeFileSync(file, `${proxyUrl(secret, 4242)}\n`, { mode: 0o600 });
   chmodSync(file, 0o600);
-  assert.deepEqual(readProxyUrl(file, 4242), { kind: "key", key });
+  assert.deepEqual(revealedKey(readProxyUrl(file, 4242)), { kind: "key", key });
 });
 
 test("proxyUrl names the production port by default and brackets ::1", () => {
-  assert.equal(proxyUrl(key), `http://cog:${key}@[::1]:17443`);
+  assert.equal(proxyUrl(secret), `http://cog:${key}@[::1]:17443`);
   const file = path.join(scratch(), "proxy-url");
-  writeFileSync(file, proxyUrl(key), { mode: 0o600 });
+  writeFileSync(file, proxyUrl(secret), { mode: 0o600 });
   chmodSync(file, 0o600);
-  assert.deepEqual(readProxyUrl(file), { kind: "key", key });
+  assert.deepEqual(revealedKey(readProxyUrl(file)), { kind: "key", key });
 });
 
 const base = "k".repeat(43);
@@ -124,7 +132,7 @@ for (const [title, content] of unusable) {
 for (const mode of [0o640, 0o604, 0o660, 0o606, 0o666, 0o644]) {
   test(`readProxyUrl refuses mode ${mode.toString(8)}`, () => {
     const file = path.join(scratch(), "proxy-url");
-    writeFileSync(file, proxyUrl(key, 4242));
+    writeFileSync(file, proxyUrl(secret, 4242));
     chmodSync(file, mode);
     assert.deepEqual(readProxyUrl(file, 4242), {
       kind: "unusable",
@@ -135,9 +143,9 @@ for (const mode of [0o640, 0o604, 0o660, 0o606, 0o666, 0o644]) {
 
 test("readProxyUrl accepts mode 400", () => {
   const file = path.join(scratch(), "proxy-url");
-  writeFileSync(file, proxyUrl(key, 4242));
+  writeFileSync(file, proxyUrl(secret, 4242));
   chmodSync(file, 0o400);
-  assert.deepEqual(readProxyUrl(file, 4242), { kind: "key", key });
+  assert.deepEqual(revealedKey(readProxyUrl(file, 4242)), { kind: "key", key });
 });
 
 test("readProxyUrl refuses a directory", () => {
@@ -303,15 +311,15 @@ function authorization(...values: string[]): string[] {
 }
 
 test("authorized accepts the right key", () => {
-  assert.equal(authorized(authorization(basicFor("cog", key)), key), true);
+  assert.equal(authorized(authorization(basicFor("cog", key)), secret), true);
 });
 
 test("authorized accepts the scheme in any case and with extra spaces", () => {
   const token = basicFor("cog", key).slice("Basic ".length);
   for (const scheme of ["basic", "BASIC", "bAsIc"]) {
-    assert.equal(authorized([`${scheme} ${token}`], key), true, scheme);
+    assert.equal(authorized([`${scheme} ${token}`], secret), true, scheme);
   }
-  assert.equal(authorized([`Basic   ${token}`], key), true);
+  assert.equal(authorized([`Basic   ${token}`], secret), true);
 });
 
 const refused: [string, string[]][] = [
@@ -343,7 +351,7 @@ const refused: [string, string[]][] = [
 
 for (const [title, values] of refused) {
   test(`authorized refuses ${title}`, () => {
-    assert.equal(authorized(values, key), false);
+    assert.equal(authorized(values, secret), false);
   });
 }
 
@@ -442,7 +450,7 @@ test("decide answers 407 to every request without the key, in front of every oth
     ["POST", ""],
   ] as const) {
     for (const values of [[], [basicFor("cog", wrongKey)], [good, good]]) {
-      const decision = decide(request(method, target, ...values), key);
+      const decision = decide(request(method, target, ...values), secret);
       assert.equal(statusOf(decision), 407);
     }
   }
@@ -455,7 +463,7 @@ test("decide answers 405 to a method other than CONNECT, before it reads the tar
     ["POST", "example.com:80"],
     ["connect", "example.com:443"],
   ] as const) {
-    const decision = decide(request(method, target, good), key);
+    const decision = decide(request(method, target, good), secret);
     assert.equal(statusOf(decision), 405, method);
   }
 });
@@ -469,7 +477,7 @@ test("decide answers 400 to a bad target, before it reads the port", () => {
     "example.com:443/x",
     "example.com:123456",
   ]) {
-    const decision = decide(request("CONNECT", target, good), key);
+    const decision = decide(request("CONNECT", target, good), secret);
     assert.equal(statusOf(decision), 400, target);
   }
 });
@@ -483,28 +491,31 @@ test("decide answers 403 to a port other than 443", () => {
     "api.anthropic.com:80",
     "example.com:99999",
   ]) {
-    const decision = decide(request("CONNECT", target, good), key);
+    const decision = decide(request("CONNECT", target, good), secret);
     assert.equal(statusOf(decision), 403, target);
   }
 });
 
 test("decide tunnels to port 443 and marks only the intercepted name", () => {
-  assert.deepEqual(decide(request("CONNECT", "example.com:443", good), key), {
-    kind: "tunnel",
-    host: "example.com",
-    intercepted: false,
-  });
-  assert.deepEqual(decide(request("CONNECT", "[::1]:443", good), key), {
+  assert.deepEqual(
+    decide(request("CONNECT", "example.com:443", good), secret),
+    {
+      kind: "tunnel",
+      host: "example.com",
+      intercepted: false,
+    },
+  );
+  assert.deepEqual(decide(request("CONNECT", "[::1]:443", good), secret), {
     kind: "tunnel",
     host: "::1",
     intercepted: false,
   });
   assert.deepEqual(
-    decide(request("CONNECT", "API.anthropic.com.:443", good), key),
+    decide(request("CONNECT", "API.anthropic.com.:443", good), secret),
     { kind: "tunnel", host: "API.anthropic.com.", intercepted: true },
   );
   assert.deepEqual(
-    decide(request("CONNECT", "api.anthropic.com.evil.test:443", good), key),
+    decide(request("CONNECT", "api.anthropic.com.evil.test:443", good), secret),
     { kind: "tunnel", host: "api.anthropic.com.evil.test", intercepted: false },
   );
 });
@@ -706,7 +717,7 @@ async function startProxy(
   options: Partial<ProxyOptions> = {},
 ): Promise<ConnectProxy> {
   const proxy = new ConnectProxy({
-    key,
+    key: secret,
     socket: path.join(shortDirectory(), "u.sock"),
     port: 0,
     ...options,
@@ -1338,7 +1349,7 @@ test("close destroys everything and resolves", async () => {
   const unix = await unixStub(socket, echo("unix:"));
   const stub = await tcpStub(echo("tcp:"));
   const proxy = new ConnectProxy({
-    key,
+    key: secret,
     socket,
     port: 0,
     headTimeout: 60_000,
@@ -1422,7 +1433,7 @@ test("close destroys an upstream that takes no more bytes although its client is
 
 test("close before listen resolves", async () => {
   const proxy = new ConnectProxy({
-    key,
+    key: secret,
     socket: path.join(shortDirectory(), "u.sock"),
     port: 0,
   });
@@ -1439,7 +1450,7 @@ test("close before listen resolves", async () => {
 test("a listen that completes after close is refused and frees the port", async () => {
   const port = await freePort("::1");
   const proxy = new ConnectProxy({
-    key,
+    key: secret,
     socket: path.join(shortDirectory(), "u.sock"),
     port,
   });
@@ -1459,7 +1470,7 @@ test("listen rejects with EADDRINUSE when another listener holds the port", asyn
   });
   const { port } = holder.address() as net.AddressInfo;
   const proxy = new ConnectProxy({
-    key,
+    key: secret,
     socket: path.join(shortDirectory(), "u.sock"),
     port,
   });

@@ -16,6 +16,7 @@ import assert from "node:assert/strict";
 import { afterEach, beforeEach, mock, spyOn, test } from "bun:test";
 import { gzipSync } from "node:zlib";
 import { authorize, type Classification } from "../gateway/policy.ts";
+import { Secret } from "../gateway/secret.ts";
 import { handleOutbound, type OutboundAuthority } from "./outbound.ts";
 
 const NativeRequest = Request;
@@ -78,7 +79,8 @@ function authority(events: string[]): OutboundAuthority {
       );
       return Promise.resolve({
         requestId: "request-1",
-        token: access === "authenticated" ? "upstream-secret" : null,
+        token:
+          access === "authenticated" ? new Secret("upstream-secret") : null,
         access,
       });
     },
@@ -854,32 +856,35 @@ test("audit failure stops forwarding, is logged, and the client sees only that t
   ]);
 });
 
-test("a missing repository token stops forwarding and is logged", async () => {
+test("a missing or empty repository token stops forwarding and is logged", async () => {
   const logged = spyOn(console, "error").mockReturnValue();
-  const events: string[] = [];
-  const missing = authority(events);
-  missing.allow = () =>
-    Promise.resolve({
-      requestId: "request-1",
-      token: null,
-      access: "authenticated",
-    });
-  const response = await handleOutbound(
-    new Request("https://api.github.com/repos/shields/dotfiles"),
-    instanceId,
-    missing,
-    () => {
-      throw new Error("request without token reached GitHub");
-    },
-  );
-  assert.equal(response.status, 503);
-  assert.deepEqual(events, ["finish:gateway-error:null"]);
-  assert.deepEqual(logged.mock.calls, [
-    [
-      "cog: gateway request failed",
-      new Error("repository authorization is unavailable"),
-    ],
-  ]);
+  for (const token of [null, new Secret("")]) {
+    logged.mockClear();
+    const events: string[] = [];
+    const missing = authority(events);
+    missing.allow = () =>
+      Promise.resolve({
+        requestId: "request-1",
+        token,
+        access: "authenticated",
+      });
+    const response = await handleOutbound(
+      new Request("https://api.github.com/repos/shields/dotfiles"),
+      instanceId,
+      missing,
+      () => {
+        throw new Error("request without token reached GitHub");
+      },
+    );
+    assert.equal(response.status, 503);
+    assert.deepEqual(events, ["finish:gateway-error:null"]);
+    assert.deepEqual(logged.mock.calls, [
+      [
+        "cog: gateway request failed",
+        new Error("repository authorization is unavailable"),
+      ],
+    ]);
+  }
 });
 
 test("public release downloads receive no repository token", async () => {

@@ -37,6 +37,7 @@ import {
   personalPlans,
 } from "../../gateway/codex.ts";
 import { compareCodeUnits } from "../../gateway/policy.ts";
+import { Secret } from "../../gateway/secret.ts";
 import type { Control } from "../../gateway/control.ts";
 import { CogError } from "../errors.ts";
 import { signals } from "../proc.ts";
@@ -153,8 +154,8 @@ async function runLogin(
 
 interface Login {
   accountId: string;
-  accessToken: string;
-  refreshToken: string;
+  accessToken: Secret;
+  refreshToken: Secret;
 }
 
 function readLogin(login: string): Login {
@@ -213,8 +214,8 @@ function readLogin(login: string): Login {
   }
   const result = {
     accountId: account_id,
-    accessToken: access_token,
-    refreshToken: refresh_token,
+    accessToken: new Secret(access_token),
+    refreshToken: new Secret(refresh_token),
   };
   const problem = loginProblem(result);
   if (problem !== null) {
@@ -225,7 +226,7 @@ function readLogin(login: string): Login {
   return result;
 }
 
-function checkPlan(accessToken: string): string {
+function checkPlan(accessToken: Secret): string {
   const plan = chatgptPlanType(accessToken);
   if (plan === null) {
     throw new CogError(
@@ -251,17 +252,21 @@ function writeRecord(
     directory,
     `.${name}.json.${randomBytes(6).toString("hex")}`,
   );
-  const record = JSON.stringify({
-    version: 1,
-    account_id: login.accountId,
-    access_token: login.accessToken,
-    refresh_token: login.refreshToken,
-  });
   let descriptor: number | undefined;
   try {
     descriptor = openSync(temporary, "wx", 0o600);
     fchmodSync(descriptor, 0o600);
-    writeAll(descriptor, toBytes(`${record}\n`));
+    writeAll(
+      descriptor,
+      toBytes(
+        `${JSON.stringify({
+          version: 1,
+          account_id: login.accountId,
+          access_token: login.accessToken.reveal(),
+          refresh_token: login.refreshToken.reveal(),
+        })}\n`,
+      ),
+    );
     fsyncSync(descriptor);
     const written = descriptor;
     descriptor = undefined;

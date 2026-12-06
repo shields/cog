@@ -1,4 +1,5 @@
 import { lstatSync, readFileSync } from "node:fs";
+import { Secret } from "../gateway/secret.ts";
 import type { State, TailscaleNode } from "../gateway/state.ts";
 import type { Config } from "./config.ts";
 import { CogError } from "./errors.ts";
@@ -9,7 +10,7 @@ import { promptSecretLine, toBytes, writeSecretFile } from "./secrets.ts";
 
 interface Credential {
   clientId: string;
-  clientSecret: string;
+  clientSecret: Secret;
 }
 
 const tag = "tag:cog";
@@ -30,19 +31,25 @@ export async function configureTailscale(
   ) {
     throw new CogError("usage: cog tailscale config CLIENT-ID");
   }
-  const clientSecret = (
-    await promptSecretLine(
-      config.promptInput,
-      "Tailscale OAuth client secret (no echo): ",
-      "Tailscale OAuth client secret",
+  const clientSecret = new Secret(
+    (
+      await promptSecretLine(
+        config.promptInput,
+        "Tailscale OAuth client secret (no echo): ",
+        "Tailscale OAuth client secret",
+      )
     )
-  ).trim();
-  if (!secretPattern.test(clientSecret)) {
+      .reveal()
+      .trim(),
+  );
+  if (!secretPattern.test(clientSecret.reveal())) {
     throw new CogError("invalid Tailscale OAuth client secret");
   }
   writeSecretFile(
     config.tailscaleFile,
-    toBytes(JSON.stringify({ clientId, clientSecret }) + "\n"),
+    toBytes(
+      JSON.stringify({ clientId, clientSecret: clientSecret.reveal() }) + "\n",
+    ),
   );
   say("cog: new VMs will join Tailscale.");
 }
@@ -74,7 +81,7 @@ export function tailscaleCredential(file: string): Credential | undefined {
     ) {
       throw new Error("invalid credential file");
     }
-    return { clientId, clientSecret };
+    return { clientId, clientSecret: new Secret(clientSecret) };
   } catch {
     throw new CogError(
       "cannot read Tailscale credential; run cog tailscale config CLIENT-ID",
@@ -114,24 +121,28 @@ async function request(route: string, init: RequestInit): Promise<unknown> {
 }
 
 async function connect(credential: Credential) {
-  const token = object(
+  const accessToken = object(
     await request("oauth/token", {
       method: "POST",
       body: new URLSearchParams({
         client_id: credential.clientId,
-        client_secret: credential.clientSecret,
+        client_secret: credential.clientSecret.reveal(),
         grant_type: "client_credentials",
       }),
     }),
   ).access_token;
-  if (typeof token !== "string" || !/^[A-Za-z0-9._-]+$/.test(token)) {
+  if (
+    typeof accessToken !== "string" ||
+    !/^[A-Za-z0-9._-]+$/.test(accessToken)
+  ) {
     throw new CogError("invalid Tailscale OAuth response");
   }
+  const token = new Secret(accessToken);
   return (route: string, method: string, body?: unknown) =>
     request(route, {
       method,
       headers: {
-        authorization: `Bearer ${token}`,
+        authorization: `Bearer ${token.reveal()}`,
         "content-type": "application/json",
       },
       ...(body === undefined ? {} : { body: JSON.stringify(body) }),
@@ -220,7 +231,7 @@ export async function enrollTailscale(
     "tailscaled.service",
   ]);
   const api = await connect(credential);
-  const { id, key } = object(
+  const { id, key: rawKey } = object(
     await api("tailnet/-/keys", "POST", {
       capabilities: {
         devices: {
@@ -239,11 +250,12 @@ export async function enrollTailscale(
   if (
     typeof id !== "string" ||
     !idPattern.test(id) ||
-    typeof key !== "string" ||
-    !/^tskey-auth-[A-Za-z0-9_-]+$/.test(key)
+    typeof rawKey !== "string" ||
+    !/^tskey-auth-[A-Za-z0-9_-]+$/.test(rawKey)
   ) {
     throw new CogError("invalid Tailscale auth key response");
   }
+  const key = new Secret(rawKey);
   try {
     state.beginTailscale(instanceId, id);
   } catch (error) {
@@ -265,7 +277,7 @@ export async function enrollTailscale(
       `--hostname=${initial}`,
       "--auth-key=file:/dev/stdin",
     ],
-    { stdin: toBytes(key), quiet: true },
+    { stdin: toBytes(key.reveal()), quiet: true },
   );
   const nodeId = await waitForDevice(
     () => enrollingNode(api, instanceId),
