@@ -43,6 +43,7 @@ function usage(config: Config, env: Env): string {
                               configure automatic Tailscale SSH access to new VMs
        cog grant NAME [OWNER/REPO ...] [--profile read|cog]
                               grant repository access through the Mac gateway
+                              OWNER/REPO accepts an optional https://github.com/ prefix and .git suffix
        cog revoke NAME OWNER/REPO
                               take a repository's grant away
        cog show NAME          print the policy of a VM

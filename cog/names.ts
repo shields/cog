@@ -35,7 +35,10 @@ export function validName(name: string): string {
   return name;
 }
 
-export function validRepository(repository: string): string {
+export function validRepository(
+  repository: string,
+  message = `invalid repository, expected OWNER/REPO: ${repository}`,
+): string {
   if (
     !repositoryPattern.test(repository) ||
     repository.startsWith("./") ||
@@ -43,11 +46,21 @@ export function validRepository(repository: string): string {
     repository.endsWith("/.") ||
     repository.endsWith("/..")
   ) {
-    throw new CogError(
-      `invalid repository, expected OWNER/REPO: ${repository}`,
-    );
+    throw new CogError(message);
   }
   return repository;
+}
+
+export function grantRepository(input: string): string {
+  const repository = input
+    .replace(/^https:\/\/github\.com\//i, "")
+    .replace(/\.git$/, "");
+  return validRepository(
+    repository,
+    input.includes("://")
+      ? "invalid repository URL, expected https://github.com/OWNER/REPO"
+      : undefined,
+  );
 }
 
 // The gateway keeps the name of a Lima VM with this prefix.

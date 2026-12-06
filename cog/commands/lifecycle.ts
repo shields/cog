@@ -17,6 +17,7 @@ import { CogError, CommandFailed } from "../errors.ts";
 import {
   gatewayName,
   githubHost,
+  grantRepository,
   originRepository,
   validName,
   validRepository,
@@ -38,11 +39,10 @@ export async function inferRepository(webUrl: string): Promise<string | null> {
     });
     const repository = originRepository(url, webUrl);
     if (repository !== null) {
-      try {
-        validRepository(repository);
-      } catch {
-        throw new CogError("the git origin does not name a valid OWNER/REPO");
-      }
+      validRepository(
+        repository,
+        "the git origin does not name a valid OWNER/REPO",
+      );
     }
     return repository;
   } catch (error) {
@@ -155,29 +155,26 @@ export async function grant(
   args: readonly string[],
   context: LifecycleContext<"exists", "grant">,
 ): Promise<void> {
-  const { name: inputName, repositories, profile } = parseGrant(args);
+  const { name: inputName, repositories: inputs, profile } = parseGrant(args);
   const name = validName(inputName);
   const { base, githubWebUrl } = context.config;
   if (name === base || name === "cog-base") {
     throw new CogError(`${name} is the base VM; it gets no GitHub access`);
   }
-  if (
-    repositories.length === 0 ||
-    (repositories.length === 1 && repositories[0] === "")
-  ) {
+  let repositories: string[];
+  if (inputs.length === 0 || (inputs.length === 1 && inputs[0] === "")) {
     const inferred = await inferRepository(githubWebUrl);
     if (inferred === null) {
       throw new CogError(
         `the current directory has no git origin on ${githubHost(githubWebUrl)}; run cog grant ${name} OWNER/REPO`,
       );
     }
-    repositories.splice(0, repositories.length, inferred);
+    repositories = [inferred];
     note(
       `cog: GitHub access for ${inferred}, from the origin of this checkout`,
     );
-  }
-  for (const repository of repositories) {
-    validRepository(repository);
+  } else {
+    repositories = inputs.map(grantRepository);
   }
   if (!(await context.lima.exists(name))) {
     throw new CogError(`${name} does not exist`);

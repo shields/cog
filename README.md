@@ -341,6 +341,8 @@ checkout's GitHub `origin`. Use `--no-repo` to skip repository selection.
 
 To enable pushes to `cog/VM-ID/*`, run `cog grant NAME OWNER/REPO` on the
 Mac. The default profile is `cog`. Use `--profile read` for a read-only grant.
+Each repository name can include the `https://github.com/` prefix, the `.git`
+suffix, or both.
 Omit `OWNER/REPO` to use the current checkout's GitHub origin.
 `COG_GITHUB_CLIENT_ID`, `COG_GITHUB_WEB_URL` and `COG_GITHUB_API_URL`
 configure GitHub App authorization. Cog also uses the API URL to check anonymous

@@ -289,13 +289,32 @@ test("grant validates the VM and applies the selected profile", async () => {
     },
   };
   await grant(
-    ["vm", "owner/repo", "--profile", "read", "owner/other"],
+    [
+      "vm",
+      "owner/repo",
+      "owner/other.git",
+      "--profile",
+      "read",
+      "https://github.com/Owner/Third",
+      "https://github.com/owner/fourth.git",
+    ],
     running,
   );
   await assert.rejects(
     grant(["vm", "owner/repo", "invalid"], running),
     /invalid repository/,
   );
+  for (const url of [
+    "https://github.com/",
+    "https://github.com/owner/.git",
+    "https://github.com/owner/repo/tree/main",
+    "https://github.com.example/owner/repo.git",
+    "https://user@github.com/owner/repo.git",
+  ]) {
+    await assert.rejects(grant(["vm", url], running), {
+      message: "invalid repository URL, expected https://github.com/OWNER/REPO",
+    });
+  }
   await grant(["vm", "owner/repo"], running);
   await assert.rejects(
     grant(["vm", "owner/repo", "--profile=other"], running),
@@ -304,7 +323,12 @@ test("grant validates the VM and applies the selected profile", async () => {
   assert.deepEqual(calls, [
     ["exists", "vm"],
     ["exists", "vm"],
-    ["grant", "lima:vm", ["owner/repo", "owner/other"], false],
+    [
+      "grant",
+      "lima:vm",
+      ["owner/repo", "owner/other", "Owner/Third", "owner/fourth"],
+      false,
+    ],
     ["exists", "vm"],
     ["grant", "lima:vm", ["owner/repo"], true],
   ]);
