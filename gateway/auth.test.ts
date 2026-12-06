@@ -25,7 +25,7 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import { inspect } from "node:util";
 import { afterEach, mock, spyOn, test } from "bun:test";
-import { AppAuth } from "./auth.ts";
+import { AppAuth, DeviceFlowError } from "./auth.ts";
 
 afterEach(() => {
   mock.restore();
@@ -243,6 +243,81 @@ test("a record that cannot be read reports the read error, not an invalid record
     );
     assert.throws(() => auth.load("shields/dotfiles"), { code: "EISDIR" });
   } finally {
+    rmSync(directory, { recursive: true, force: true });
+  }
+});
+
+test("a refused device flow quotes GitHub's error and description", async () => {
+  const directory = mkdtempSync(path.join(tmpdir(), "cog-refused-"));
+  const gh = path.join(directory, "gh");
+  writeFileSync(gh, "#!/bin/sh\nprintf '4242\\n'\n");
+  chmodSync(gh, 0o700);
+  const originalPath = process.env.PATH;
+  process.env.PATH = `${directory}:${originalPath ?? ""}`;
+  let refusal: Record<string, unknown> = {};
+  const request = (input: Parameters<typeof fetch>[0]): Promise<Response> => {
+    const url = new URL(
+      input instanceof Request
+        ? input.url
+        : input instanceof URL
+          ? input.href
+          : input,
+    );
+    return Promise.resolve(
+      Response.json(
+        url.pathname === "/login/device/code"
+          ? {
+              device_code: "device-code",
+              user_code: "USER-CODE",
+              verification_uri: "https://github.com/login/device",
+              expires_in: 900,
+              interval: 0,
+            }
+          : refusal,
+      ),
+    );
+  };
+  spyOn(process.stderr, "write").mockImplementation(() => true);
+  try {
+    const auth = new AppAuth(path.join(directory, "secrets"), {
+      webUrl: "https://github.test",
+      apiUrl: "https://api.github.test",
+    });
+    const failure = async (): Promise<string> => {
+      try {
+        await auth.issue("shields/dotfiles", { request });
+      } catch (error) {
+        assert.ok(error instanceof DeviceFlowError);
+        assert.equal(error.reason, "refused");
+        return error.message;
+      }
+      throw new Error("issue succeeded");
+    };
+    refusal = {
+      error: "access_denied",
+      error_description: "The user has denied your application access.",
+    };
+    assert.equal(
+      await failure(),
+      'GitHub device authorization for shields/dotfiles failed: "access_denied" "The user has denied your application access."',
+    );
+    refusal = { error: "bad\nline" };
+    assert.equal(
+      await failure(),
+      'GitHub device authorization for shields/dotfiles failed: "bad\\nline"',
+    );
+    refusal = { error: "expired_token" };
+    await assert.rejects(
+      auth.issue("shields/dotfiles", { request }),
+      (error) => error instanceof DeviceFlowError && error.reason === "expired",
+    );
+    refusal = { error: 7 };
+    assert.equal(
+      await failure(),
+      "GitHub device authorization for shields/dotfiles failed",
+    );
+  } finally {
+    process.env.PATH = originalPath;
     rmSync(directory, { recursive: true, force: true });
   }
 });

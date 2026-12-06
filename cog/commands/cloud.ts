@@ -14,7 +14,7 @@
 
 import { readFileSync, statSync } from "node:fs";
 import path from "node:path";
-import { AppAuth } from "../../gateway/auth.ts";
+import { AppAuth, DeviceFlowError } from "../../gateway/auth.ts";
 import {
   grantProfiles,
   normalizeRepository,
@@ -213,23 +213,24 @@ export async function cloudCommand(
           request: cloudFetch,
         });
       } catch (error) {
-        const message = error instanceof Error ? error.message : undefined;
-        switch (message) {
-          case `GitHub device code for ${repository} expired`:
+        if (!(error instanceof DeviceFlowError)) {
+          throw new CogError("GitHub device authorization failed");
+        }
+        switch (error.reason) {
+          case "expired":
             throw new CogError(
               "GitHub device code expired; run cog cloud authorize again",
             );
-          case `GitHub App token cannot read ${repository}`:
-          case `GitHub App token returned the wrong repository for ${repository}`:
+          case "inaccessible":
             throw new CogError(
               "GitHub App authorization did not grant access to the requested repository",
             );
-          case `gh cannot read ${repository}; check the repository and your Mac gh login`:
+          case "gh":
             throw new CogError(
               "gh cannot read the repository; check the repository and your Mac gh login",
             );
-          default:
-            throw new CogError("GitHub device authorization failed");
+          case "refused":
+            throw new CogError(error.message);
         }
       }
       await request("POST", "/authorizations", {

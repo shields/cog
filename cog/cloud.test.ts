@@ -24,7 +24,7 @@ import {
 } from "node:fs";
 import path from "node:path";
 import { afterAll, beforeAll, onTestFinished, spyOn, test } from "bun:test";
-import { AppAuth } from "../gateway/auth.ts";
+import { AppAuth, DeviceFlowError } from "../gateway/auth.ts";
 import { cloudCommand } from "./commands/cloud.ts";
 import { loadConfig } from "./config.ts";
 
@@ -376,10 +376,18 @@ test("cloud grant distinguishes missing authorization from concurrent edits", as
   });
 });
 
-test("cloud authorize distinguishes device expiry without quoting unknown failures", async () => {
+test("cloud authorize explains device-flow failures without quoting unknown ones", async () => {
   const { run } = setup();
   const flow = spyOn(AppAuth.prototype, "issue")
-    .mockRejectedValueOnce(new Error("GitHub device code for a/b expired"))
+    .mockRejectedValueOnce(
+      new DeviceFlowError("expired", "GitHub device code for a/b expired"),
+    )
+    .mockRejectedValueOnce(
+      new DeviceFlowError(
+        "refused",
+        'GitHub device authorization for a/b failed: "access_denied"',
+      ),
+    )
     .mockRejectedValue(new Error(token));
   onTestFinished(() => {
     flow.mockRestore();
@@ -387,6 +395,9 @@ test("cloud authorize distinguishes device expiry without quoting unknown failur
   await run(["config", "https://example.invalid"]);
   await assert.rejects(run(["authorize", "a/b"]), {
     message: "GitHub device code expired; run cog cloud authorize again",
+  });
+  await assert.rejects(run(["authorize", "a/b"]), {
+    message: 'GitHub device authorization for a/b failed: "access_denied"',
   });
   await assert.rejects(run(["authorize", "a/b"]), {
     message: "GitHub device authorization failed",

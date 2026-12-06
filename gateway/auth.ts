@@ -52,6 +52,23 @@ interface TokenReply {
 const tokenPattern = /^[A-Za-z0-9_.~+/=-]+$/;
 const clientIdPattern = /^[A-Za-z0-9._-]+$/;
 
+export class DeviceFlowError extends Error {
+  readonly reason: "gh" | "refused" | "inaccessible" | "expired";
+
+  constructor(reason: DeviceFlowError["reason"], message: string) {
+    super(message);
+    this.name = "DeviceFlowError";
+    this.reason = reason;
+  }
+}
+
+function refusal(reply: Record<string, unknown>): string {
+  const parts = [reply.error, reply.error_description]
+    .filter((part) => typeof part === "string")
+    .map((part) => JSON.stringify(part));
+  return parts.length === 0 ? "" : `: ${parts.join(" ")}`;
+}
+
 function tokenReply(payload: unknown): TokenReply {
   if (!payload || typeof payload !== "object" || Array.isArray(payload)) {
     throw new Error("GitHub returned an invalid token response");
@@ -333,7 +350,8 @@ export class AppAuth {
     }
     const repositoryId = gh.stdout.trim();
     if (gh.status !== 0 || !/^[1-9][0-9]*$/.test(repositoryId)) {
-      throw new Error(
+      throw new DeviceFlowError(
+        "gh",
         `gh cannot read ${key}; check the repository and your Mac gh login`,
       );
     }
@@ -396,8 +414,14 @@ export class AppAuth {
             : Number(interval) + 5;
         continue;
       }
+      if (reply.error === "expired_token") {
+        break;
+      }
       if (reply.error !== undefined) {
-        throw new Error(`GitHub device authorization for ${key} failed`);
+        throw new DeviceFlowError(
+          "refused",
+          `GitHub device authorization for ${key} failed${refusal(reply)}`,
+        );
       }
       const tokens = tokenReply(reply);
       const verification = await request(`${this.apiUrl}/repos/${key}`, {
@@ -410,7 +434,10 @@ export class AppAuth {
         signal: AbortSignal.timeout(30_000),
       });
       if (verification.status !== 200) {
-        throw new Error(`GitHub App token cannot read ${key}`);
+        throw new DeviceFlowError(
+          "inaccessible",
+          `GitHub App token cannot read ${key}`,
+        );
       }
       const identity = (await verification.json()) as unknown;
       if (
@@ -418,7 +445,8 @@ export class AppAuth {
         typeof identity !== "object" ||
         Array.isArray(identity)
       ) {
-        throw new Error(
+        throw new DeviceFlowError(
+          "inaccessible",
           `GitHub App token returned the wrong repository for ${key}`,
         );
       }
@@ -428,7 +456,8 @@ export class AppAuth {
         typeof verified.full_name !== "string" ||
         normalizeRepository(verified.full_name) !== key
       ) {
-        throw new Error(
+        throw new DeviceFlowError(
+          "inaccessible",
           `GitHub App token returned the wrong repository for ${key}`,
         );
       }
@@ -443,7 +472,10 @@ export class AppAuth {
         api_url: this.apiUrl,
       };
     }
-    throw new Error(`GitHub device code for ${key} expired`);
+    throw new DeviceFlowError(
+      "expired",
+      `GitHub device code for ${key} expired`,
+    );
   }
 
   async authorize(
