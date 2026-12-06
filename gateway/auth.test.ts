@@ -311,6 +311,14 @@ test("a refused device flow quotes GitHub's error and description", async () => 
       auth.issue("shields/dotfiles", { request }),
       (error) => error instanceof DeviceFlowError && error.reason === "expired",
     );
+    refusal = { error: "repository_not_found" };
+    await assert.rejects(
+      auth.issue("shields/dotfiles", { request }),
+      (error) =>
+        error instanceof DeviceFlowError &&
+        error.reason === "uninstalled" &&
+        error.message.includes("temporary private fork"),
+    );
     refusal = { error: 7 };
     assert.equal(
       await failure(),

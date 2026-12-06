@@ -229,6 +229,7 @@ export async function cloudCommand(
             throw new CogError(
               "gh cannot read the repository; check the repository and your Mac gh login",
             );
+          case "uninstalled":
           case "refused":
             throw new CogError(error.message);
         }

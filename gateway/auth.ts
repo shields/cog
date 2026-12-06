@@ -53,7 +53,8 @@ const tokenPattern = /^[A-Za-z0-9_.~+/=-]+$/;
 const clientIdPattern = /^[A-Za-z0-9._-]+$/;
 
 export class DeviceFlowError extends Error {
-  readonly reason: "gh" | "refused" | "inaccessible" | "expired";
+  readonly reason:
+    "gh" | "refused" | "inaccessible" | "uninstalled" | "expired";
 
   constructor(reason: DeviceFlowError["reason"], message: string) {
     super(message);
@@ -416,6 +417,12 @@ export class AppAuth {
       }
       if (reply.error === "expired_token") {
         break;
+      }
+      if (reply.error === "repository_not_found") {
+        throw new DeviceFlowError(
+          "uninstalled",
+          `GitHub App cannot reach ${key}: it is not installed for the repository's owner, or the repository is a security advisory's temporary private fork, which no app can reach`,
+        );
       }
       if (reply.error !== undefined) {
         throw new DeviceFlowError(

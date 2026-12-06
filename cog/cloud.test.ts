@@ -388,6 +388,9 @@ test("cloud authorize explains device-flow failures without quoting unknown ones
         'GitHub device authorization for a/b failed: "access_denied"',
       ),
     )
+    .mockRejectedValueOnce(
+      new DeviceFlowError("uninstalled", "GitHub App cannot reach a/b"),
+    )
     .mockRejectedValue(new Error(token));
   onTestFinished(() => {
     flow.mockRestore();
@@ -398,6 +401,9 @@ test("cloud authorize explains device-flow failures without quoting unknown ones
   });
   await assert.rejects(run(["authorize", "a/b"]), {
     message: 'GitHub device authorization for a/b failed: "access_denied"',
+  });
+  await assert.rejects(run(["authorize", "a/b"]), {
+    message: "GitHub App cannot reach a/b",
   });
   await assert.rejects(run(["authorize", "a/b"]), {
     message: "GitHub device authorization failed",
