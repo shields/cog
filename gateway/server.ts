@@ -72,7 +72,7 @@ import {
   readProxyUrl,
   type ProxyStatus,
 } from "./proxy.ts";
-import type { Secret } from "./secret.ts";
+import { Secret } from "./secret.ts";
 import { macInstance, State } from "./state.ts";
 
 interface RequestBody {
@@ -113,7 +113,7 @@ export interface GatewayOptions {
 }
 
 interface ModelCredential {
-  token: string;
+  token: Secret;
   reason: string;
   account: Account | null;
   codex?: { account: string; accountId: string };
@@ -1374,7 +1374,11 @@ export class Gateway {
       file === undefined ? ({ kind: "missing" } as const) : readKeyFile(file);
     if (result.kind === "key") {
       this.fireworksReason = null;
-      return { token: result.key, reason: "fireworks key", account: null };
+      return {
+        token: new Secret(result.key),
+        reason: "fireworks key",
+        account: null,
+      };
     }
     const reason = result.kind === "missing" ? null : result.reason;
     if (reason !== null && reason !== this.fireworksReason) {
@@ -1399,7 +1403,7 @@ export class Gateway {
       throw new ModelUnavailable(codexUnavailable[lent.reason]);
     }
     return {
-      token: lent.accessToken,
+      token: new Secret(lent.accessToken),
       reason: `codex account ${lent.account}`,
       account: null,
       codex: { account: lent.account, accountId: lent.accountId },
@@ -1477,7 +1481,7 @@ export class Gateway {
           : (upstreamResponse) =>
               this.codexAnswer(
                 upstreamResponse,
-                credential.token,
+                credential.token.reveal(),
                 credential.codex?.account ?? "",
                 incoming,
               ),

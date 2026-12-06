@@ -32,7 +32,7 @@ record(
   Bun.spawnSync(["tty"], { stdin: "inherit" }).stdout.toString().trim(),
 );
 try {
-  record("result", `token:${await promptClaudeToken("")}`);
+  record("result", `token:${(await promptClaudeToken("")).reveal()}`);
 } catch (error) {
   if (error instanceof Interrupted) {
     record("result", `interrupted:${String(error.status)}`);

@@ -41,6 +41,7 @@ import type {
 } from "../gateway/control.ts";
 import { compareCodeUnits } from "../gateway/policy.ts";
 import { loadPool, unconfiguredReason } from "../gateway/pool.ts";
+import { Secret } from "../gateway/secret.ts";
 import {
   accountCommand,
   type AccountContext,
@@ -124,7 +125,7 @@ function fixture(options: Options = {}) {
     prompt: () => {
       prompts++;
       context.onPrompt?.();
-      return Promise.resolve(options.token ?? typed);
+      return Promise.resolve(new Secret(options.token ?? typed));
     },
     gateway: () => ({
       location: {

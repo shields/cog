@@ -36,7 +36,9 @@ export async function configureTailscale(
       "Tailscale OAuth client secret (no echo): ",
       "Tailscale OAuth client secret",
     )
-  ).trim();
+  )
+    .reveal()
+    .trim();
   if (!secretPattern.test(clientSecret)) {
     throw new CogError("invalid Tailscale OAuth client secret");
   }

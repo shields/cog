@@ -13,6 +13,7 @@
 // limitations under the License.
 
 import { PolicyError, type Operation } from "./policy.ts";
+import type { Secret } from "./secret.ts";
 
 export const claudeHost = "api.anthropic.com";
 export const fireworksHost = "api.fireworks.ai";
@@ -287,7 +288,7 @@ export function classifyModel(
 
 export function modelRequestHeaders(
   incoming: RawHeaders,
-  token: string | null,
+  token: Secret | null,
   accountId: string | null = null,
 ): string[] {
   const kept: string[] = [];
@@ -297,7 +298,7 @@ export function modelRequestHeaders(
       continue;
     }
     const lent = token !== null && lowered === "authorization";
-    kept.push(name, lent ? `Bearer ${token}` : value);
+    kept.push(name, lent ? `Bearer ${token.reveal()}` : value);
     if (lent && accountId !== null) {
       kept.push("chatgpt-account-id", accountId);
     }

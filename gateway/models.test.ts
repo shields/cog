@@ -31,6 +31,7 @@ import {
   modelResponseHeaders,
   needsExplicitLength,
 } from "./models.ts";
+import { Secret } from "./secret.ts";
 
 const host = ["Host", "api.anthropic.com"];
 const placeholder = ["Authorization", "Bearer cog"];
@@ -359,7 +360,7 @@ test("the request header builder keeps order, spelling and duplicates, and chang
     "X-Same",
     "2",
   ];
-  assert.deepEqual(modelRequestHeaders(incoming, token), [
+  assert.deepEqual(modelRequestHeaders(incoming, new Secret(token)), [
     "Host",
     "api.anthropic.com",
     "X-Dup",
@@ -381,7 +382,7 @@ test("the request header builder keeps order, spelling and duplicates, and chang
     "X-Same",
     "2",
   ]);
-  const substituted = modelRequestHeaders(incoming, token);
+  const substituted = modelRequestHeaders(incoming, new Secret(token));
   assert.equal(substituted.filter((value) => value.includes(token)).length, 1);
   assert.equal(substituted.length, incoming.length);
 });
@@ -461,7 +462,7 @@ test("hop-by-hop headers and Expect are removed", () => {
     "X-Kept",
     "1",
   ]);
-  assert.deepEqual(modelRequestHeaders(incoming, token), [
+  assert.deepEqual(modelRequestHeaders(incoming, new Secret(token)), [
     "Host",
     "h",
     "X-Kept",
@@ -712,7 +713,7 @@ test("a key replaces the placeholder in place, and everything else in the list s
     "x-a",
     "2",
   ];
-  assert.deepEqual(modelRequestHeaders(incoming, key), [
+  assert.deepEqual(modelRequestHeaders(incoming, new Secret(key)), [
     "Host",
     "api.fireworks.ai",
     "X-A",
@@ -1016,7 +1017,7 @@ test("the Codex account header is added right after the replaced Authorization l
     "Connection",
     "close",
   ];
-  assert.deepEqual(modelRequestHeaders(incoming, "ACCESS", "ID"), [
+  assert.deepEqual(modelRequestHeaders(incoming, new Secret("ACCESS"), "ID"), [
     "Host",
     "chatgpt.com",
     "x-a",
@@ -1028,7 +1029,7 @@ test("the Codex account header is added right after the replaced Authorization l
     "x-b",
     "2",
   ]);
-  assert.deepEqual(modelRequestHeaders(incoming, "ACCESS"), [
+  assert.deepEqual(modelRequestHeaders(incoming, new Secret("ACCESS")), [
     "Host",
     "chatgpt.com",
     "x-a",

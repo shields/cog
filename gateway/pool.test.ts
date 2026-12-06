@@ -34,6 +34,7 @@ import {
   type PoolLoad,
   type SavedAccount,
 } from "./pool.ts";
+import { Secret } from "./secret.ts";
 
 afterEach(() => {
   process.stderr.write = original;
@@ -90,6 +91,13 @@ function accountsOf(load: PoolLoad): Account[] {
   return load.accounts;
 }
 
+function revealed(load: PoolLoad): { name: string; token: string }[] {
+  return accountsOf(load).map(({ name, token }) => ({
+    name,
+    token: token.reveal(),
+  }));
+}
+
 function names(load: PoolLoad): string[] {
   return accountsOf(load).map(({ name }) => name);
 }
@@ -101,14 +109,11 @@ test("a pool directory of well-formed account files loads, in name order", () =>
     "0": "sk-ant-oat01-other",
   });
   const load = loadPool(directory);
-  assert.deepEqual(load, {
-    usable: true,
-    accounts: [
-      { name: "0", token: "sk-ant-oat01-other" },
-      { name: "a-1", token: goodToken },
-      { name: "zed", token: goodToken },
-    ],
-  });
+  assert.deepEqual(revealed(load), [
+    { name: "0", token: "sk-ant-oat01-other" },
+    { name: "a-1", token: goodToken },
+    { name: "zed", token: goodToken },
+  ]);
 });
 
 test("names of one and of thirty-two characters, and tokens of the longest length, are accepted", () => {
@@ -120,7 +125,9 @@ test("names of one and of thirty-two characters, and tokens of the longest lengt
     z0: `${longest}\n`,
   });
   assert.equal(
-    accountsOf(loadPool(directory)).find(({ name }) => name === "z0")?.token,
+    accountsOf(loadPool(directory))
+      .find(({ name }) => name === "z0")
+      ?.token.reveal(),
     longest,
   );
 });
@@ -131,7 +138,7 @@ test("a token may hold every visible ASCII character after its prefix", () => {
   ).join("");
   const token = `sk-ant-oat${visible}`;
   const directory = makePool({ a: token, b: `${token}\n` });
-  assert.deepEqual(accountsOf(loadPool(directory)), [
+  assert.deepEqual(revealed(loadPool(directory)), [
     { name: "a", token },
     { name: "b", token },
   ]);
@@ -424,8 +431,8 @@ function tokenOf(name: string): string {
   return `sk-ant-oat01-${name}-${marker}`;
 }
 
-function makeAccounts(...names: string[]): { name: string; token: string }[] {
-  return names.map((name) => ({ name, token: tokenOf(name) }));
+function makeAccounts(...names: string[]): Account[] {
+  return names.map((name) => ({ name, token: new Secret(tokenOf(name)) }));
 }
 
 function rank(instanceId: string, name: string): string {
@@ -499,10 +506,7 @@ test("choose returns the account with its token, and never reads the clock", () 
   });
   const pool = trioPool();
   const account = pool.choose("vm-1", start);
-  assert.deepEqual(account, {
-    name: account.name,
-    token: tokenOf(account.name),
-  });
+  assert.equal(account.token.reveal(), tokenOf(account.name));
   pool.observe(account.name, 200, utilization("0.1"), start);
   pool.snapshot(start);
   assert.equal(clock.mock.calls.length, 0);
@@ -1722,10 +1726,10 @@ test("a reload keeps the state of an account whose name and token are unchanged 
   before.observe("delta", 200, utilization("0.95", epoch(start + hour)), start);
   const after = new AccountPool(
     [
-      { name: "alpha", token: tokenOf("alpha") },
-      { name: "bravo", token: "sk-ant-oat01-rotated" },
-      { name: "charlie", token: tokenOf("charlie") },
-      { name: "echo", token: tokenOf("echo") },
+      { name: "alpha", token: new Secret(tokenOf("alpha")) },
+      { name: "bravo", token: new Secret("sk-ant-oat01-rotated") },
+      { name: "charlie", token: new Secret(tokenOf("charlie")) },
+      { name: "echo", token: new Secret(tokenOf("echo")) },
     ],
     before,
   );
@@ -2035,8 +2039,8 @@ test("saved state is for one name and one token, and the state of the pool in me
   });
   const rotated = new AccountPool(
     [
-      { name: "alpha", token: "sk-ant-oat01-rotated" },
-      { name: "bravo", token: tokenOf("bravo") },
+      { name: "alpha", token: new Secret("sk-ant-oat01-rotated") },
+      { name: "bravo", token: new Secret(tokenOf("bravo")) },
     ],
     null,
     { accounts: saved, now },
@@ -2046,7 +2050,7 @@ test("saved state is for one name and one token, and the state of the pool in me
     before.snapshot(now)[1],
   ]);
   const renamed = new AccountPool(
-    [{ name: "delta", token: tokenOf("alpha") }],
+    [{ name: "delta", token: new Secret(tokenOf("alpha")) }],
     null,
     { accounts: saved, now },
   );

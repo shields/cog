@@ -124,10 +124,10 @@ describe("setOneWord", () => {
 });
 
 describe("the typed token", () => {
-  const typed = (content: string): Promise<string> => {
+  const typed = async (content: string): Promise<string> => {
     const file = path.join(directory(), "prompt");
     writeFileSync(file, content);
-    return promptClaudeToken(file);
+    return (await promptClaudeToken(file)).reveal();
   };
 
   test("is the first line of COG_PROMPT_INPUT", async () => {

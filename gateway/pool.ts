@@ -16,10 +16,11 @@ import { createHash } from "node:crypto";
 import { lstatSync, readdirSync, readFileSync, type Stats } from "node:fs";
 import path from "node:path";
 import { compareCodeUnits } from "./policy.ts";
+import { Secret } from "./secret.ts";
 
 export interface Account {
   name: string;
-  token: string;
+  token: Secret;
 }
 
 export type PoolLoad =
@@ -73,7 +74,8 @@ function failure(about: string, error: unknown): string {
   return `${about} cannot be read${code === null ? "" : ` (${code})`}`;
 }
 
-export function checkToken(token: string): string | null {
+export function checkToken(secret: Secret): string | null {
+  const token = secret.reveal();
   if (token.length === 0 || token.length > tokenLimit) {
     return "must hold one token of at most 4096 characters";
   }
@@ -113,7 +115,7 @@ function loadAccount(
   } catch (error) {
     return { reason: failure(about, error) };
   }
-  const token = text.endsWith("\n") ? text.slice(0, -1) : text;
+  const token = new Secret(text.endsWith("\n") ? text.slice(0, -1) : text);
   const violation = checkToken(token);
   return violation === null
     ? { name, token }
@@ -231,9 +233,9 @@ function believable(at: number, now: number): boolean {
 // The saved state tells one token of a name from the next without holding
 // either. The prefix keeps the digest from matching one that anything else
 // makes of the same token.
-function fingerprint(token: string): string {
+function fingerprint(token: Secret): string {
   return createHash("sha256")
-    .update(`cog pool account\0${token}`)
+    .update(`cog pool account\0${token.reveal()}`)
     .digest("hex");
 }
 
@@ -321,7 +323,8 @@ export class AccountPool {
       const mark = fingerprint(token);
       this.fingerprints.set(name, mark);
       const kept = previous?.accounts.some(
-        (account) => account.name === name && account.token === token,
+        (account) =>
+          account.name === name && account.token.reveal() === token.reveal(),
       )
         ? previous.runtime.get(name)
         : undefined;

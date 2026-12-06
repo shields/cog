@@ -32,6 +32,7 @@ import {
   unconfiguredReason,
   type AccountSnapshot,
 } from "../../gateway/pool.ts";
+import type { Secret } from "../../gateway/secret.ts";
 import { CogError } from "../errors.ts";
 import {
   attempt,
@@ -161,7 +162,7 @@ async function writeAccount(
   io: AccountIo,
   directory: string,
   name: string,
-  token: string,
+  token: Secret,
 ): Promise<void> {
   await holdingSignals(() => {
     writeEntry(io, directory, name, token);
@@ -172,7 +173,7 @@ function writeEntry(
   io: AccountIo,
   directory: string,
   name: string,
-  token: string,
+  token: Secret,
 ): void {
   const entry = path.join(directory, name);
   const temporary = path.join(
@@ -183,7 +184,7 @@ function writeEntry(
   try {
     descriptor = openSync(temporary, "wx", 0o600);
     fchmodSync(descriptor, 0o600);
-    writeAll(descriptor, toBytes(`${token}\n`));
+    writeAll(descriptor, toBytes(`${token.reveal()}\n`));
     fsyncSync(descriptor);
     const written = descriptor;
     descriptor = undefined;

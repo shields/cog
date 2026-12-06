@@ -27,6 +27,7 @@ import {
   rmSync,
 } from "node:fs";
 import path from "node:path";
+import { Secret } from "../gateway/secret.ts";
 import { CogError, Interrupted } from "./errors.ts";
 import { writeAll } from "./output.ts";
 
@@ -137,29 +138,31 @@ export async function promptSecretLine(
   input: string,
   prompt: string,
   subject: string,
-): Promise<string> {
+): Promise<Secret> {
   if (input === "") {
-    return firstLine(await readHidden(prompt, subject));
+    return new Secret(firstLine(await readHidden(prompt, subject)));
   }
   if (!readable(input)) throw new CogError("cannot read COG_PROMPT_INPUT");
   try {
-    return firstLine(latin1(readFileSync(input)));
+    return new Secret(firstLine(latin1(readFileSync(input))));
   } catch {
-    return "";
+    return new Secret("");
   }
 }
 
 // promptInput names a file to read instead of the terminal, for tests.
-export async function promptClaudeToken(promptInput: string): Promise<string> {
+export async function promptClaudeToken(promptInput: string): Promise<Secret> {
   const line = await promptSecretLine(
     promptInput,
     "Paste the output of claude setup-token (no echo), then press Enter: ",
     "Claude token",
   );
-  return setOneWord(
-    line,
-    "the Claude token is empty; run claude setup-token in another terminal and paste its output",
-    "the Claude token has spaces in it; paste only the token",
+  return new Secret(
+    setOneWord(
+      line.reveal(),
+      "the Claude token is empty; run claude setup-token in another terminal and paste its output",
+      "the Claude token has spaces in it; paste only the token",
+    ),
   );
 }
 
