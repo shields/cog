@@ -1403,7 +1403,7 @@ export class Gateway {
       throw new ModelUnavailable(codexUnavailable[lent.reason]);
     }
     return {
-      token: new Secret(lent.accessToken),
+      token: lent.accessToken,
       reason: `codex account ${lent.account}`,
       account: null,
       codex: { account: lent.account, accountId: lent.accountId },
@@ -1481,7 +1481,7 @@ export class Gateway {
           : (upstreamResponse) =>
               this.codexAnswer(
                 upstreamResponse,
-                credential.token.reveal(),
+                credential.token,
                 credential.codex?.account ?? "",
                 incoming,
               ),
@@ -1526,7 +1526,7 @@ export class Gateway {
   // 401 would end its turn.
   private codexAnswer(
     upstreamResponse: IncomingMessage,
-    token: string,
+    token: Secret,
     account: string,
     incoming: IncomingMessage,
   ): Replacement | null {
