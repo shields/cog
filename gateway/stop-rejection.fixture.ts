@@ -24,6 +24,7 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import { setImmediate as nextTurn } from "node:timers/promises";
 import { AppAuth } from "./auth.ts";
+import { Secret } from "./secret.ts";
 import { Gateway } from "./server.ts";
 import { State } from "./state.ts";
 
@@ -62,11 +63,11 @@ try {
   const events: string[] = [];
   const asked = Promise.withResolvers<undefined>();
   const resume = Promise.withResolvers<undefined>();
-  auth.token = async (): Promise<string> => {
+  auth.token = async (): Promise<Secret> => {
     asked.resolve(undefined);
     await resume.promise;
     events.push("token");
-    return "ghu_secret";
+    return new Secret("ghu_secret");
   };
   const finishes: string[] = [];
   state.finish = (

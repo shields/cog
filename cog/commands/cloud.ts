@@ -236,9 +236,9 @@ export async function cloudCommand(
       }
       await request("POST", "/authorizations", {
         repository,
-        accessToken: issued.access_token,
+        accessToken: issued.access_token.reveal(),
         accessExpiresAt: issued.access_expires_at,
-        refreshToken: issued.refresh_token,
+        refreshToken: issued.refresh_token.reveal(),
         refreshExpiresAt: issued.refresh_expires_at,
       });
       return { authorized: repository };

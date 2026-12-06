@@ -72,6 +72,7 @@ import {
   readProxyUrl,
   type ProxyStatus,
 } from "./proxy.ts";
+import type { Secret } from "./secret.ts";
 import { macInstance, State } from "./state.ts";
 
 interface RequestBody {
@@ -328,7 +329,7 @@ export async function sendBody(
 
 function requestHeaders(
   headers: IncomingHttpHeaders,
-  token: string | null,
+  token: Secret | null,
   host: string,
   forwardEncoding: boolean,
 ): http.OutgoingHttpHeaders {
@@ -345,8 +346,8 @@ function requestHeaders(
   if (token) {
     outgoing.authorization =
       host === "github.com"
-        ? `Basic ${Buffer.from(`x-access-token:${token}`).toString("base64")}`
-        : `Bearer ${token}`;
+        ? `Basic ${Buffer.from(`x-access-token:${token.reveal()}`).toString("base64")}`
+        : `Bearer ${token.reveal()}`;
   }
   return outgoing;
 }

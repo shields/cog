@@ -18,6 +18,7 @@ import {
   chmodSync,
   mkdirSync,
   mkdtempSync,
+  readFileSync,
   rmSync,
   writeFileSync,
 } from "node:fs";
@@ -42,6 +43,7 @@ test("device flow requests one repository and checks the resulting token", async
   const requests: {
     pathname: string;
     repositoryId: string | null;
+    deviceCode: string | null;
     authorization: string | null;
   }[] = [];
   const request = (
@@ -61,6 +63,7 @@ test("device flow requests one repository and checks the resulting token", async
     requests.push({
       pathname: url.pathname,
       repositoryId: form.get("repository_id"),
+      deviceCode: form.get("device_code"),
       authorization: headers.get("authorization"),
     });
     const payload =
@@ -88,11 +91,14 @@ test("device flow requests one repository and checks the resulting token", async
   try {
     const auth = new AppAuth(path.join(directory, "secrets"));
     const issued = await auth.issue("shields/dotfiles");
-    assert.equal(issued.access_token, "ghu_scoped");
+    assert.equal(issued.access_token.reveal(), "ghu_scoped");
     assert.equal(auth.has("shields/dotfiles"), false);
     requests.length = 0;
     await auth.authorize("shields/dotfiles");
-    assert.equal(auth.load("shields/dotfiles").access_token, "ghu_scoped");
+    assert.equal(
+      auth.load("shields/dotfiles").access_token.reveal(),
+      "ghu_scoped",
+    );
     assert.deepEqual(
       requests.map((request) => request.pathname),
       [
@@ -102,13 +108,20 @@ test("device flow requests one repository and checks the resulting token", async
       ],
     );
     assert.equal(requests[1]?.repositoryId, "4242");
+    assert.deepEqual(
+      requests.map((request) => request.deviceCode),
+      [null, "device-code", null],
+    );
     assert.equal(requests[2]?.authorization, "Bearer ghu_scoped");
     verifiedId = 77;
     await assert.rejects(
       auth.authorize("shields/dotfiles"),
       /wrong repository/,
     );
-    assert.equal(auth.load("shields/dotfiles").access_token, "ghu_scoped");
+    assert.equal(
+      auth.load("shields/dotfiles").access_token.reveal(),
+      "ghu_scoped",
+    );
   } finally {
     process.env.PATH = originalPath;
     rmSync(directory, { recursive: true, force: true });
@@ -188,12 +201,23 @@ test("concurrent callers spend one refresh token and persist its replacement", a
   try {
     const first = new AppAuth(directory);
     const second = new AppAuth(directory);
+    const tokens = await Promise.all([
+      first.token(repository),
+      second.token(repository),
+    ]);
     assert.deepEqual(
-      await Promise.all([first.token(repository), second.token(repository)]),
+      tokens.map((token) => token.reveal()),
       ["ghu_new", "ghu_new"],
     );
+    assert.throws(() => JSON.stringify(tokens[0]), TypeError);
     assert.equal(refreshes, 1);
-    assert.equal(first.load(repository).refresh_token, "ghr_new");
+    const saved = JSON.parse(readFileSync(file, "utf8")) as Record<
+      string,
+      unknown
+    >;
+    assert.equal(saved.access_token, "ghu_new");
+    assert.equal(saved.refresh_token, "ghr_new");
+    assert.equal(first.load(repository).refresh_token.reveal(), "ghr_new");
   } finally {
     await new Promise<void>((resolve) => {
       upstream.close(() => {

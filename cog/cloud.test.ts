@@ -25,6 +25,7 @@ import {
 import path from "node:path";
 import { afterAll, beforeAll, onTestFinished, spyOn, test } from "bun:test";
 import { AppAuth, DeviceFlowError } from "../gateway/auth.ts";
+import { Secret } from "../gateway/secret.ts";
 import { cloudCommand } from "./commands/cloud.ts";
 import { loadConfig } from "./config.ts";
 
@@ -141,9 +142,9 @@ test("cloud commands use an HTTPS Worker and put the admin token only in Authori
     repository: "a/b",
     web_url: "https://github.com",
     api_url: "https://api.github.com",
-    access_token: "ghu_fake",
+    access_token: new Secret("ghu_fake"),
     access_expires_at: 100,
-    refresh_token: "ghr_fake",
+    refresh_token: new Secret("ghr_fake"),
     refresh_expires_at: 200,
   });
   onTestFinished(() => {
