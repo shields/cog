@@ -92,9 +92,9 @@ function accountsOf(load: PoolLoad): Account[] {
 }
 
 function revealed(load: PoolLoad): { name: string; token: string }[] {
-  return accountsOf(load).map(({ name, token }) => ({
-    name,
-    token: token.reveal(),
+  return accountsOf(load).map((account) => ({
+    ...account,
+    token: account.token.reveal(),
   }));
 }
 
@@ -506,10 +506,20 @@ test("choose returns the account with its token, and never reads the clock", () 
   });
   const pool = trioPool();
   const account = pool.choose("vm-1", start);
-  assert.equal(account.token.reveal(), tokenOf(account.name));
+  assert.deepEqual(
+    { ...account, token: account.token.reveal() },
+    { name: account.name, token: tokenOf(account.name) },
+  );
   pool.observe(account.name, 200, utilization("0.1"), start);
   pool.snapshot(start);
   assert.equal(clock.mock.calls.length, 0);
+});
+
+test("a loaded account and the one that choose returns refuse to serialize", () => {
+  const accounts = accountsOf(loadPool(makePool({ a: goodToken })));
+  assert.throws(() => JSON.stringify(accounts), TypeError);
+  const chosen = new AccountPool(accounts, null).choose("vm-1", start);
+  assert.throws(() => JSON.stringify(chosen), TypeError);
 });
 
 test("a VM leaves an account at 1 and returns when the bucket's reset has passed", () => {

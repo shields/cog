@@ -514,10 +514,15 @@ test("a token that is not near expiry is lent with no request", async () => {
   f.record("alpha");
   f.store.load();
   const result = lent(await f.store.lend());
-  assert.equal(result.kind, "lent");
-  assert.equal(result.account, "alpha");
-  assert.equal(result.accessToken.reveal(), accessFor("alpha"));
-  assert.equal(result.accountId, `id-alpha-${marker}`);
+  assert.deepEqual(
+    { ...result, accessToken: result.accessToken.reveal() },
+    {
+      kind: "lent",
+      account: "alpha",
+      accessToken: accessFor("alpha"),
+      accountId: `id-alpha-${marker}`,
+    },
+  );
   assert.equal(String(result.accessToken), "[redacted]");
   assert.equal(f.calls.length, 0);
 });

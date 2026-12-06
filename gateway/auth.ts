@@ -460,7 +460,7 @@ export class AppAuth {
       if (reply.error === "repository_not_found") {
         throw new DeviceFlowError(
           "uninstalled",
-          `GitHub App cannot reach ${key}: it is not installed for the repository's owner, or the repository is a security advisory's temporary private fork, which no app can reach`,
+          `GitHub App cannot reach ${key}: it is not installed for the repository's owner, its installation does not include the repository, or the repository is a security advisory's temporary private fork, which no app can reach`,
         );
       }
       if (reply.error !== undefined) {

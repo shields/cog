@@ -84,9 +84,10 @@ class MemoryStorage {
 
 function authority(
   request: Fetch = () => Promise.resolve(new Response(null, { status: 200 })),
+  storage = new MemoryStorage(),
 ): CloudAuthority {
   return new CloudAuthority(
-    new MemoryStorage() as unknown as DurableObjectStorage,
+    storage as unknown as DurableObjectStorage,
     "Iv23lim5x4MdkNNgv28z",
     request,
   );
@@ -146,6 +147,29 @@ test("live grants and revocations use immutable VM IDs", async () => {
   });
 });
 
+test("an authorization is verified with its access token before it is stored", async () => {
+  const seen: { url: string; authorization: string | null }[] = [];
+  const state = authority((input, init) => {
+    seen.push({
+      url:
+        typeof input === "string"
+          ? input
+          : input instanceof URL
+            ? input.href
+            : input.url,
+      authorization: new Headers(init?.headers).get("authorization"),
+    });
+    return Promise.resolve(new Response(null, { status: 200 }));
+  });
+  await state.installAuthorization(authorization());
+  assert.deepEqual(seen, [
+    {
+      url: "https://api.github.com/repos/shields/dotfiles",
+      authorization: "Bearer access-token",
+    },
+  ]);
+});
+
 test("refresh is shared across concurrent calls and never appears in logs", async () => {
   let refreshes = 0;
   const bodies: string[] = [];
@@ -172,7 +196,8 @@ test("refresh is shared across concurrent calls and never appears in logs", asyn
     }
     return Promise.resolve(new Response(null, { status: 200 }));
   }) as Fetch;
-  const state = authority(request);
+  const storage = new MemoryStorage();
+  const state = authority(request, storage);
   await state.installAuthorization({
     ...authorization(),
     accessExpiresAt: now + 120,
@@ -194,7 +219,7 @@ test("refresh is shared across concurrent calls and never appears in logs", asyn
     state.allow(instance.id, classification),
   ]);
   assert.equal(refreshes, 1);
-  assert.match(bodies[0] ?? "", /refresh_token=refresh-token/);
+  assert.match(bodies[0] ?? "", /(?:^|&)refresh_token=refresh-token(?:&|$)/);
   assert.deepEqual(
     results.map((result) => result.allowed && result.token?.reveal()),
     ["new-access-token", "new-access-token"],
@@ -204,6 +229,12 @@ test("refresh is shared across concurrent calls and never appears in logs", asyn
   assert.equal(refreshes, 1);
   assert.ok(stored.allowed);
   assert.equal(stored.token?.reveal(), "new-access-token");
+  const record = await storage.get<{
+    accessToken: string;
+    refreshToken: string;
+  }>("auth:shields/dotfiles");
+  assert.equal(record?.accessToken, "new-access-token");
+  assert.equal(record.refreshToken, "new-refresh-token");
 });
 
 test("ungranted repository reads are anonymous, audited, and revoked with the VM", async () => {

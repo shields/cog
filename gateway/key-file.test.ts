@@ -29,9 +29,9 @@ import { keyFileLimit, readKeyFile, type KeyFileResult } from "./key-file.ts";
 
 const marker = "fw-made-up-one";
 
-function revealed(result: KeyFileResult): string {
+function revealed(result: KeyFileResult): { kind: "key"; key: string } {
   assert.equal(result.kind, "key");
-  return result.key.reveal();
+  return { ...result, key: result.key.reveal() };
 }
 
 function scratch(): string {
@@ -62,7 +62,11 @@ test("one word of visible ASCII is the key, with whitespace and carriage returns
     ["the limit", `${"k".repeat(keyFileLimit - 1)}\n`, "k".repeat(4095)],
   ];
   for (const [name, content, expected] of cases) {
-    assert.equal(revealed(readKeyFile(fileHolding(content))), expected, name);
+    assert.deepEqual(
+      revealed(readKeyFile(fileHolding(content))),
+      { kind: "key", key: expected },
+      name,
+    );
   }
 });
 
@@ -114,7 +118,10 @@ test("a link to a regular file is followed", () => {
   const directory = scratch();
   writeFileSync(path.join(directory, "real"), `${marker}\n`);
   symlinkSync(path.join(directory, "real"), path.join(directory, "link"));
-  assert.equal(revealed(readKeyFile(path.join(directory, "link"))), marker);
+  assert.deepEqual(revealed(readKeyFile(path.join(directory, "link"))), {
+    kind: "key",
+    key: marker,
+  });
 });
 
 test("a missing path and a dangling link are missing", () => {

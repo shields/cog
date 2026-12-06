@@ -45,9 +45,9 @@ import { Secret } from "./secret.ts";
 const key = "k".repeat(43);
 const secret = new Secret(key);
 
-function revealedKey(result: ProxyUrlResult): string {
+function revealedKey(result: ProxyUrlResult): { kind: "key"; key: string } {
   assert.equal(result.kind, "key");
-  return result.key.reveal();
+  return { ...result, key: result.key.reveal() };
 }
 const wrongKey = "j".repeat(43);
 
@@ -90,7 +90,7 @@ test("proxyUrl round-trips through readProxyUrl, with a trailing newline", () =>
   const file = path.join(scratch(), "proxy-url");
   writeFileSync(file, `${proxyUrl(secret, 4242)}\n`, { mode: 0o600 });
   chmodSync(file, 0o600);
-  assert.equal(revealedKey(readProxyUrl(file, 4242)), key);
+  assert.deepEqual(revealedKey(readProxyUrl(file, 4242)), { kind: "key", key });
 });
 
 test("proxyUrl names the production port by default and brackets ::1", () => {
@@ -98,7 +98,7 @@ test("proxyUrl names the production port by default and brackets ::1", () => {
   const file = path.join(scratch(), "proxy-url");
   writeFileSync(file, proxyUrl(secret), { mode: 0o600 });
   chmodSync(file, 0o600);
-  assert.equal(revealedKey(readProxyUrl(file)), key);
+  assert.deepEqual(revealedKey(readProxyUrl(file)), { kind: "key", key });
 });
 
 const base = "k".repeat(43);
@@ -145,7 +145,7 @@ test("readProxyUrl accepts mode 400", () => {
   const file = path.join(scratch(), "proxy-url");
   writeFileSync(file, proxyUrl(secret, 4242));
   chmodSync(file, 0o400);
-  assert.equal(revealedKey(readProxyUrl(file, 4242)), key);
+  assert.deepEqual(revealedKey(readProxyUrl(file, 4242)), { kind: "key", key });
 });
 
 test("readProxyUrl refuses a directory", () => {

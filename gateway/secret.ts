@@ -29,10 +29,6 @@ export class Secret {
     return redacted;
   }
 
-  [Symbol.toPrimitive](): string {
-    return redacted;
-  }
-
   // Throws rather than redacts: a record saved as JSON without reveal()
   // would otherwise overwrite a stored token with the placeholder.
   toJSON(): never {

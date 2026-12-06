@@ -413,13 +413,13 @@ an app has broader permissions. The default public client ID is
 `gh` login reads the repository ID; the device flow requests that
 `repository_id` to scope the app token, and the gateway verifies that token can
 read the intended repository. The token reaches only repositories where the app
-is installed, so a repository whose owner has not installed it cannot be
-granted, and neither can a security advisory's temporary private fork, which
-GitHub closes to every app; GitHub answers `repository_not_found` after the
-code is entered, and cog says which of the two to check. The device code and
-URL are printed on the Mac for you to complete. To replace an expired or revoked
-authorization, run `cog authorize OWNER/REPO` on the Mac; policy grants remain
-in place.
+is installed, so a repository whose owner has not installed it, or whose
+installation leaves it out, cannot be granted, and neither can a security
+advisory's temporary private fork, which GitHub closes to every app; GitHub
+answers `repository_not_found` after the code is entered, and cog names the
+causes to check. The device code and URL are printed on the Mac for you to
+complete. To replace an expired or revoked authorization, run
+`cog authorize OWNER/REPO` on the Mac; policy grants remain in place.
 Revoking the app authorization at GitHub invalidates all its tokens. The gateway
 keeps the rotating refresh tokens on the Mac and never sends them to a VM.
 

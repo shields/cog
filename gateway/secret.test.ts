@@ -48,6 +48,12 @@ test("string conversions, inspection and formatting redact the value", () => {
   assert.equal(inspect(secret), "Secret([redacted])");
 });
 
+test("Buffer.from refuses a Secret instead of encoding the placeholder", () => {
+  const secret = new Secret(value);
+  // @ts-expect-error a Secret must not satisfy WithImplicitCoercion<string>
+  assert.throws(() => Buffer.from(secret), TypeError);
+});
+
 test("JSON serialization throws instead of writing a placeholder", () => {
   const secret = new Secret(value);
   assert.throws(() => JSON.stringify(secret), TypeError);

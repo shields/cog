@@ -270,7 +270,7 @@ export async function handleOutbound(
     requestId = allowed.requestId;
     if (allowed.access === "anonymous") {
       authorize(null, classification.operation);
-    } else if (allowed.token === null) {
+    } else if (!allowed.token?.reveal()) {
       throw new Error("repository authorization is unavailable");
     }
     if (isHealthCheck(classification)) {
