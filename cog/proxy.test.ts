@@ -31,6 +31,7 @@ import tls from "node:tls";
 import { onTestFinished, test } from "bun:test";
 import { Control, controlOptions, locations } from "../gateway/control.ts";
 import { proxyPort, proxyUrl } from "../gateway/proxy.ts";
+import { Secret } from "../gateway/secret.ts";
 import { Gateway } from "../gateway/server.ts";
 import type { Context } from "./commands/context.ts";
 import { proxyCommand } from "./commands/proxy.ts";
@@ -323,7 +324,7 @@ test("enable writes the URL file, registers the Mac and starts the listener, and
   assert.equal(statSync(f.where.proxy).mode & 0o777, 0o600);
   assert.equal(
     readFileSync(f.where.proxy, "utf8"),
-    `${proxyUrl(key, f.port)}\n`,
+    `${proxyUrl(new Secret(key), f.port)}\n`,
   );
   const mac = f.control.state.byName("mac");
   assert.notEqual(mac, null);
@@ -458,9 +459,13 @@ const staleListening = {
   },
   "a file and no registration": (f: Fixture): void => {
     mkdirSync(f.where.secrets, { recursive: true, mode: 0o700 });
-    writeFileSync(f.where.proxy, `${proxyUrl(leftoverKey, f.port)}\n`, {
-      mode: 0o600,
-    });
+    writeFileSync(
+      f.where.proxy,
+      `${proxyUrl(new Secret(leftoverKey), f.port)}\n`,
+      {
+        mode: 0o600,
+      },
+    );
   },
 };
 
@@ -677,9 +682,13 @@ test("enable whose sync fails after the registration removes the file and the re
 
 const leftovers = {
   "a URL file with no instance": async (f: Fixture) => {
-    writeFileSync(f.where.proxy, `${proxyUrl(leftoverKey, f.port)}\n`, {
-      mode: 0o600,
-    });
+    writeFileSync(
+      f.where.proxy,
+      `${proxyUrl(new Secret(leftoverKey), f.port)}\n`,
+      {
+        mode: 0o600,
+      },
+    );
     await f.daemon();
     return "the Mac is not registered";
   },

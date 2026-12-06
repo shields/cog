@@ -72,7 +72,7 @@ import {
   readProxyUrl,
   type ProxyStatus,
 } from "./proxy.ts";
-import { Secret } from "./secret.ts";
+import type { Secret } from "./secret.ts";
 import { macInstance, State } from "./state.ts";
 
 interface RequestBody {
@@ -625,7 +625,7 @@ export class Gateway {
         : readProxyUrl(file, port);
     const mac = this.state.byName(macInstance);
     let reason: string | null = null;
-    let wanted: { key: string; socket: string } | null = null;
+    let wanted: { key: Secret; socket: string } | null = null;
     if (read.kind === "unusable") {
       reason = `the proxy URL file ${read.reason}`;
     } else if (read.kind === "missing") {
@@ -638,7 +638,8 @@ export class Gateway {
     const running = this.proxy;
     if (
       running !== null &&
-      (running.key !== wanted?.key || running.socket !== wanted.socket)
+      (running.key.reveal() !== wanted?.key.reveal() ||
+        running.socket !== wanted.socket)
     ) {
       this.proxy = null;
       await running.close();
@@ -1375,7 +1376,7 @@ export class Gateway {
     if (result.kind === "key") {
       this.fireworksReason = null;
       return {
-        token: new Secret(result.key),
+        token: result.key,
         reason: "fireworks key",
         account: null,
       };

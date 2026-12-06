@@ -16,6 +16,7 @@ import { createHash, timingSafeEqual } from "node:crypto";
 import { statSync } from "node:fs";
 import net from "node:net";
 import { readKeyFile } from "./key-file.ts";
+import { Secret } from "./secret.ts";
 
 // A Lima guest reaches the Mac's 127.0.0.1 through its host address, and
 // nothing there forwards to ::1, so the listener must never move to 127.0.0.1
@@ -35,13 +36,13 @@ const keepAliveDelay = 60_000;
 
 const keyPattern = /^[A-Za-z0-9_-]{43}$/u;
 
-export function proxyUrl(key: string, port = proxyPort): string {
-  return `http://${proxyUser}:${key}@[${proxyAddress}]:${String(port)}`;
+export function proxyUrl(key: Secret, port = proxyPort): string {
+  return `http://${proxyUser}:${key.reveal()}@[${proxyAddress}]:${String(port)}`;
 }
 
 // A reason never holds the file's content or any part of it.
 export type ProxyUrlResult =
-  | { kind: "key"; key: string }
+  | { kind: "key"; key: Secret }
   | { kind: "missing" }
   | { kind: "unusable"; reason: string };
 
@@ -59,10 +60,11 @@ export function readProxyUrl(file: string, port = proxyPort): ProxyUrlResult {
   }
   const prefix = `http://${proxyUser}:`;
   const suffix = `@[${proxyAddress}]:${String(port)}`;
-  const key = result.key.slice(prefix.length, -suffix.length);
+  const url = result.key.reveal();
+  const key = url.slice(prefix.length, -suffix.length);
   if (
-    !result.key.startsWith(prefix) ||
-    !result.key.endsWith(suffix) ||
+    !url.startsWith(prefix) ||
+    !url.endsWith(suffix) ||
     !keyPattern.test(key)
   ) {
     return {
@@ -70,7 +72,7 @@ export function readProxyUrl(file: string, port = proxyPort): ProxyUrlResult {
       reason: "does not hold a proxy URL that this cog wrote",
     };
   }
-  return { kind: "key", key };
+  return { kind: "key", key: new Secret(key) };
 }
 
 export interface ProxyStatus {
@@ -134,7 +136,7 @@ function digest(value: Buffer | string): Buffer {
 // the offered value is and however long it is.
 export function authorized(
   authorization: readonly string[],
-  key: string,
+  key: Secret,
 ): boolean {
   const [value, ...others] = authorization;
   if (value === undefined || others.length > 0) {
@@ -145,7 +147,7 @@ export function authorized(
     offered !== undefined &&
     timingSafeEqual(
       digest(Buffer.from(offered, "base64")),
-      digest(`${proxyUser}:${key}`),
+      digest(`${proxyUser}:${key.reveal()}`),
     )
   );
 }
@@ -173,7 +175,7 @@ export type Decision =
 
 // The credential is judged first, so that a caller without it learns nothing
 // about what the proxy would do with a request.
-export function decide(request: ProxyRequest, key: string): Decision {
+export function decide(request: ProxyRequest, key: Secret): Decision {
   if (!authorized(request.authorization, key)) {
     return {
       kind: "refuse",
@@ -234,7 +236,7 @@ export function refusal(
 const established = "HTTP/1.1 200 Connection Established\r\n\r\n";
 
 export interface ProxyOptions {
-  key: string;
+  key: Secret;
   // The Unix socket of the instance that serves the intercepted host.
   socket: string;
   port?: number;
@@ -277,7 +279,7 @@ function finish(other: net.Socket): void {
 }
 
 export class ConnectProxy {
-  readonly key: string;
+  readonly key: Secret;
   readonly socket: string;
   readonly #options: ProxyOptions;
   readonly #server: net.Server;

@@ -63,12 +63,12 @@ import {
 import { promisify } from "node:util";
 import { gunzipSync, gzipSync } from "node:zlib";
 import { AppAuth } from "./auth.ts";
-import { Secret } from "./secret.ts";
 import { ensureCertificates } from "./cert.ts";
 import { codexPlaceholderCredential } from "./models.ts";
 import { Control } from "./control.ts";
 import { compareCodeUnits } from "./policy.ts";
 import { proxyUrl } from "./proxy.ts";
+import { Secret } from "./secret.ts";
 import { Gateway, sendBody } from "./server.ts";
 import { macInstance, State, type Instance } from "./state.ts";
 
@@ -7623,7 +7623,7 @@ async function startProxied(options: ProxiedOptions = {}) {
   if (options.file !== null) {
     writeProxyFile(
       proxyFile,
-      options.file ?? proxyUrl(macKey, port),
+      options.file ?? proxyUrl(new Secret(macKey), port),
       options.mode,
     );
   }
@@ -8035,7 +8035,7 @@ const proxyCases: {
   },
   {
     name: "a malformed file",
-    options: () => ({ file: proxyUrl(macKey, 1) }),
+    options: () => ({ file: proxyUrl(new Secret(macKey), 1) }),
     state: "unusable",
     reason: "the proxy URL file does not hold a proxy URL that this cog wrote",
   },
@@ -8138,7 +8138,7 @@ test("the periodic refresh starts the listener once the port that was held is fr
 test("a proxy URL file that appears after the start makes the listener start at the next sync", async () => {
   const p = await startProxied({ file: null });
   assert.equal(await connectCode(p.port), "ECONNREFUSED");
-  writeProxyFile(p.proxyFile, proxyUrl(macKey, p.port));
+  writeProxyFile(p.proxyFile, proxyUrl(new Secret(macKey), p.port));
   await syncOk(p);
   assert.deepEqual(await proxyState(p), { state: "listening", reason: null });
   await healthOn(await intercepted(p));
@@ -8173,7 +8173,7 @@ const closers: {
   {
     name: "a changed key",
     act: (p) => {
-      writeProxyFile(p.proxyFile, proxyUrl(otherKey, p.port));
+      writeProxyFile(p.proxyFile, proxyUrl(new Secret(otherKey), p.port));
     },
     reason: null,
   },
@@ -8375,7 +8375,7 @@ test("Control.proxy reads what a running gateway answers", async () => {
     state: "unusable",
     reason: "the proxy URL file is missing",
   });
-  writeProxyFile(p.proxyFile, proxyUrl(macKey, p.port));
+  writeProxyFile(p.proxyFile, proxyUrl(new Secret(macKey), p.port));
   await control.sync();
   assert.deepEqual(await control.proxy(), { state: "listening", reason: null });
 });

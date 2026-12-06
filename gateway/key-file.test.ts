@@ -25,9 +25,14 @@ import * as fs from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { onTestFinished, spyOn, test } from "bun:test";
-import { keyFileLimit, readKeyFile } from "./key-file.ts";
+import { keyFileLimit, readKeyFile, type KeyFileResult } from "./key-file.ts";
 
 const marker = "fw-made-up-one";
+
+function revealed(result: KeyFileResult): string {
+  assert.equal(result.kind, "key");
+  return result.key.reveal();
+}
 
 function scratch(): string {
   const directory = mkdtempSync(path.join(tmpdir(), "cog-key-file-"));
@@ -57,11 +62,7 @@ test("one word of visible ASCII is the key, with whitespace and carriage returns
     ["the limit", `${"k".repeat(keyFileLimit - 1)}\n`, "k".repeat(4095)],
   ];
   for (const [name, content, expected] of cases) {
-    assert.deepEqual(
-      readKeyFile(fileHolding(content)),
-      { kind: "key", key: expected },
-      name,
-    );
+    assert.equal(revealed(readKeyFile(fileHolding(content))), expected, name);
   }
 });
 
@@ -113,10 +114,7 @@ test("a link to a regular file is followed", () => {
   const directory = scratch();
   writeFileSync(path.join(directory, "real"), `${marker}\n`);
   symlinkSync(path.join(directory, "real"), path.join(directory, "link"));
-  assert.deepEqual(readKeyFile(path.join(directory, "link")), {
-    kind: "key",
-    key: marker,
-  });
+  assert.equal(revealed(readKeyFile(path.join(directory, "link"))), marker);
 });
 
 test("a missing path and a dangling link are missing", () => {
@@ -193,4 +191,11 @@ test("a file that cannot be opened is unusable and names only the error code", (
     kind: "unusable",
     reason: "cannot be read (EACCES)",
   });
+});
+
+test("a key is redacted when printed and refuses JSON", () => {
+  const result = readKeyFile(fileHolding(`${marker}\n`));
+  assert.equal(result.kind, "key");
+  assert.ok(!String(result.key).includes(marker));
+  assert.throws(() => JSON.stringify(result), TypeError);
 });
