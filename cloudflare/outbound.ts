@@ -29,12 +29,13 @@ import {
   type Access,
   type Classification,
 } from "../gateway/policy.ts";
+import type { Secret } from "../gateway/secret.ts";
 
 export interface OutboundAuthority {
   allow(
     instanceId: string,
     classification: Classification,
-  ): Promise<{ requestId: string; token: string | null; access: Access }>;
+  ): Promise<{ requestId: string; token: Secret | null; access: Access }>;
   deny(
     instanceId: string,
     classification: Classification | null,
@@ -162,7 +163,7 @@ function initBody(request: Request): ReadableStream<Uint8Array> | null {
 function upstreamRequest(
   request: Request,
   url: URL,
-  token: string | null,
+  token: Secret | null,
   forwardEncoding: boolean,
 ): Request {
   const headers = new Headers();
@@ -180,8 +181,8 @@ function upstreamRequest(
     headers.set(
       "authorization",
       url.hostname === "github.com"
-        ? `Basic ${btoa(`x-access-token:${token}`)}`
-        : `Bearer ${token}`,
+        ? `Basic ${btoa(`x-access-token:${token.reveal()}`)}`
+        : `Bearer ${token.reveal()}`,
     );
   }
   return new Request(url.href, {
@@ -269,7 +270,7 @@ export async function handleOutbound(
     requestId = allowed.requestId;
     if (allowed.access === "anonymous") {
       authorize(null, classification.operation);
-    } else if (!allowed.token) {
+    } else if (allowed.token === null) {
       throw new Error("repository authorization is unavailable");
     }
     if (isHealthCheck(classification)) {

@@ -22,6 +22,7 @@ import {
   type Classification,
   type Grant,
 } from "../gateway/policy.ts";
+import { Secret } from "../gateway/secret.ts";
 
 export interface CloudInstance {
   id: string;
@@ -33,10 +34,40 @@ export interface CloudInstance {
 
 export interface CloudAuthorization {
   repository: string;
+  accessToken: Secret;
+  accessExpiresAt: number;
+  refreshToken: Secret;
+  refreshExpiresAt: number;
+}
+
+// Durable Object storage clones its values and a clone drops a Secret's
+// private field, so a record is stored with plain strings.
+interface StoredAuthorization {
+  repository: string;
   accessToken: string;
   accessExpiresAt: number;
   refreshToken: string;
   refreshExpiresAt: number;
+}
+
+function toStored(record: CloudAuthorization): StoredAuthorization {
+  return {
+    repository: record.repository,
+    accessToken: record.accessToken.reveal(),
+    accessExpiresAt: record.accessExpiresAt,
+    refreshToken: record.refreshToken.reveal(),
+    refreshExpiresAt: record.refreshExpiresAt,
+  };
+}
+
+function fromStored(record: StoredAuthorization): CloudAuthorization {
+  return {
+    repository: record.repository,
+    accessToken: new Secret(record.accessToken),
+    accessExpiresAt: record.accessExpiresAt,
+    refreshToken: new Secret(record.refreshToken),
+    refreshExpiresAt: record.refreshExpiresAt,
+  };
 }
 
 export interface CloudAccessLog {
@@ -65,7 +96,12 @@ export interface CloudPolicyEvent {
 }
 
 export type AllowResult =
-  | { allowed: true; requestId: string; token: string | null; access: Access }
+  | {
+      allowed: true;
+      requestId: string;
+      token: Secret | null;
+      access: Access;
+    }
   | { allowed: false; reason: string };
 
 export type Fetch = (
@@ -100,9 +136,9 @@ function validAuthorization(input: unknown): CloudAuthorization {
   }
   return {
     repository: normalizeRepository(record.repository),
-    accessToken: record.accessToken,
+    accessToken: new Secret(record.accessToken),
     accessExpiresAt: record.accessExpiresAt,
-    refreshToken: record.refreshToken,
+    refreshToken: new Secret(record.refreshToken),
     refreshExpiresAt: record.refreshExpiresAt,
   };
 }
@@ -116,7 +152,7 @@ function eventKey(instanceId: string, revision: number): string {
 }
 
 export class CloudAuthority {
-  private readonly refreshing = new Map<string, Promise<string>>();
+  private readonly refreshing = new Map<string, Promise<Secret>>();
   private readonly storage: DurableObjectStorage;
   private readonly clientId: string;
   private readonly request: Fetch;
@@ -258,7 +294,7 @@ export class CloudAuthority {
       {
         headers: {
           accept: "application/vnd.github+json",
-          authorization: `Bearer ${validated.accessToken}`,
+          authorization: `Bearer ${validated.accessToken.reveal()}`,
           "user-agent": "cog",
         },
         redirect: "manual",
@@ -270,10 +306,10 @@ export class CloudAuthority {
       );
     }
     await response.body?.cancel();
-    await this.storage.put(`auth:${validated.repository}`, validated);
+    await this.storage.put(`auth:${validated.repository}`, toStored(validated));
   }
 
-  private async token(repository: string): Promise<string> {
+  private async token(repository: string): Promise<Secret> {
     const key = normalizeRepository(repository);
     const pending = this.refreshing.get(key);
     if (pending) {
@@ -288,13 +324,14 @@ export class CloudAuthority {
     }
   }
 
-  private async refreshToken(repository: string): Promise<string> {
-    const record = await this.storage.get<CloudAuthorization>(
+  private async refreshToken(repository: string): Promise<Secret> {
+    const stored = await this.storage.get<StoredAuthorization>(
       `auth:${repository}`,
     );
-    if (!record) {
+    if (!stored) {
       throw new Error(`GitHub authorization for ${repository} is missing`);
     }
+    const record = fromStored(stored);
     const now = Math.floor(Date.now() / 1000);
     if (record.accessExpiresAt - now >= 600) {
       return record.accessToken;
@@ -314,7 +351,7 @@ export class CloudAuthority {
         body: new URLSearchParams({
           client_id: this.clientId,
           grant_type: "refresh_token",
-          refresh_token: record.refreshToken,
+          refresh_token: record.refreshToken.reveal(),
         }),
         redirect: "manual",
       },
@@ -337,22 +374,22 @@ export class CloudAuthority {
     }
     const renewed: CloudAuthorization = {
       repository,
-      accessToken: payload.access_token,
+      accessToken: new Secret(payload.access_token),
       accessExpiresAt: now + Number(payload.expires_in),
-      refreshToken: payload.refresh_token,
+      refreshToken: new Secret(payload.refresh_token),
       refreshExpiresAt: now + Number(payload.refresh_token_expires_in),
     };
     return this.storage.transaction(async (transaction) => {
-      const current = await transaction.get<CloudAuthorization>(
+      const current = await transaction.get<StoredAuthorization>(
         `auth:${repository}`,
       );
-      if (current?.refreshToken !== record.refreshToken) {
+      if (current?.refreshToken !== record.refreshToken.reveal()) {
         if (!current) {
           throw new Error("GitHub authorization disappeared during refresh");
         }
-        return current.accessToken;
+        return new Secret(current.accessToken);
       }
-      await transaction.put(`auth:${repository}`, renewed);
+      await transaction.put(`auth:${repository}`, toStored(renewed));
       return renewed.accessToken;
     });
   }

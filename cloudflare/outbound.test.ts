@@ -16,6 +16,7 @@ import assert from "node:assert/strict";
 import { afterEach, beforeEach, mock, spyOn, test } from "bun:test";
 import { gzipSync } from "node:zlib";
 import { authorize, type Classification } from "../gateway/policy.ts";
+import { Secret } from "../gateway/secret.ts";
 import { handleOutbound, type OutboundAuthority } from "./outbound.ts";
 
 const NativeRequest = Request;
@@ -78,7 +79,8 @@ function authority(events: string[]): OutboundAuthority {
       );
       return Promise.resolve({
         requestId: "request-1",
-        token: access === "authenticated" ? "upstream-secret" : null,
+        token:
+          access === "authenticated" ? new Secret("upstream-secret") : null,
         access,
       });
     },

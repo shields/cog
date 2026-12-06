@@ -15,11 +15,7 @@
 import assert from "node:assert/strict";
 import { test } from "bun:test";
 import { compareCodeUnits } from "../gateway/policy.ts";
-import {
-  CloudAuthority,
-  type CloudAuthorization,
-  type Fetch,
-} from "./authority.ts";
+import { CloudAuthority, type Fetch } from "./authority.ts";
 
 const now = Math.floor(Date.now() / 1000);
 
@@ -96,7 +92,7 @@ function authority(
   );
 }
 
-function authorization(): CloudAuthorization {
+function authorization() {
   return {
     repository: "shields/dotfiles",
     accessToken: "access-token",
@@ -124,7 +120,7 @@ test("live grants and revocations use immutable VM IDs", async () => {
   });
   assert.equal(read.allowed, true);
   assert.ok(read.allowed);
-  assert.equal(read.token, "access-token");
+  assert.equal(read.token?.reveal(), "access-token");
   await state.finish(read.requestId, 200, 12, "completed");
   assert.equal((await state.logs(instance.id))[0]?.upstreamStatus, 200);
 
@@ -152,7 +148,8 @@ test("live grants and revocations use immutable VM IDs", async () => {
 
 test("refresh is shared across concurrent calls and never appears in logs", async () => {
   let refreshes = 0;
-  const request = ((input: RequestInfo | URL) => {
+  const bodies: string[] = [];
+  const request = ((input: RequestInfo | URL, init?: RequestInit) => {
     const url =
       typeof input === "string"
         ? input
@@ -161,6 +158,9 @@ test("refresh is shared across concurrent calls and never appears in logs", asyn
           : input.url;
     if (url.includes("/login/oauth/access_token")) {
       refreshes += 1;
+      bodies.push(
+        init?.body instanceof URLSearchParams ? init.body.toString() : "",
+      );
       return Promise.resolve(
         Response.json({
           access_token: "new-access-token",
@@ -194,11 +194,16 @@ test("refresh is shared across concurrent calls and never appears in logs", asyn
     state.allow(instance.id, classification),
   ]);
   assert.equal(refreshes, 1);
+  assert.match(bodies[0] ?? "", /refresh_token=refresh-token/);
   assert.deepEqual(
-    results.map((result) => result.allowed && result.token),
+    results.map((result) => result.allowed && result.token?.reveal()),
     ["new-access-token", "new-access-token"],
   );
   assert.doesNotMatch(JSON.stringify(await state.logs(instance.id)), /token/);
+  const stored = await state.allow(instance.id, classification);
+  assert.equal(refreshes, 1);
+  assert.ok(stored.allowed);
+  assert.equal(stored.token?.reveal(), "new-access-token");
 });
 
 test("ungranted repository reads are anonymous, audited, and revoked with the VM", async () => {
@@ -304,7 +309,7 @@ test("identity reads use the first granted repository in code-unit order", async
     refs: [],
   });
   assert.ok(identity.allowed);
-  assert.equal(identity.token, "access-owner/a-b");
+  assert.equal(identity.token?.reveal(), "access-owner/a-b");
   assert.equal((await state.logs(instance.id))[0]?.repository, "owner/a-b");
 });
 

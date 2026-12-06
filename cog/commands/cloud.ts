@@ -22,6 +22,7 @@ import {
 } from "../../gateway/policy.ts";
 import type { Config } from "../config.ts";
 import { CogError } from "../errors.ts";
+import { Secret } from "../../gateway/secret.ts";
 import { writeSecretFile } from "../secrets.ts";
 
 const usage = "usage: cog cloud";
@@ -99,11 +100,10 @@ function connect(urlFile: string, tokenFile: string) {
   const endpoint = origin(
     readConfigFile(urlFile, "cannot read cloudflare-url; run cog cloud config"),
   );
-  const token = readConfigFile(
-    tokenFile,
-    "cannot read Cloudflare admin token file",
+  const token = new Secret(
+    readConfigFile(tokenFile, "cannot read Cloudflare admin token file"),
   );
-  if (!/^[0-9a-f]{64}$/.test(token)) {
+  if (!/^[0-9a-f]{64}$/.test(token.reveal())) {
     throw new CogError("Cloudflare admin token file is invalid");
   }
   return async (
@@ -116,7 +116,7 @@ function connect(urlFile: string, tokenFile: string) {
       response = await cloudFetch(`${endpoint}${route}`, {
         method,
         headers: {
-          authorization: `Bearer ${token}`,
+          authorization: `Bearer ${token.reveal()}`,
           ...(body === undefined ? {} : { "content-type": "application/json" }),
         },
         ...(body === undefined ? {} : { body: JSON.stringify(body) }),
@@ -142,7 +142,7 @@ function connect(urlFile: string, tokenFile: string) {
     } catch {
       throw new CogError("Cloudflare returned invalid JSON");
     }
-    if (JSON.stringify(reply).includes(token)) {
+    if (JSON.stringify(reply).includes(token.reveal())) {
       throw new CogError("Cloudflare returned the admin token");
     }
     return reply;
