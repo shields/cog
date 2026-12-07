@@ -19,7 +19,6 @@ import {
   lstatSync,
   mkdtempSync,
   readdirSync,
-  readFileSync,
   realpathSync,
   renameSync,
   rmSync,
@@ -49,17 +48,6 @@ type BaseContext = LifecycleContext<
   | "stop"
   | "unprotect"
 >;
-
-const markerReaders = [
-  [".zshrc", "/etc/cog-throwaway"],
-  [".zshrc", "/etc/cog-gateway"],
-  [".zshenv", "/etc/cog-gateway"],
-  [".zsh.d/wt.zsh", "/etc/cog-gateway"],
-  [".codex/hooks/git_guard.py", "/etc/cog-gateway"],
-  ["tools/configure_codex.py", "/etc/cog-throwaway"],
-  ["provision.sh", "/etc/cog-gateway"],
-  [".claude/statusline.sh", "/etc/cog-gateway"],
-] as const;
 
 function parseArgs(
   args: readonly string[],
@@ -158,24 +146,6 @@ async function findDotfiles(
     return { dotfiles, commit };
   } catch {
     throw new CogError(`${dotfiles} has no commits`);
-  }
-}
-
-function hasMarker(file: string, marker: string): boolean {
-  try {
-    return lstatSync(file).isFile() && readFileSync(file).includes(marker);
-  } catch {
-    return false;
-  }
-}
-
-function checkMarkerReaders(tree: string): void {
-  for (const [file, marker] of markerReaders) {
-    if (!hasMarker(path.join(tree, file), marker)) {
-      throw new CogError(
-        `${file} in the dotfiles checkout does not name ${marker}, which cog writes; a checkout from before the split or the rename of the gateway marker reads other markers, so update it`,
-      );
-    }
   }
 }
 
@@ -355,7 +325,6 @@ export async function baseVM(
     await run([embedded.stageTree, "--source", dotfiles, tree], {
       label: "stage_tree.sh",
     });
-    checkMarkerReaders(tree);
     treeModes(tree);
     checkGuestScripts(embedded.guest);
     await scan(

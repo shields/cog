@@ -47,14 +47,9 @@ async function fixture() {
     writeFileSync(filename, value, { mode });
     chmodSync(filename, mode);
   };
-  write(".zshrc", "/etc/cog-throwaway\n/etc/cog-gateway\n");
-  write(".zshenv", "/etc/cog-gateway\n");
-  write(".zsh.d/wt.zsh", "/etc/cog-gateway\n");
-  write(".codex/hooks/git_guard.py", "/etc/cog-gateway\n");
   write(".claude/settings.json", "{}\n");
-  write("tools/configure_codex.py", "/etc/cog-throwaway\n");
-  write("provision.sh", "#!/bin/sh\n# /etc/cog-gateway\n", 0o755);
-  write(".claude/statusline.sh", "#!/bin/bash\n# /etc/cog-gateway\n", 0o755);
+  write("tools/configure_codex.py", "");
+  write("provision.sh", "#!/bin/sh\n", 0o755);
   await run([
     "git",
     "-C",
@@ -146,7 +141,8 @@ async function fixture() {
             0o755,
           );
           assert.equal(
-            statSync(path.join(directory, ".zshrc")).mode & 0o777,
+            statSync(path.join(directory, "tools/configure_codex.py")).mode &
+              0o777,
             0o644,
           );
           assert.equal(
@@ -371,30 +367,8 @@ test("base fails before Lima if an embedded guest file contains a secret", async
   assert.equal(existsSync(directory), false);
 });
 
-test("base refuses a dotfiles checkout whose files read the earlier marker path", async () => {
-  const { calls, context, materialize, write } = await fixture();
-  const earlier = `/etc/cog-${["github", "gateway"].join("-")}`;
-  for (const file of [".zshrc", ".zshenv", ".zsh.d/wt.zsh", "provision.sh"]) {
-    const mode = file === "provision.sh" ? 0o755 : 0o644;
-    write(file, `/etc/cog-throwaway\n${earlier}\n`, mode);
-    await assert.rejects(
-      baseVM([], context, materialize),
-      new RegExp(
-        `${file.replaceAll(".", "\\.")} in the dotfiles checkout does not name /etc/cog-gateway`,
-      ),
-    );
-    write(file, "/etc/cog-throwaway\n/etc/cog-gateway\n", mode);
-  }
-  assert.deepEqual(calls, []);
-});
-
-test("base rejects both a stale staged reader and an origin with a trailing control", async () => {
-  const { calls, context, materialize, source, write } = await fixture();
-  write(".zshenv", "no marker\n");
-  await assert.rejects(
-    baseVM([], context, materialize),
-    /\.zshenv in the dotfiles checkout does not name/,
-  );
+test("base rejects an origin with a trailing control", async () => {
+  const { calls, context, materialize, source } = await fixture();
   await run([
     "git",
     "-C",
