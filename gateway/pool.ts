@@ -170,6 +170,7 @@ export function loadPool(directory: string): PoolLoad {
 // Short of 1 so that a VM moves on before the limit rejects its requests.
 const spentAt = 0.98;
 const hour = 3_600_000;
+const week = 7 * 86_400_000;
 const eightDays = 8 * 86_400_000;
 const weeklyBucket = /^7d(?:_|$)/u;
 const unifiedBucket = /^anthropic-ratelimit-unified-([a-z0-9_]+)-utilization$/u;
@@ -183,7 +184,8 @@ interface Bucket {
   utilization: number;
   expires: number;
   estimated: boolean;
-  // When the request behind the reading was sent; 0 for a restored one.
+  // When the request behind the reading was sent; 0 for a restored one, and
+  // for a window that follows an ended one, when that window began.
   sentAt: number;
 }
 
@@ -239,7 +241,31 @@ function fingerprint(token: Secret): string {
     .digest("hex");
 }
 
+// Anthropic's weekly windows run on a fixed cycle, so a weekly window whose
+// provider-given reset has passed is followed by another of the same length,
+// which no request through the gateway has used yet.
+function rollWeekly(buckets: Map<string, Bucket>, now: number): void {
+  for (const [bucket, reading] of buckets) {
+    if (
+      reading.expires <= now &&
+      !reading.estimated &&
+      weeklyBucket.test(bucket)
+    ) {
+      const expires =
+        reading.expires +
+        (Math.floor((now - reading.expires) / week) + 1) * week;
+      buckets.set(bucket, {
+        utilization: 0,
+        expires,
+        estimated: false,
+        sentAt: expires - week,
+      });
+    }
+  }
+}
+
 function unexpired(state: Runtime, now: number): AccountSnapshot["buckets"] {
+  rollWeekly(state.buckets, now);
   return [...state.buckets]
     .filter(([, bucket]) => bucket.expires > now)
     .map(([bucket, { utilization, expires, estimated }]) => ({
@@ -288,16 +314,21 @@ function restore(saved: SavedAccount, now: number): Runtime | null {
     ) {
       return null;
     }
-    if (believable(expires, now)) {
-      // A reading saved without the flag may have a stand-in expiry.
-      buckets.set(bucket, {
-        utilization,
-        expires,
-        estimated: estimated ?? true,
-        sentAt: 0,
-      });
+    // A reading saved without the flag may have a stand-in expiry.
+    const reading = {
+      utilization,
+      expires,
+      estimated: estimated ?? true,
+      sentAt: 0,
+    };
+    if (
+      believable(expires, now) ||
+      (expires <= now && !reading.estimated && weeklyBucket.test(bucket))
+    ) {
+      buckets.set(bucket, reading);
     }
   }
+  rollWeekly(buckets, now);
   return {
     heldAt: 0,
     heldUntil: believable(saved.heldUntil, now) ? saved.heldUntil : 0,
@@ -385,7 +416,9 @@ export class AccountPool {
   // whose capacity is lost if unused by then.
   private resets(name: string, now: number): number | null {
     let latest: number | null = null;
-    for (const [bucket, { estimated, expires }] of this.state(name).buckets) {
+    const { buckets } = this.state(name);
+    rollWeekly(buckets, now);
+    for (const [bucket, { estimated, expires }] of buckets) {
       if (weeklyBucket.test(bucket) && !estimated && expires > now) {
         latest = Math.max(latest ?? 0, expires);
       }
@@ -459,6 +492,7 @@ export class AccountPool {
     if (status === 403) {
       return;
     }
+    rollWeekly(state.buckets, now);
     for (let index = 0; index + 1 < headers.length; index += 2) {
       const bucket = unifiedBucket.exec(
         headers[index]?.toLowerCase() ?? "",
