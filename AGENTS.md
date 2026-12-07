@@ -181,6 +181,15 @@
   the latest reading replaces the last, so a reading that falls or a reset that
   moves takes effect at once. The time a reading's request was sent is not
   saved, so after a restart any new reading replaces a restored one.
+  Anthropic's weekly windows run on a fixed cycle, so a weekly reading whose
+  provider-given reset has passed becomes, when the pool next reads or saves
+  it (`rollWeekly`), one of utilization 0 that expires a whole number of weeks
+  after that reset, the first such time still ahead, with `estimated` false;
+  an ended five-hour reading or stand-in is dropped. The status line then
+  shows such an account as unused with the next reset's countdown, and
+  `choose` orders it by that reset. The rolled window's `sentAt` is when it
+  began, so a reading of a request sent before then, which belongs to the window
+  that ended, is dropped within it as for any older reading.
   `Control.pool` takes an account without `holdEstimated` for one from an older
   gateway, and a bucket whose `estimated` is not a boolean for invalid. Other
   methods and a query string go upstream as for the health path. The Fireworks
@@ -268,14 +277,16 @@
   holds is in use all the same: after a failed read an account that the pool in
   memory lacks starts with no saved state, and the table is left for the next
   load that succeeds. A sync that fails twice reports both failures. A restored
-  time that has passed or lies more than eight days ahead is dropped, and a row
-  that `restore` cannot read (a hold that no safe integer holds, say) is ignored
-  with one stderr line. After each pooled response `Gateway.savePoolAccount`
-  writes that account's row from the pool in use (the last usable one while the
-  pool is unusable), which after a reload may not be the pool that the request
-  was sent under. A failed save writes one stderr line per change of its message
-  and the response goes on, since the caller is a listener that nothing catches
-  a throw from. `heldAt` is not saved, since no request outlives the process.
+  time that lies more than eight days ahead is dropped, and so is one that has
+  passed, but for a weekly reading with `estimated` false, which is rolled
+  forward as above; a row that `restore` cannot read (a hold that no safe
+  integer holds, say) is ignored with one stderr line. After each pooled
+  response `Gateway.savePoolAccount` writes that account's row from the pool in
+  use (the last usable one while the pool is unusable), which after a reload may
+  not be the pool that the request was sent under. A failed save writes one
+  stderr line per change of its message and the response goes on, since the
+  caller is a listener that nothing catches a throw from. `heldAt` is not
+  saved, since no request outlives the process.
   Each VM has its own upstream keep-alive agent for each scheme in use (both
   model hosts share the https one, since Node keys connections by host and port)
   and none is shared between VMs. An agent closes a socket that has been idle

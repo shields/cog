@@ -521,8 +521,10 @@ utilization and the time that reading lasts until (UTC, the window's reset when
 the provider gave one, and otherwise an hour after the reading). Within one
 window the gateway keeps the reading of the request sent last, since responses
 to concurrent requests arrive out of order, and it drops a reading of a window
-that has ended. A time that the gateway chose itself has `~` before it. It fails
-with the reason when the pool is configured but unusable.
+that has ended, but that a weekly window follows with the next one in its cycle,
+shown at 0% until a response reads it. A time that the gateway chose itself has
+`~` before it. It fails with the reason when the pool is configured but
+unusable.
 
 The gateway keys an account's hold and rate-limit readings by name, so a renamed
 account starts with none, and the audit rows of earlier requests keep the old
@@ -1332,8 +1334,12 @@ one object, with every time in milliseconds since the epoch:
   window's reset; for a reading with no usable one, the reset an earlier
   reading gave while it is still ahead, or else an hour after the reading) and
   `estimated` (true when `expires` is that hour, so no window is known to begin
-  then). `cog account status` writes `~` before each time that is an estimate:
-  `held until ~...Z` and `until ~...Z`.
+  then). Anthropic's weekly windows run on a fixed cycle, so once a weekly
+  bucket's reset passes, the gateway reports the next window in the cycle as
+  unused (`utilization` 0, `expires` the next reset in that cycle, `estimated`
+  false) until a response gives a reading of it. `cog account status` writes
+  `~` before each time that is an estimate: `held until ~...Z` and
+  `until ~...Z`.
 
 No token, path or error text appears, but any program in a VM can read every
 account's name and how full it is. A request that a program in a VM sends can

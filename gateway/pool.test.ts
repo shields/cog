@@ -426,6 +426,7 @@ const start = 1_800_000_000_000;
 const second = 1000;
 const hour = 3_600_000;
 const day = 86_400_000;
+const week = 7 * day;
 
 function tokenOf(name: string): string {
   return `sk-ant-oat01-${name}-${marker}`;
@@ -1144,6 +1145,133 @@ test("a reading whose reset has passed starts no stand-in once the window has en
       name,
     );
   }
+});
+
+test("an ended weekly window is followed by the next one in its cycle, unused, and an ended five-hour window or stand-in by none", () => {
+  const first = order("vm-7", trio)[0] ?? "";
+  const reset = start + hour;
+  for (const [name, at, next] of [
+    ["at the reset", reset, reset + week],
+    ["just after it", reset + second, reset + week],
+    ["at the end of the next window", reset + week, reset + 2 * week],
+    ["weeks later", reset + 3 * week + second, reset + 4 * week],
+  ] as const) {
+    const pool = trioPool();
+    pool.observe(
+      first,
+      200,
+      [
+        ...utilization("1", epoch(reset), "7d"),
+        ...utilization("0.4", epoch(reset), "7d_oi"),
+        ...utilization("0.5", epoch(reset)),
+        ...utilization("0.3", undefined, "7d_x"),
+      ],
+      start,
+    );
+    assert.deepEqual(
+      firstBuckets(pool, first, at),
+      [
+        { bucket: "7d", utilization: 0, expires: next, estimated: false },
+        { bucket: "7d_oi", utilization: 0, expires: next, estimated: false },
+      ],
+      name,
+    );
+  }
+});
+
+test("an account whose weekly window ended goes by the next reset in its cycle, not last", () => {
+  const [a, b, c] = order("vm-7", trio);
+  assert.ok(a && b && c);
+  const pool = trioPool();
+  pool.observe(a, 200, utilization("1", epoch(start + hour), "7d"), start);
+  pool.observe(b, 200, utilization("0.5", epoch(start + day), "7d"), start);
+  pool.observe(
+    c,
+    200,
+    utilization("0.5", epoch(start + week + 2 * hour), "7d"),
+    start,
+  );
+  assert.equal(pool.choose("vm-7", start).name, b);
+  pool.observe(b, 200, utilization("1", epoch(start + day), "7d"), start);
+  assert.equal(pool.choose("vm-7", start).name, c);
+  assert.equal(pool.choose("vm-7", start + hour).name, a);
+});
+
+test("readings of the window that follows an ended weekly one fill it", () => {
+  const first = order("vm-7", trio)[0] ?? "";
+  const reset = start + hour;
+  const pool = trioPool();
+  pool.observe(first, 200, utilization("1", epoch(reset), "7d"), start);
+  pool.observe(first, 200, utilization("1.1", epoch(reset), "7d"), reset);
+  assert.deepEqual(firstBuckets(pool, first, reset), [
+    { bucket: "7d", utilization: 0, expires: reset + week, estimated: false },
+  ]);
+  pool.observe(first, 200, utilization("0.01", undefined, "7d"), reset);
+  assert.deepEqual(firstBuckets(pool, first, reset), [
+    {
+      bucket: "7d",
+      utilization: 0.01,
+      expires: reset + week,
+      estimated: false,
+    },
+  ]);
+  pool.observe(
+    first,
+    200,
+    utilization("0.02", epoch(reset + week), "7d"),
+    reset + second,
+  );
+  assert.deepEqual(firstBuckets(pool, first, reset + second), [
+    {
+      bucket: "7d",
+      utilization: 0.02,
+      expires: reset + week,
+      estimated: false,
+    },
+  ]);
+});
+
+test("a reading that follows an ended weekly window with no snapshot between keeps the cycle", () => {
+  const first = order("vm-7", trio)[0] ?? "";
+  const reset = start + hour;
+  const pool = trioPool();
+  pool.observe(first, 200, utilization("1", epoch(reset), "7d"), start);
+  pool.observe(
+    first,
+    200,
+    utilization("0.01", undefined, "7d"),
+    reset + second,
+  );
+  assert.deepEqual(firstBuckets(pool, first, reset + second), [
+    {
+      bucket: "7d",
+      utilization: 0.01,
+      expires: reset + week,
+      estimated: false,
+    },
+  ]);
+});
+
+test("a reading of a request sent before an ended weekly window's reset does not fill the window that follows", () => {
+  const first = order("vm-7", trio)[0] ?? "";
+  const reset = start + hour;
+  const pool = trioPool();
+  pool.observe(first, 200, utilization("0.5", epoch(reset), "7d"), start);
+  pool.observe(
+    first,
+    200,
+    utilization("1", undefined, "7d"),
+    reset + second,
+    reset - second,
+  );
+  assert.deepEqual(firstBuckets(pool, first, reset + second), [
+    { bucket: "7d", utilization: 0, expires: reset + week, estimated: false },
+  ]);
+  pool.observe(first, 200, utilization("0.3", undefined, "7d"), reset + second);
+  assert.equal(
+    firstBuckets(pool, first, reset + second)?.[0]?.utilization,
+    0.3,
+  );
 });
 
 test("a reading with a reset replaces a stand-in, even when the reset is sooner", () => {
@@ -2094,7 +2222,7 @@ function restoredFrom(row: SavedAccount, now: number): AccountPool {
   return new AccountPool(makeAccounts("alpha"), null, { accounts: [row], now });
 }
 
-test("a saved time that has passed, or that lies more than eight days ahead, is dropped", () => {
+test("a saved hold or five-hour reading that has passed, or a time that lies more than eight days ahead, is dropped", () => {
   const lines = captureStderr();
   const reading = (expires: number): string =>
     JSON.stringify([
@@ -2135,6 +2263,46 @@ test("a saved time that has passed, or that lies more than eight days ahead, is 
       String(at - start),
     );
   }
+  assert.deepEqual(lines, []);
+});
+
+test("a weekly window that ends is saved as the next one in its cycle, and one that ended while the gateway was down is restored as that", () => {
+  const lines = captureStderr();
+  const pool = new AccountPool(makeAccounts("alpha"), null);
+  pool.observe("alpha", 200, utilization("1", epoch(start), "7d"), start - day);
+  assert.deepEqual(JSON.parse(pool.saved(start)[0]?.buckets ?? ""), [
+    {
+      bucket: "7d",
+      utilization: 0,
+      expires: start + week,
+      estimated: false,
+    },
+  ]);
+
+  const ended = start - 3 * day;
+  const restored = restoredFrom(
+    savedRow({
+      buckets: JSON.stringify([
+        { bucket: "7d", utilization: 1, expires: ended, estimated: false },
+        { bucket: "7d_oi", utilization: 0.4, expires: ended, estimated: false },
+        { bucket: "7d_x", utilization: 0.4, expires: ended },
+        { bucket: "7d_y", utilization: 0.4, expires: ended, estimated: true },
+        { bucket: "5h", utilization: 0.5, expires: ended, estimated: false },
+      ]),
+    }),
+    start,
+  );
+  const next = ended + week;
+  assert.deepEqual(restored.snapshot(start)[0]?.buckets, [
+    { bucket: "7d", utilization: 0, expires: next, estimated: false },
+    { bucket: "7d_oi", utilization: 0, expires: next, estimated: false },
+  ]);
+  // Asked at a time before the reset, so that only the restoring can have
+  // rolled the window.
+  assert.deepEqual(
+    restored.snapshot(0)[0]?.buckets.map(({ expires }) => expires),
+    [next, next],
+  );
   assert.deepEqual(lines, []);
 });
 
