@@ -171,11 +171,8 @@ spelled `cog ls`, is `limactl list`. `ssh lima-NAME` also works, through
 directory. Options must come before the first module. The directory must be the
 top level of a git checkout with an executable `provision.sh`,
 `.claude/settings.json` and
-`tools/configure_codex.py`, and with a commit. It also fails, before any VM is
-created or deleted, when the staged copy of a marker reader
-listed under "The contract with dotfiles" does not name the markers that cog
-writes, which is what a checkout from before the split looks like. It prints
-the checkout and commit it uses.
+`tools/configure_codex.py`, and with a commit. It prints the checkout and
+commit it uses.
 
 The build copies the checkout's files, including those that are not committed,
 with `tools/stage_tree.sh --source DIR`, which makes a new repository with an
@@ -473,8 +470,9 @@ A base built by an older cog lacks `setup-model-gateway`. Run `cog base` again
 before `cog new`; `new` fails and deletes the VM when the script is missing or
 the probe fails. VMs that exist already keep the token they have and are not
 affected. A base built before the gateway marker became `/etc/cog-gateway` also
-needs `cog base` again: its dotfiles read the earlier marker name, so a VM from
-it gets the new marker and its shell and hooks do not see it.
+needs `cog base` again, from a dotfiles checkout that has caught up (cog does
+not check): its dotfiles read the earlier marker name, so a VM from it gets the
+new marker and its shell and hooks do not see it.
 
 At the end of setup, when Claude, Fireworks or Codex is wired, `cog new` runs
 the guest user's interactive zsh and checks that it exports
@@ -1260,14 +1258,13 @@ cog needs from a dotfiles checkout:
 
 dotfiles reads two marker files that cog writes in the guest:
 `/etc/cog-throwaway`, whose presence makes the machine a throwaway VM, and
-`/etc/cog-gateway`, one line holding the VM's UUID, or `cloudflare`. The
-readers are `.zshrc`, `.zshenv`, `.zsh.d/wt.zsh`, `.codex/hooks/git_guard.py`,
-`tools/configure_codex.py`, `provision.sh` and `.claude/statusline.sh`. Where the second file holds a
-UUID, dotfiles' `wt` names a new worktree's branch `cog/UUID/worktree-NAME`,
-since the gateway accepts pushes only to `cog/UUID/*`. `cog base` and
-`cloudflare/context.sh` refuse a checkout whose readers do not name the markers.
-The dotfiles README states the same contract, and `tests/test_cog_contract.py`
-there checks it from its side.
+`/etc/cog-gateway`, one line holding the VM's UUID, or `cloudflare`. Which of
+its files read them is up to dotfiles, and cog does not check. Where the second
+file holds a UUID, dotfiles' `wt` names a new worktree's branch
+`cog/UUID/worktree-NAME`, since the gateway accepts pushes only to
+`cog/UUID/*`. The dotfiles README states the same contract and lists the files
+that read the markers, and `tests/test_cog_contract.py` there checks it from
+its side.
 
 Model access in a Lima guest also relies on dotfiles. Where
 `/etc/cog-gateway` exists, `.zshenv` exports `SSL_CERT_FILE`,

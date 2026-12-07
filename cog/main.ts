@@ -67,9 +67,8 @@ function usage(config: Config, env: Env): string {
 
 DIR defaults to ${defaultDotfiles} and is never taken from the current
 directory. It must be the top level of a git checkout with provision.sh,
-.claude/settings.json and tools/configure_codex.py, and its shell, Codex and git
-hooks must read the markers that cog writes. MODULE is a Brewfile module for
-provision.sh (dev by default).
+.claude/settings.json and tools/configure_codex.py. MODULE is a Brewfile module
+for provision.sh (dev by default).
 COG_CPUS and COG_MEMORY (in GiB) override the size in lima/dev.yaml, and
 COG_BASE replaces the name ${base}. For Lima, COG_GITHUB_CLIENT_ID,
 COG_GITHUB_WEB_URL and COG_GITHUB_API_URL configure GitHub App authorization.

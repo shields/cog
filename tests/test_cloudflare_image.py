@@ -40,14 +40,10 @@ GLOBAL_CONFIG = """\
     auto = 0
 """
 
-MARKER_READERS = {
-    ".zshrc": "/etc/cog-throwaway /etc/cog-gateway\n",
-    ".zshenv": "/etc/cog-gateway\n",
-    ".zsh.d/wt.zsh": "/etc/cog-gateway\n",
-    ".codex/hooks/git_guard.py": "/etc/cog-gateway\n",
-    "tools/configure_codex.py": "/etc/cog-throwaway\n",
-    "provision.sh": "#!/bin/sh\n# /etc/cog-gateway\n",
-    ".claude/statusline.sh": "#!/bin/bash\n# /etc/cog-gateway\n",
+DOTFILES_CHECKOUT = {
+    "provision.sh": "#!/bin/sh\n",
+    ".claude/settings.json": "{}\n",
+    "tools/configure_codex.py": "",
 }
 
 BUNX_STUB = """\
@@ -209,7 +205,7 @@ def world(tmp_path: Path) -> World:
 
     dotfiles = base / "dotfiles"
     dotfiles.mkdir()
-    for name, text in {**MARKER_READERS, ".claude/settings.json": "{}\n"}.items():
+    for name, text in DOTFILES_CHECKOUT.items():
         target = dotfiles / name
         target.parent.mkdir(parents=True, exist_ok=True)
         _ = target.write_text(text)
@@ -333,32 +329,6 @@ def test_the_current_directory_never_chooses_the_dotfiles_checkout(
     assert result.returncode != 0
     assert "does not exist; pass --dotfiles DIR" in result.stderr
     assert not (world.base / "ctx").exists()
-
-
-def test_a_checkout_from_before_the_split_is_refused(world: World) -> None:
-    _ = (world.dotfiles / ".zshenv").write_text("/etc/dotfiles-github-gateway\n")
-    world.commit(world.dotfiles)
-    dest = world.base / "ctx"
-    result = world.context(dest)
-    assert result.returncode != 0
-    assert ".zshenv in the dotfiles checkout does not name" in result.stderr
-    assert not dest.exists()
-
-
-def test_a_checkout_that_reads_the_earlier_marker_path_is_refused(
-    world: World,
-) -> None:
-    earlier = "/etc/cog-" + "github-gateway"
-    _ = (world.dotfiles / ".zshenv").write_text(f"{earlier}\n")
-    world.commit(world.dotfiles)
-    dest = world.base / "ctx"
-    result = world.context(dest)
-    assert result.returncode != 0
-    assert (
-        ".zshenv in the dotfiles checkout does not name /etc/cog-gateway"
-        in result.stderr
-    )
-    assert not dest.exists()
 
 
 @pytest.mark.parametrize(
@@ -498,15 +468,12 @@ paths = ['''tests/fixture\\.txt''']
     assert (dest / "dotfiles/tests/fixture.txt").is_file()
 
 
-@pytest.mark.parametrize("failure", ["secret", "marker", "symlink"])
+@pytest.mark.parametrize("failure", ["secret", "symlink"])
 def test_a_failed_run_keeps_a_destination_that_was_there_empty(
     world: World, failure: str
 ) -> None:
     if failure == "secret":
         _ = (world.dotfiles / "leak.txt").write_text(f"token = {planted_secret()}\n")
-        world.commit(world.dotfiles)
-    elif failure == "marker":
-        _ = (world.dotfiles / ".zshenv").write_text("/etc/dotfiles-github-gateway\n")
         world.commit(world.dotfiles)
     else:
         (world.cog / "guest/link").symlink_to("throwaway.sh")

@@ -404,25 +404,12 @@ ln -s "$HERE/../node_modules" "$BUILD/node_modules"
 bun build --compile --no-compile-autoload-dotenv --no-compile-autoload-bunfig "$BUILD/cog/main.ts" --outfile "$COGBIN"
 rm -rf "$BUILD"
 
-# The dotfiles checkout: each reader of a marker names it.
-MARKER_READERS=(
-    .zshrc:/etc/cog-throwaway
-    .zshrc:/etc/cog-gateway
-    .zshenv:/etc/cog-gateway
-    .zsh.d/wt.zsh:/etc/cog-gateway
-    .codex/hooks/git_guard.py:/etc/cog-gateway
-    tools/configure_codex.py:/etc/cog-throwaway
-    provision.sh:/etc/cog-gateway
-    .claude/statusline.sh:/etc/cog-gateway
-)
 DOTFILES="$TMPBASE/dotfiles"
-mkdir -p "$DOTFILES/.claude" "$DOTFILES/.codex/hooks" "$DOTFILES/.zsh.d" "$DOTFILES/tools"
+mkdir -p "$DOTFILES/.claude" "$DOTFILES/tools"
 git -C "$DOTFILES" init -q -b main
 printf '#!/bin/bash\n' > "$DOTFILES/provision.sh"
 printf '{}\n' > "$DOTFILES/.claude/settings.json"
-for entry in $MARKER_READERS; do
-    print -r -- "# reads ${entry#*:}" >> "$DOTFILES/${entry%%:*}"
-done
+: > "$DOTFILES/tools/configure_codex.py"
 chmod +x "$DOTFILES/provision.sh"
 git -C "$DOTFILES" add .
 git -C "$DOTFILES" -c user.name=Test -c user.email=test@example.com commit -qm initial
@@ -1175,33 +1162,6 @@ dotfiles_copy no-settings .claude/settings.json
 refuse_dotfiles "a checkout without .claude/settings.json" "$TMPBASE/no-settings" "is not a dotfiles checkout"
 dotfiles_copy no-codex tools/configure_codex.py
 refuse_dotfiles "a checkout without tools/configure_codex.py" "$TMPBASE/no-codex" "is not a dotfiles checkout"
-
-# A checkout whose readers name other markers is refused; the check is on the
-# staged tree, and it comes before anything is created or deleted.
-for entry in $MARKER_READERS; do
-    reader=${entry%%:*}
-    marker=${entry#*:}
-    dotfiles_copy "stale-${reader//\//-}-${marker:t}"
-    MARKER=$marker perl -pi -e 's/\Q$ENV{MARKER}\E/\/etc\/stale-marker/g' "$TMPBASE/stale-${reader//\//-}-${marker:t}/$reader"
-    refuse_dotfiles "$reader without $marker" "$TMPBASE/stale-${reader//\//-}-${marker:t}" \
-        "$reader in the dotfiles checkout does not name $marker"
-    assert_eq "$reader without $marker is reported after staging" 1 "$([[ -s $STAGE_ARGS_LOG ]] && echo 1 || echo 0)"
-done
-dotfiles_copy no-reader .zsh.d/wt.zsh
-refuse_dotfiles "a missing marker reader" "$TMPBASE/no-reader" ".zsh.d/wt.zsh in the dotfiles checkout does not name"
-dotfiles_copy pre-split
-for entry in $MARKER_READERS; do
-    MARKER=${entry#*:} perl -pi -e 's/\Q$ENV{MARKER}\E/\/etc\/dotfiles-throwaway/g' "$TMPBASE/pre-split/${entry%%:*}"
-done
-dotfiles_copy earlier-marker
-earlier_marker="/etc/cog-git""hub-gateway"
-for entry in $MARKER_READERS; do
-    [[ ${entry#*:} == /etc/cog-gateway ]] || continue
-    EARLIER=$earlier_marker perl -pi -e 's/\/etc\/cog-gateway/$ENV{EARLIER}/g' "$TMPBASE/earlier-marker/${entry%%:*}"
-done
-refuse_dotfiles "a checkout that reads the earlier marker path" "$TMPBASE/earlier-marker" \
-    "in the dotfiles checkout does not name /etc/cog-gateway"
-refuse_dotfiles "a checkout from before the split" "$TMPBASE/pre-split" "reads other markers"
 
 # --- 6b. guest scripts install root-owned in /usr/local/lib/cog ---
 new_case

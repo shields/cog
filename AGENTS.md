@@ -763,9 +763,9 @@ UUID or `cloudflare`), or changing what `throwaway.sh` and
 `configure-github-access.sh` require of the settings file (a non-empty
 `permissions.deny`, a `PreToolUse` hook
 containing `git_guard.py`, the five `git push` deny rules, at least one of which
-must be present) needs the same change in dotfiles. The marker lists in
-`cog/commands/base.ts` and `cloudflare/context.sh` must include every dotfiles
-file that reads a marker. The `cog/UUID/*` branch names come from dotfiles' `wt`.
+must be present) needs the same change in dotfiles. Which dotfiles files read
+the markers is up to dotfiles: cog keeps no list of them and checks none. The
+`cog/UUID/*` branch names come from dotfiles' `wt`.
 On the Mac, dotfiles' `c` reads `SECRETS/proxy-url`, `STATE/ca.pem` and the
 first word of `cog proxy status` (`listening`), and exports the placeholder
 `cog`; a change to any of the four needs the same change there. Dotfiles' status

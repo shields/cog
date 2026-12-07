@@ -30,28 +30,6 @@ die() {
     exit 1
 }
 
-marker_readers=(
-    .zshrc:/etc/cog-throwaway
-    .zshrc:/etc/cog-gateway
-    .zshenv:/etc/cog-gateway
-    .zsh.d/wt.zsh:/etc/cog-gateway
-    .codex/hooks/git_guard.py:/etc/cog-gateway
-    tools/configure_codex.py:/etc/cog-throwaway
-    provision.sh:/etc/cog-gateway
-    .claude/statusline.sh:/etc/cog-gateway
-)
-
-check_marker_readers() {
-    local tree=$1 entry file marker
-    for entry in "${marker_readers[@]}"; do
-        file=${entry%%:*}
-        marker=${entry#*:}
-        if [[ ! -f $tree/$file || -L $tree/$file ]] || ! grep -qF -- "$marker" "$tree/$file"; then
-            die "$file in the dotfiles checkout does not name $marker, which cog writes; a checkout from before the split or the rename of the gateway marker reads other markers, so update it"
-        fi
-    done
-}
-
 within() {
     local candidate=$1
     while [[ $candidate == /* ]]; do
@@ -181,7 +159,6 @@ copy_tree() {
 created=1
 mkdir -p "$dest"
 "$cog_root/tools/stage_tree.sh" --source "$dotfiles" "$dest/dotfiles"
-check_marker_readers "$dest/dotfiles"
 mkdir "$dest/guest" "$dest/cloudflare"
 copy_tree "$work/cog/guest" "$dest/guest"
 copy_tree "$work/cog/cloudflare/guest" "$dest/cloudflare"
