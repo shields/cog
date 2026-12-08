@@ -35,8 +35,11 @@ cd "$HOME"
 listing=$(mktemp)
 trap 'rm -f "$listing"' EXIT
 
+# An agent chooses paths, working directories and remotes, and one argument of
+# 128 KiB or more makes exec fail, which would end the whole listing; so they
+# reach jq through files, never through its argument list.
 emit_file() {
-    jq -nc --arg path "$1" --argjson size "$2" \
+    jq -nc --rawfile path <(printf '%s' "$1") --argjson size "$2" \
         '{type: "file", path: $path, size: $size}'
 }
 
@@ -45,7 +48,8 @@ emit_session() {
     # a whole listing that holds any other id.
     local LC_ALL=C pattern='^[A-Za-z0-9._-]{1,200}$'
     [[ $2 =~ $pattern && $2 != __proto__ ]] || return 0
-    jq -nc --arg agent "$1" --arg id "$2" --arg cwd "$3" --arg origin "$4" \
+    jq -nc --arg agent "$1" --arg id "$2" \
+        --rawfile cwd <(printf '%s' "$3") --rawfile origin <(printf '%s' "$4") \
         '{type: "session", agent: $agent, id: $id,
           cwd: (if $cwd == "" then null else $cwd end),
           origin: (if $origin == "" then null else $origin end)}'
@@ -82,7 +86,8 @@ codex_header() {
 }
 
 if [[ -d .claude/projects ]]; then
-    find .claude/projects -type f -name '*.jsonl' -printf '%p\0%s\0' >"$listing"
+    find .claude/projects -ignore_readdir_race -type f -name '*.jsonl' \
+        -printf '%p\0%s\0' >"$listing"
     while IFS= read -r -d '' path && IFS= read -r -d '' size; do
         emit_file "$path" "$size"
         if [[ $path =~ ^\.claude/projects/[^/]+/([^/]+)\.jsonl$ ]]; then
@@ -93,7 +98,8 @@ if [[ -d .claude/projects ]]; then
 fi
 
 if [[ -d .codex/sessions ]]; then
-    find .codex/sessions -type f \( -name '*.jsonl' -o -name '*.jsonl.zst' \) \
+    find .codex/sessions -ignore_readdir_race -type f \
+        \( -name '*.jsonl' -o -name '*.jsonl.zst' \) \
         -printf '%p\0%s\0' >"$listing"
     uuid='[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}'
     while IFS= read -r -d '' path && IFS= read -r -d '' size; do

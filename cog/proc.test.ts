@@ -27,6 +27,7 @@ import {
   signals,
   statusOf,
 } from "./proc.ts";
+import { captureOutput } from "./sessions.fixture.ts";
 
 function directory(): string {
   const result = mkdtempSync(path.join(os.tmpdir(), "cog-proc-"));
@@ -280,6 +281,76 @@ describe("captureBytes", () => {
       { message: "guest did not finish in time" },
     );
     assert.ok(Date.now() - started < 4000);
+  });
+
+  test("a timeout does not wait for a grandchild that holds the pipe after the child exited", async () => {
+    const started = Date.now();
+    await assert.rejects(
+      captureBytes(["/bin/sh", "-c", "sleep 2 & exit 0"], {
+        label: "guest",
+        quiet: true,
+        timeout: 200,
+      }),
+      { message: "guest did not finish in time" },
+    );
+    assert.ok(Date.now() - started < 1500);
+  });
+
+  test("with stderrBytes a failing child's standard error is cut and cleaned, and none of it reaches the terminal", async () => {
+    const noisy = (status: number): string => `
+      import { writeSync } from "node:fs";
+      writeSync(2, Buffer.from([0x6f, 0x6e, 0x65, 0x1b, 0x5d, 0x30, 0x3b, 0x78, 0x07, 0x0a]));
+      writeSync(2, "A".repeat(5000));
+      process.exit(${String(status)});
+    `;
+    const script = `
+      import { captureBytes } from ${JSON.stringify(path.resolve(import.meta.dir, "proc.ts"))};
+      const noisy = ${JSON.stringify([0, 3].map(noisy))};
+      for (const [index, label] of ["fine", "guest"].entries()) {
+        try {
+          await captureBytes([process.execPath, "-e", noisy[index]], { label, stderrBytes: 20 });
+          console.log(label + " succeeded");
+        } catch (error) {
+          console.log("caught " + error.message);
+        }
+      }
+    `;
+    const child = Bun.spawn([process.execPath, "-e", script], {
+      stdout: "pipe",
+      stderr: "pipe",
+    });
+    const [out, err, status] = await Promise.all([
+      new Response(child.stdout).text(),
+      new Response(child.stderr).text(),
+      child.exited,
+    ]);
+    assert.equal(out, "fine succeeded\ncaught guest failed with status 3\n");
+    assert.equal(err, "guest: one?]0;x?\nguest: AAAAAAAAAA\n");
+    assert.equal(status, 0);
+  });
+
+  test("a child that is killed for its limits has its standard error shown too, and a large one does not stall", async () => {
+    const shown = captureOutput();
+    await assert.rejects(
+      captureBytes(["/bin/sh", "-c", "echo diag >&2; sleep 30"], {
+        label: "guest",
+        timeout: 1000,
+        stderrBytes: 100,
+      }),
+      { message: "guest did not finish in time" },
+    );
+    assert.deepEqual(shown.err, ["guest: diag\n"]);
+    shown.err.length = 0;
+    assert.equal(
+      new TextDecoder().decode(
+        await captureBytes(
+          ["/bin/sh", "-c", "head -c 300000 /dev/zero >&2; printf ok"],
+          { stderrBytes: 10, timeout: 20_000 },
+        ),
+      ),
+      "ok",
+    );
+    assert.deepEqual(shown.err, []);
   });
 
   test("a signal that was recorded wins over a limit", async () => {

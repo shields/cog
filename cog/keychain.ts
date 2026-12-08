@@ -13,7 +13,6 @@
 // limitations under the License.
 
 import { Secret } from "../gateway/secret.ts";
-import { parseIdentity } from "./age.ts";
 import { CogError, CommandFailed } from "./errors.ts";
 import { capture, run } from "./proc.ts";
 
@@ -21,6 +20,7 @@ export const keychainService = "dev.msrl.cog.sessions";
 export const keychainAccount = "age-identity";
 
 export interface Keychain {
+  // The item as it is stored, which may not be an age identity.
   load(): Promise<Secret | null>;
   store(identity: Secret): Promise<void>;
 }
@@ -31,13 +31,13 @@ const itemNotFound = 44;
 // The identity goes to security -i on standard input, never in an argument.
 // The store reads the item back and compares, so that a command that exits 0
 // without storing it is an error.
-export function macKeychain(): Keychain {
+export function macKeychain(program: string = security): Keychain {
   const load = async (): Promise<Secret | null> => {
     let text: string;
     try {
       text = await capture(
         [
-          security,
+          program,
           "find-generic-password",
           "-s",
           keychainService,
@@ -53,7 +53,7 @@ export function macKeychain(): Keychain {
       }
       throw error;
     }
-    return await parseIdentity(text);
+    return new Secret(text.trim());
   };
   return {
     load: async () => {
@@ -68,7 +68,7 @@ export function macKeychain(): Keychain {
     },
     store: async (identity) => {
       try {
-        await run([security, "-i"], {
+        await run([program, "-i"], {
           label: "security",
           quiet: true,
           stdin: Buffer.from(

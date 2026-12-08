@@ -77,10 +77,17 @@ function tlsFiles(): { key: string; cert: string } {
       ],
       { encoding: "utf8" },
     );
-    if (result.status !== 0) {
-      throw new Error(result.stderr);
+    try {
+      if (result.status !== 0) {
+        throw new Error(result.stderr);
+      }
+      certificate = {
+        key: readFileSync(key, "utf8"),
+        cert: readFileSync(cert, "utf8"),
+      };
+    } finally {
+      rmSync(directory, { recursive: true, force: true });
     }
-    certificate = { key, cert };
   }
   return certificate;
 }
@@ -112,7 +119,7 @@ export function startWorker(): WorkerStub {
   const server = Bun.serve({
     hostname: "127.0.0.1",
     port: 0,
-    tls: { key: Bun.file(key), cert: Bun.file(cert) },
+    tls: { key, cert },
     fetch: async (request) => {
       const url = new URL(request.url);
       stub.requests.push({ method: request.method, path: url.pathname });
@@ -163,7 +170,7 @@ export function startWorker(): WorkerStub {
       return new Response("no", { status: 404 });
     },
   });
-  const ca = readFileSync(cert, "utf8");
+  const ca = cert;
   const trust = spyOn(globalThis, "fetch").mockImplementation(
     Object.assign(
       (input: Parameters<typeof fetch>[0], init?: BunFetchRequestInit) =>
@@ -189,6 +196,8 @@ export interface GuestFixture {
     origin: string | null;
   }[];
   failRead?: string;
+  // Listed with this size, and gone when it is read.
+  vanished?: Map<string, number>;
   rawListing?: string;
 }
 
@@ -232,7 +241,7 @@ export function fakeLima(): LimaFixture {
           throw new Error("not the listing script");
         }
         limits.push(limit);
-        const { files, sizes, sessions, rawListing } = guest(name);
+        const { files, sizes, sessions, rawListing, vanished } = guest(name);
         const listing =
           rawListing ??
           [
@@ -242,6 +251,9 @@ export function fakeLima(): LimaFixture {
                 path: file,
                 size: sizes?.get(file) ?? bytes.length,
               }),
+            ),
+            ...[...(vanished ?? [])].map(([file, size]) =>
+              JSON.stringify({ type: "file", path: file, size }),
             ),
             ...sessions.map((session) =>
               JSON.stringify({ type: "session", ...session }),
@@ -259,6 +271,9 @@ export function fakeLima(): LimaFixture {
           return Promise.reject(new Error("read failed with secret text"));
         }
         const bytes = fixture.files.get(relative);
+        if (bytes === undefined && fixture.vanished?.has(relative) === true) {
+          return Promise.resolve(null);
+        }
         if (bytes === undefined) {
           return Promise.reject(new Error("no such file"));
         }

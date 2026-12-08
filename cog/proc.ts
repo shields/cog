@@ -15,6 +15,7 @@
 import { constants } from "node:os";
 import path from "node:path";
 import { CogError, CommandFailed, Interrupted } from "./errors.ts";
+import { note } from "./output.ts";
 
 // Every child is an argv array with no host shell. Its environment is the
 // parent's, unchanged except for what `env` adds.
@@ -164,6 +165,7 @@ interface Child {
   readonly exitCode: number | null;
   readonly signalCode: string | number | null;
   readonly stdout: ReadableStream<Uint8Array>;
+  readonly stderr: ReadableStream<Uint8Array>;
   kill(signal?: NodeJS.Signals): void;
 }
 
@@ -172,6 +174,7 @@ function spawn(
   options: RunOptions,
   stdout: "inherit" | "ignore" | "pipe" | 2,
   stdin: unknown = stdinOf(options.stdin),
+  stderr: "inherit" | "ignore" | "pipe" = options.quiet ? "ignore" : "inherit",
 ): Child {
   signals.check();
   const [program, ...rest] = argv;
@@ -182,7 +185,7 @@ function spawn(
     return Bun.spawn([program, ...rest], {
       stdin: stdin as "ignore",
       stdout,
-      stderr: options.quiet ? "ignore" : "inherit",
+      stderr,
       env: environment(options),
       ...(options.cwd === undefined ? {} : { cwd: options.cwd }),
     }) as unknown as Child;
@@ -254,23 +257,54 @@ export async function run(
 // A child that passes maxBytes of output, or has not exited after timeout
 // milliseconds, is killed with SIGKILL, which no cog handler reads as an
 // interruption, and the call fails with a message that never quotes the output.
+// With stderrBytes, the child's standard error never reaches the terminal: the
+// first stderrBytes of it are shown, one line each under the child's label and
+// with every byte outside printable ASCII replaced, when the child fails or is
+// killed, since a guest chooses those bytes.
 export interface CaptureLimits {
   maxBytes?: number;
   timeout?: number;
+  stderrBytes?: number;
+}
+
+function showStandardError(label: string, chunks: readonly Uint8Array[]): void {
+  let text = "";
+  for (const chunk of chunks) {
+    for (const byte of chunk) {
+      text +=
+        byte === 0x0a || (byte >= 0x20 && byte < 0x7f)
+          ? String.fromCodePoint(byte)
+          : "?";
+    }
+  }
+  const lines = text.split("\n").filter((line) => line.trim() !== "");
+  if (lines.length > 0) {
+    note(lines.map((line) => `${label}: ${line}`).join("\n"));
+  }
 }
 
 export async function captureBytes(
   argv: readonly string[],
   options: RunOptions & CaptureLimits = {},
 ): Promise<Uint8Array> {
-  const child = spawn(argv, options, "pipe");
+  const keep = options.stderrBytes;
+  const child = spawn(
+    argv,
+    options,
+    "pipe",
+    undefined,
+    keep === undefined ? undefined : "pipe",
+  );
   const reader = child.stdout.getReader();
+  const errors = keep === undefined ? undefined : child.stderr.getReader();
   const stopped: { why: string | null } = { why: null };
   const abandon = async (): Promise<void> => {
-    try {
-      await reader.cancel();
-    } catch {
-      // The reason to stop is what gets reported.
+    for (const stream of [reader, errors]) {
+      try {
+        await stream?.cancel();
+      } catch {
+        // The reason to stop is what gets reported.
+      }
     }
   };
   // A grandchild, such as the ssh of limactl shell, can hold the pipe open
@@ -284,9 +318,7 @@ export async function captureBytes(
     options.timeout === undefined
       ? undefined
       : setTimeout(() => {
-          if (child.exitCode === null && child.signalCode === null) {
-            stop("did not finish in time");
-          }
+          stop("did not finish in time");
         }, options.timeout);
   const chunks: Uint8Array[] = [];
   const reading = (async (): Promise<void> => {
@@ -304,11 +336,28 @@ export async function captureBytes(
       chunks.push(value);
     }
   })();
-  const [, read] = await Promise.allSettled([child.exited, reading]);
+  const diagnostics: Uint8Array[] = [];
+  const draining = (async (): Promise<void> => {
+    let kept = 0;
+    for (;;) {
+      const { done, value } = (await errors?.read()) ?? { done: true };
+      if (done) {
+        return;
+      }
+      const room = Math.max(0, (keep ?? 0) - kept);
+      if (room > 0) {
+        const part = value.slice(0, room);
+        kept += part.length;
+        diagnostics.push(part);
+      }
+    }
+  })();
+  const [, read] = await Promise.allSettled([child.exited, reading, draining]);
   clearTimeout(timer);
   await signals.settle();
   signals.check(child.signalCode);
   if (stopped.why !== null) {
+    showStandardError(labelOf(argv, options), diagnostics);
     throw new CogError(`${labelOf(argv, options)} ${stopped.why}`);
   }
   if (read.status === "rejected") {
@@ -316,6 +365,7 @@ export async function captureBytes(
   }
   const status = statusOf(child);
   if (status !== 0) {
+    showStandardError(labelOf(argv, options), diagnostics);
     throw new CommandFailed(labelOf(argv, options), status);
   }
   const bytes = new Uint8Array(

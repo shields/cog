@@ -31,7 +31,11 @@ import {
   type Status,
   type VmResult,
 } from "./session-state.ts";
-import { maxObjectBytes, type SessionStore } from "./session-store.ts";
+import {
+  maxObjectBytes,
+  validObjectKey,
+  type SessionStore,
+} from "./session-store.ts";
 import {
   completeLines,
   manifestKey,
@@ -59,6 +63,7 @@ export interface ArchiveDeps {
   readonly store: () => SessionStore;
   readonly now?: () => Date;
   readonly lockTimeout?: number;
+  readonly vmBudget?: number;
 }
 
 export interface PullOutcome {
@@ -73,6 +78,20 @@ const lockTimeout = 120_000;
 // so a home with thousands of them takes minutes.
 const listingLimits = { maxBytes: 67_108_864, timeout: 600_000 };
 const readLimits = { maxBytes: maxObjectBytes, timeout: 300_000 };
+
+// No transcript is started for a VM once its reads and uploads in a pull have
+// run this many milliseconds, so that a guest that answers slowly, or one
+// with a backlog, holds the lock for a bounded time. Each pull saves at least
+// one transcript, and the rest waits for the next.
+const vmBudget = 600_000;
+
+const saveInterval = 5000;
+
+const stamp = (date: Date): string =>
+  date
+    .toISOString()
+    .replace(/\.\d+Z$/, "Z")
+    .replaceAll(/[-:]/g, "");
 
 // The message of an unexpected error may quote the guest, so only its class
 // and code are kept.
@@ -92,6 +111,8 @@ function describe(error: unknown): string {
 function excluded(config: Config, name: string): boolean {
   return name === config.base || name === "cog-base";
 }
+
+const notRegistered = "the VM is not registered with the gateway";
 
 // Whether the VM is the one that the gateway registered under its name: a VM
 // that someone else made under a reused name is not cog's to read.
@@ -127,7 +148,7 @@ async function candidates(
       const instance = await registered(deps, name);
       chosen.push({
         name,
-        instance: instance ?? "the VM is not registered with the gateway",
+        instance: instance ?? notRegistered,
       });
     }
     return chosen;
@@ -166,7 +187,10 @@ async function pullVm(
   const files = new Map<string, number>();
   let unnamed = 0;
   for (const entry of listing.files) {
-    if (transcriptPath(entry.path)) {
+    if (
+      transcriptPath(entry.path) &&
+      validObjectKey(objectKey(instance.id, entry.path))
+    ) {
       files.set(entry.path, entry.size);
     } else {
       unnamed++;
@@ -174,38 +198,90 @@ async function pullVm(
   }
   let uploaded = 0;
   let tooLarge = 0;
+  let waiting = 0;
+  let started = 0;
   let dirty = false;
-  for (const [relative, size] of [...files].toSorted(([a], [b]) =>
-    a < b ? -1 : a > b ? 1 : 0,
-  )) {
-    signals.check();
-    const record = state.files[relative];
-    if (record?.seen === size) {
-      continue;
-    }
-    if (size > maxObjectBytes) {
-      tooLarge++;
-      continue;
-    }
-    const content = await deps.lima.readHomeFile(name, relative, readLimits);
-    // A compressed rollout is only complete once it is closed, so it goes as
-    // it is; a transcript still being written has a last line to leave out.
-    const part = relative.endsWith(".zst") ? content : completeLines(content);
-    if (part.length === 0 || record?.uploaded === part.length) {
-      state.files[relative] = { seen: size, uploaded: record?.uploaded ?? 0 };
-      dirty = true;
-      continue;
-    }
-    const ciphertext = await encrypt(part, recipient);
-    if (ciphertext.length > maxObjectBytes) {
-      tooLarge++;
-      continue;
-    }
-    await signals.race(store.put(objectKey(instance.id, relative), ciphertext));
-    state.files[relative] = { seen: size, uploaded: part.length };
+  const budget = deps.vmBudget ?? vmBudget;
+  const begun = performance.now();
+  let written = begun;
+  const save = (): void => {
     writeJson(file, state);
     dirty = false;
-    uploaded++;
+    written = performance.now();
+  };
+  try {
+    for (const [relative, size] of [...files].toSorted(([a], [b]) =>
+      a < b ? -1 : a > b ? 1 : 0,
+    )) {
+      signals.check();
+      const record = state.files[relative];
+      if (record?.seen === size) {
+        continue;
+      }
+      if (size > maxObjectBytes) {
+        tooLarge++;
+        continue;
+      }
+      if (started > 0 && performance.now() - begun >= budget) {
+        waiting++;
+        continue;
+      }
+      started++;
+      const content = await deps.lima.readHomeFile(name, relative, readLimits);
+      if (content === null) {
+        continue;
+      }
+      // A compressed rollout is only complete once it is closed, so it goes as
+      // it is; a transcript still being written has a last line to leave out.
+      const part = relative.endsWith(".zst") ? content : completeLines(content);
+      if (part.length === 0 || record?.uploaded === part.length) {
+        state.files[relative] = {
+          seen: size,
+          uploaded: record?.uploaded ?? 0,
+          ...(record?.key === undefined ? {} : { key: record.key }),
+        };
+        dirty = true;
+        continue;
+      }
+      let versioned = record?.key;
+      if (record !== undefined && part.length < record.uploaded) {
+        versioned = objectKey(
+          instance.id,
+          `versions/${stamp(now())}/${relative}`,
+        );
+        if (!validObjectKey(versioned)) {
+          unnamed++;
+          continue;
+        }
+      }
+      const ciphertext = await encrypt(part, recipient);
+      if (ciphertext.length > maxObjectBytes) {
+        tooLarge++;
+        continue;
+      }
+      await signals.race(
+        store.put(versioned ?? objectKey(instance.id, relative), ciphertext),
+      );
+      state.files[relative] = {
+        seen: size,
+        uploaded: part.length,
+        ...(versioned === undefined ? {} : { key: versioned }),
+      };
+      dirty = true;
+      uploaded++;
+      if (performance.now() - written >= saveInterval) {
+        save();
+      }
+    }
+  } catch (error) {
+    if (dirty) {
+      try {
+        save();
+      } catch (writeError) {
+        throw error instanceof Interrupted ? error : writeError;
+      }
+    }
+    throw error;
   }
   const previous = state.manifest;
   const sessions = mergeSessions(
@@ -237,7 +313,7 @@ async function pullVm(
     dirty = true;
   }
   if (dirty) {
-    writeJson(file, state);
+    save();
   }
   const skipped = [
     ...(tooLarge > 0
@@ -247,6 +323,9 @@ async function pullVm(
       : []),
     ...(unnamed > 0
       ? [`${String(unnamed)} transcript(s) have names that cannot be archived`]
+      : []),
+    ...(waiting > 0
+      ? [`${String(waiting)} transcript(s) are left for the next pull`]
       : []),
   ];
   if (skipped.length > 0) {
@@ -281,12 +360,19 @@ export async function pull(
       }
       const results: Record<string, VmResult> = {};
       const uploaded: Record<string, number> = {};
-      for (const { name, instance } of chosen) {
+      for (const { name, instance: found } of chosen) {
         signals.check();
         let result: VmResult;
         try {
-          if (typeof instance === "string") {
-            throw new CogError(instance);
+          if (typeof found === "string") {
+            throw new CogError(found);
+          }
+          // The VMs before this one can take minutes, and `cog rm
+          // --discard-sessions` and `cog new` take no lock, so the VM under
+          // this name may be another one by now.
+          const instance = await registered(deps, name);
+          if (instance === null) {
+            throw new CogError(notRegistered);
           }
           uploaded[name] = await pullVm(
             { ...deps, store: () => store },

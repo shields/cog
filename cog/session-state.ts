@@ -24,9 +24,11 @@ import {
   rmSync,
 } from "node:fs";
 import path from "node:path";
+import { Database, SQLiteError } from "bun:sqlite";
 import { CogError } from "./errors.ts";
 import { signals } from "./proc.ts";
 import { writeAll } from "./output.ts";
+import { validObjectKey } from "./session-store.ts";
 import type { Manifest } from "./sessions.ts";
 
 // The state of the CLI's archive, in STATE/sessions. The gateway daemon never
@@ -34,6 +36,9 @@ import type { Manifest } from "./sessions.ts";
 export interface FileRecord {
   seen: number;
   uploaded: number;
+  // Where the content goes when it is not the usual key: a file that shrank
+  // is kept apart from the object that holds the longer one.
+  key?: string;
 }
 
 // The recipient that the objects were encrypted to; when the key changes,
@@ -150,7 +155,17 @@ export function readInstance(file: string): InstanceState {
     if (!isRecord(record) || !count(record.seen) || !count(record.uploaded)) {
       throw damaged;
     }
-    files[name] = { seen: record.seen, uploaded: record.uploaded };
+    if (
+      record.key !== undefined &&
+      (typeof record.key !== "string" || !validObjectKey(record.key))
+    ) {
+      throw damaged;
+    }
+    files[name] = {
+      seen: record.seen,
+      uploaded: record.uploaded,
+      ...(record.key === undefined ? {} : { key: record.key }),
+    };
   }
   const { manifest } = raw;
   if (manifest !== null && !isManifest(manifest)) {
@@ -221,36 +236,48 @@ const pause = (milliseconds: number): Promise<void> =>
     setTimeout(resolve, milliseconds);
   });
 
-// One pull at a time. A run killed with SIGKILL leaves the lock behind, and
-// the error names it.
+// One pull at a time. The lock is an exclusive transaction on an empty
+// database, which the kernel releases when the process ends however it ends,
+// so a run that was killed or a power cut leaves nothing to remove.
 export async function withLock<T>(
   directory: string,
   timeout: number,
   work: () => Promise<T>,
 ): Promise<T> {
   ensureDirectory(directory);
-  const lock = path.join(directory, ".lock");
+  const file = path.join(directory, "lock.sqlite");
   const deadline = Date.now() + timeout;
-  for (;;) {
-    signals.check();
-    try {
-      mkdirSync(lock, { mode: 0o700 });
-      break;
-    } catch (error) {
-      if ((error as { code?: unknown }).code !== "EEXIST") {
-        throw new CogError(`cannot lock ${lock}`);
-      }
-      if (Date.now() >= deadline) {
-        throw new CogError(
-          `another cog sessions command holds the lock; if none is running, remove ${lock}`,
-        );
-      }
-      await pause(100);
-    }
-  }
+  let lock: Database;
   try {
-    return await work();
+    lock = new Database(file, { create: true, strict: true });
+    lock.run("PRAGMA busy_timeout = 0");
+  } catch {
+    throw new CogError(`cannot open ${file}`);
+  }
+  // The connection stays referenced until the end: one that is collected is
+  // closed, and that releases the lock while the work goes on.
+  try {
+    for (;;) {
+      signals.check();
+      try {
+        lock.run("BEGIN EXCLUSIVE");
+        break;
+      } catch (error) {
+        if (!(error instanceof SQLiteError && error.code === "SQLITE_BUSY")) {
+          throw new CogError(`cannot lock ${file}`);
+        }
+        if (Date.now() >= deadline) {
+          throw new CogError("another cog sessions command is running");
+        }
+        await pause(100);
+      }
+    }
+    try {
+      return await work();
+    } finally {
+      lock.run("ROLLBACK");
+    }
   } finally {
-    rmSync(lock, { recursive: true, force: true });
+    lock.close();
   }
 }

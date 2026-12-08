@@ -26,6 +26,7 @@ import { onTestFinished, test } from "bun:test";
 import { CogError, CommandFailed } from "./errors.ts";
 import { createLima, findLimactl } from "./lima.ts";
 import { signals } from "./proc.ts";
+import { captureOutput } from "./sessions.fixture.ts";
 
 interface Stub {
   limactl: string;
@@ -35,7 +36,8 @@ interface Stub {
 
 // The stub records each call's arguments, one per line with a blank line
 // between calls, and what it read from standard input. STUB_OUT is what it
-// prints and STUB_STATUS the status it exits with.
+// prints, STUB_ERR what it prints on standard error and STUB_STATUS the status
+// it exits with.
 function stub(): Stub {
   const dir = mkdtempSync(path.join(os.tmpdir(), "cog-lima-"));
   onTestFinished(() => {
@@ -49,6 +51,7 @@ for arg in "$@"; do printf '%s\\n' "$arg" >> "${dir}/calls"; done
 printf '\\n' >> "${dir}/calls"
 cat >> "${dir}/stdin"
 [ -z "\${STUB_OUT:-}" ] || printf '%s\\n\\n' "$STUB_OUT"
+[ -z "\${STUB_ERR:-}" ] || printf '%s\\n' "$STUB_ERR" >&2
 exit "\${STUB_STATUS:-0}"
 `,
   );
@@ -313,7 +316,7 @@ test("findLimactl resolves through PATH once, to an absolute path", () => {
 });
 
 test("a cleanup retry recognizes only the reverse socket belonging to the saved clone", async () => {
-  const { limactl } = stub();
+  const { limactl, calls } = stub();
   const original = process.env.STUB_OUT;
   try {
     process.env.STUB_OUT =
@@ -327,6 +330,14 @@ test("a cleanup retry recognizes only the reverse socket belonging to the saved 
       await lima.hasGatewaySocket("other", "/path with spaces/original.sock"),
       true,
     );
+    const [first] = calls();
+    assert.deepEqual(first?.slice(0, 4), [
+      "--log-level",
+      "error",
+      "list",
+      "--format",
+    ]);
+    assert.match(first[4] ?? "", /^\{\{if \.Config\}\}\{\{range /);
   } finally {
     if (original === undefined) delete process.env.STUB_OUT;
     else process.env.STUB_OUT = original;
@@ -366,18 +377,69 @@ test("a script goes to bash on standard input and a file is read byte for byte",
   await lima.runScript("t1", "echo hi\n", {});
   await lima.readHomeFile("t1", ".claude/projects/d/s.jsonl", {});
   assert.deepEqual(calls(), [
-    ["shell", "t1", "bash", "-c", 'script=$(cat) && exec bash -c "$script"'],
     [
       "shell",
       "t1",
       "bash",
       "-c",
-      'cd && exec cat -- "$1"',
+      'script=$(cat) && [ -n "$script" ] && exec bash -c "$script"',
+    ],
+    [
+      "shell",
+      "t1",
+      "bash",
+      "-c",
+      'cd && { [ -e "$1" ] || exit 66; } && exec cat -- "$1"',
       "bash",
       ".claude/projects/d/s.jsonl",
     ],
   ]);
   assert.equal(stdin(), "echo hi\n");
+});
+
+test("the wrapper that runs a script from standard input fails when no script arrives", async () => {
+  const { limactl, calls } = stub();
+  await createLima(limactl).runScript("t1", "echo hi\n", {});
+  const wrapper = calls()[0]?.at(-1) ?? "";
+  const bash = async (input: string): Promise<[number, string]> => {
+    const child = Bun.spawn(["bash", "-c", wrapper], {
+      stdin: new Blob([input]),
+      stdout: "pipe",
+      stderr: "ignore",
+    });
+    const out = await new Response(child.stdout).text();
+    return [await child.exited, out];
+  };
+  assert.deepEqual(await bash("echo hi\n"), [0, "hi\n"]);
+  assert.deepEqual(await bash(""), [1, ""]);
+});
+
+test("a guest call keeps its standard error off the terminal unless it fails, and then shows a cleaned excerpt", async () => {
+  const { limactl } = stub();
+  const lima = createLima(limactl);
+  const shown = captureOutput();
+  process.env.STUB_ERR = `\u{1B}]0;pwned\u{7}${"x".repeat(5000)}`;
+  onTestFinished(() => {
+    delete process.env.STUB_ERR;
+    delete process.env.STUB_STATUS;
+  });
+  await lima.runScript("t1", "echo hi\n", {});
+  await lima.readHomeFile("t1", ".claude/projects/d/s.jsonl", {});
+  assert.deepEqual(shown.err, []);
+
+  process.env.STUB_STATUS = "1";
+  await assert.rejects(lima.runScript("t1", "echo hi\n", {}), CommandFailed);
+  await assert.rejects(
+    lima.readHomeFile("t1", ".claude/projects/d/s.jsonl", {}),
+    CommandFailed,
+  );
+  assert.equal(shown.err.length, 2);
+  for (const text of shown.err) {
+    assert.equal(
+      text,
+      `limactl shell: ?]0;pwned?${"x".repeat(2048 - "\u{1B}]0;pwned\u{7}".length)}\n`,
+    );
+  }
 });
 
 test("a guest call that prints more than its limit fails with a message that quotes nothing", async () => {
@@ -396,10 +458,51 @@ test("a guest call that prints more than its limit fails with a message that quo
   );
   assert.equal(
     new TextDecoder().decode(
-      await lima.readHomeFile("t1", ".claude/projects/d/s.jsonl", {
+      (await lima.readHomeFile("t1", ".claude/projects/d/s.jsonl", {
         maxBytes: 1000,
-      }),
+      })) ?? new Uint8Array(),
     ),
     "secret transcript text\n\n",
   );
+});
+
+test("a file that is gone reads as null and shows nothing, and any other failure still throws", async () => {
+  const { limactl } = stub();
+  const lima = createLima(limactl);
+  const shown = captureOutput();
+  process.env.STUB_STATUS = "66";
+  onTestFinished(() => {
+    delete process.env.STUB_STATUS;
+  });
+  assert.equal(
+    await lima.readHomeFile("t1", ".claude/projects/d/s.jsonl", {}),
+    null,
+  );
+  assert.deepEqual(shown.err, []);
+  assert.deepEqual(shown.out, []);
+
+  process.env.STUB_STATUS = "65";
+  await assert.rejects(
+    lima.readHomeFile("t1", ".claude/projects/d/s.jsonl", {}),
+    { status: 65 },
+  );
+});
+
+test("the guest command exits 66 for a missing file and prints a present one", async () => {
+  const { limactl, calls } = stub();
+  await createLima(limactl).readHomeFile("t1", "a.jsonl", {});
+  const script = calls()[0]?.at(-3) ?? "";
+  const home = mkdtempSync(path.join(os.tmpdir(), "cog-home-"));
+  onTestFinished(() => {
+    rmSync(home, { recursive: true, force: true });
+  });
+  writeFileSync(path.join(home, "a.jsonl"), "x\n");
+  const run = (file: string) =>
+    Bun.spawnSync(["bash", "-c", script, "bash", file], {
+      env: { HOME: home, PATH: process.env.PATH ?? "" },
+    });
+  assert.equal(run("missing.jsonl").exitCode, 66);
+  const present = run("a.jsonl");
+  assert.equal(present.exitCode, 0);
+  assert.equal(present.stdout.toString(), "x\n");
 });

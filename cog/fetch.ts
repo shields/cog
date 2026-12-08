@@ -23,6 +23,8 @@ import {
   realpathSync,
   renameSync,
   rmSync,
+  statSync,
+  type Stats,
 } from "node:fs";
 import path from "node:path";
 import type { Secret } from "../gateway/secret.ts";
@@ -73,6 +75,21 @@ function inside(root: string, target: string): boolean {
   );
 }
 
+// An object whose name is in the way of another's, or too long to write. A
+// guest chooses the names, so one that needs a directory where another is a
+// file must not keep the rest from being fetched; a full disk or a refused
+// write is the Mac's, and stops the fetch.
+class Blocked extends CogError {}
+
+const nameErrors = new Set(["ENOTDIR", "EISDIR", "ENAMETOOLONG"]);
+
+function placementError(error: unknown, message: string): CogError {
+  const { code } = error as { code?: unknown };
+  return typeof code === "string" && nameErrors.has(code)
+    ? new Blocked(message)
+    : new CogError(message);
+}
+
 function prepare(root: string, destination: string): void {
   if (!inside(root, destination)) {
     throw new CogError("an object key leads out of the destination directory");
@@ -89,11 +106,11 @@ function prepare(root: string, destination: string): void {
       mkdirSync(current, { mode: 0o700 });
     } catch (error) {
       if ((error as { code?: unknown }).code !== "EEXIST") {
-        throw new CogError(`cannot make ${current}`);
+        throw placementError(error, `cannot make ${current}`);
       }
     }
     if (!lstatSync(current).isDirectory()) {
-      throw new CogError(`${current} is not a directory`);
+      throw new Blocked(`${current} is not a directory`);
     }
     chmodSync(current, 0o700);
   }
@@ -117,7 +134,7 @@ function writePrivate(file: string, bytes: Uint8Array): void {
     closeSync(descriptor);
     descriptor = undefined;
     renameSync(temporary, file);
-  } catch {
+  } catch (error) {
     if (descriptor !== undefined) {
       try {
         closeSync(descriptor);
@@ -126,7 +143,7 @@ function writePrivate(file: string, bytes: Uint8Array): void {
       }
     }
     rmSync(temporary, { force: true });
-    throw new CogError(`cannot write ${file}`);
+    throw placementError(error, `cannot write ${file}`);
   }
 }
 
@@ -135,13 +152,41 @@ export async function fetchSessions(
   identity: Secret,
   directory: string,
 ): Promise<FetchOutcome> {
-  mkdirSync(directory, { recursive: true, mode: 0o700 });
-  chmodSync(directory, 0o700);
+  let existing: Stats | undefined;
+  try {
+    existing = statSync(directory);
+  } catch (error) {
+    if ((error as { code?: unknown }).code !== "ENOENT") {
+      throw new CogError(`cannot examine ${directory}`);
+    }
+  }
+  if (existing === undefined) {
+    mkdirSync(directory, { recursive: true, mode: 0o700 });
+  } else if (!existing.isDirectory()) {
+    throw new CogError(`${directory} is not a directory`);
+  } else if ((existing.mode & 0o077) !== 0) {
+    throw new CogError(
+      `${directory} is open to other users; make it mode 700 or name a new directory`,
+    );
+  }
   const root = realpathSync(directory);
   const indexFile = path.join(root, indexName);
   const index = readIndex(indexFile);
   const objects = await signals.race(store.list());
   let fetched = 0;
+  const blocked: { key: string; reason: string }[] = [];
+  const placed = (key: string, place: () => void): boolean => {
+    try {
+      place();
+      return true;
+    } catch (error) {
+      if (!(error instanceof Blocked)) {
+        throw error;
+      }
+      blocked.push({ key, reason: error.message });
+      return false;
+    }
+  };
   for (const object of objects) {
     if (!validObjectKey(object.key)) {
       throw new CogError("the store listed a key that is not valid");
@@ -151,7 +196,13 @@ export async function fetchSessions(
     }
     signals.check();
     const destination = path.join(root, object.key.slice(0, -".age".length));
-    prepare(root, destination);
+    if (
+      !placed(object.key, () => {
+        prepare(root, destination);
+      })
+    ) {
+      continue;
+    }
     const ciphertext = await signals.race(store.get(object.key));
     let plaintext: Uint8Array;
     try {
@@ -161,10 +212,22 @@ export async function fetchSessions(
         ? new CogError(`${error.message}: ${object.key}`)
         : error;
     }
-    writePrivate(destination, plaintext);
+    if (
+      !placed(object.key, () => {
+        writePrivate(destination, plaintext);
+      })
+    ) {
+      continue;
+    }
     index[object.key] = object.etag;
     writeJson(indexFile, { etags: index });
     fetched++;
+  }
+  const [first] = blocked;
+  if (first !== undefined) {
+    throw new CogError(
+      `${String(blocked.length)} object(s) were not fetched; the first is ${first.key}: ${first.reason}`,
+    );
   }
   return { fetched, current: objects.length - fetched };
 }

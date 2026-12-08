@@ -31,11 +31,18 @@
   and `LIMA_HOME` is passed, resolved, only when the installer's environment
   sets it. Its plist is staged and linted with the gateway's, but is installed
   only after the gateway swap succeeded and `gateway health` answered, by
-  `install_sessions`: boot out the old agent and wait for its label
-  (`ExitTimeOut` 30 seconds), rename the plist into place, `plutil -lint`,
-  bootstrap. A failure there is a `die` that says the gateway is installed and
-  healthy, and rolls nothing back (`swapping` is already 0). `--uninstall`
-  boots it out before the gateway and removes its plist; its logs stay.
+  `install_sessions`: `plutil -lint` the staged plist again, so that an invalid
+  one dies before the running agent is touched; remove a leftover
+  `dev.msrl.cog.sessions.plist.previous`; boot out the old agent and wait for
+  its label (`ExitTimeOut` 30 seconds); hard-link an installed plist to
+  `.previous`; rename the staged plist into place; bootstrap. When the bootstrap
+  fails, a previous plist is moved back and bootstrapped, and the message says
+  whether that agent was restored; a first install removes the new plist.
+  Success removes `.previous`. A failure there is a `die` that says the gateway
+  is installed and healthy, and rolls back no gateway file (`swapping` is
+  already 0). `--uninstall`
+  boots it out before the gateway and removes its plist and a leftover
+  `.previous`; its logs stay.
   An answer to the staged binary's `gateway health` once the label is released
   is also a plain `die` with no rollback, since `stopping` is cleared first: no
   agent is loaded then, so the answer is from a gateway that launchd did not
@@ -119,53 +126,96 @@
   `bash` on stdin by `lima.runScript`, prints JSON lines for the transcripts
   and sessions; it is in `SHELL_SOURCES`.
   A pull skips stopped VMs, takes the instance UUID from the newest `lima:NAME`
-  row of the gateway database (read directly, since `State` has no accessor
-  that includes disabled rows) when the VM still forwards to its socket, and
-  uploads a file whose guest size differs from the recorded one, cut at its
-  last newline, as `lima/UUID/PATH.age`, plus `lima/UUID/sessions.json.age`.
-  `.zst` rollouts go whole, and a file with no complete line waits. A guest
-  path outside `.claude/projects/` and `.codex/sessions/`, or with an empty,
-  `.` or `..` segment, is one that the script cannot list, and the VM fails with
-  a fixed message before anything is read. A file whose name leaves the Worker's
-  segment alphabet (an agent chooses names), or whose listed size or ciphertext
-  passes the Worker's 100 MiB, is skipped and counted: the rest of the VM is
-  saved and then the VM fails with the counts, until the file is gone. The
-  script leaves out a session whose id the Mac would refuse, which would
-  otherwise make the whole listing invalid. One VM's failure does not stop the
-  others: one stderr line each, exit 1, and `lastSuccess` moves only when a pull
-  of all VMs had no failure. An error that is neither a `CogError` nor
-  `CommandFailed` is recorded as its class and code only, since its message
-  may quote the guest.
+  row of the gateway database (read directly, since `State` has no accessor that
+  includes disabled rows) when the VM still forwards to its socket, which it
+  checks again when that VM's turn comes (neither `cog rm --discard-sessions`
+  nor `cog new` takes the lock), and uploads a file whose guest size differs
+  from the recorded one, cut at its last newline, as `lima/UUID/PATH.age`, plus
+  `lima/UUID/sessions.json.age`. A file whose complete lines are fewer bytes
+  than were uploaded (the guest truncated or rewrote it) never overwrites its
+  object, since R2 keeps no versions and the Worker has no delete: it goes to
+  `lima/UUID/versions/YYYYMMDDTHHMMSSZ/PATH.age`, whose key its record keeps for
+  later growth; a later shrink makes another version, and one whose key would
+  pass 1024 characters counts as a name that cannot be archived. `.zst` rollouts
+  go whole, and a file with no complete line waits. In a guest without `zstd`, a
+  `.zst` rollout is listed by the id in its file name, with no working directory
+  or repository. A guest path outside `.claude/projects/` and
+  `.codex/sessions/`, or with an empty, `.` or `..` segment, is one that the
+  script cannot list, and the VM fails with a fixed message before anything is
+  read. A file whose name leaves the Worker's segment alphabet or makes an
+  object key of more than 1024 characters (an agent chooses names), or whose
+  listed size or ciphertext passes the Worker's 100 MiB, is skipped and counted:
+  the rest of the VM is saved and then the VM fails with the counts, until the
+  file is gone. A file that is gone when it is read (the guest command exits 66,
+  and `readHomeFile` returns null) is skipped with no count, since an agent
+  deletes sessions and Codex compresses rollouts. Any other failed read (the
+  guest user cannot read it, say) ends that VM's pull at once, as a failed
+  upload does: what was uploaded before stays saved, and the files after it wait
+  for the next pull. A VM's reads and uploads get 10 minutes in a pull
+  (`vmBudget`, counted from the end of the listing): after that no transcript of
+  it is started, except that each pull saves at least one, the manifest is still
+  written and the VM fails with the count of those left, so that a slow guest or
+  a backlog holds the lock for a bounded time and `cog rm` of it refuses until a
+  pull has finished. The script leaves out a session whose id the Mac would
+  refuse, which would otherwise make the whole listing invalid. One VM's failure
+  does not stop the others: one stderr line each, exit 1, and `lastSuccess`
+  moves only when a pull of all VMs had no failure. An error that is neither a
+  `CogError` nor `CommandFailed` is recorded as its class and code only, since
+  its message may quote the guest.
   The guest is not trusted, so `runScript` and `readHomeFile` take
   `CaptureLimits`: `captureBytes` kills the child with SIGKILL (no handler reads
-  that as an interruption) when its output passes `maxBytes` or it outlives
-  `timeout`, with a message that quotes nothing, and `capture` trims trailing
+  that as an interruption) when its output passes `maxBytes` or the read is
+  still open after `timeout` (a descendant can hold the pipe after the child has
+  gone), with a message that quotes nothing, and `capture` trims trailing
   newlines in a loop, since `/\n+$/` takes time that grows with the square of a
   run of newlines (`withoutTrailingSlashes` in `cog/sessions.ts` is the same).
+  Both calls also pass `stderrBytes` (2048), so the guest's standard error never
+  reaches the terminal or the LaunchAgent's log, where its escape sequences and
+  length would be the guest's to choose: a call that fails or is killed shows
+  that many bytes of it, one line each under `limactl shell:` with every byte
+  outside printable ASCII replaced by `?`, and a call that succeeds shows none.
   Each store call and each guest call waits under `signals.race` or ends in
   `signals.check`, and the hooks and commands end with a `signals.check()`
   before they uninstall their handlers, so that a signal is never dropped
   before `cog rm` deletes the VM.
   State is `STATE/sessions/` (mode 700): `UUID.json` (the `recipient` that its
   objects were encrypted to, which sends everything again when the key changes,
-  `files` with `seen` and `uploaded` sizes, and the manifest, written atomically
-  after each upload), `status.json` and a `.lock` directory with a bounded wait
-  whose error names it, and which a run killed with SIGKILL leaves behind (the
-  cert and authorization locks are the same). It is the CLI's alone, so the
-  gateway profile needs no rule for it.
+  `files` with `seen` and `uploaded` sizes and an optional `key`, and the
+  manifest, written atomically at most every 5 seconds during a pull, at its
+  end and when it fails, since an upload overwrites and lost progress only costs
+  sending it again), `status.json` and the lock, `lock.sqlite`: an exclusive
+  transaction on an empty database (`withLock`, polled with `busy_timeout` 0 and
+  a bounded wait), whose POSIX lock the kernel drops when the process ends, so
+  that SIGKILL or a power cut leaves no lock behind for the LaunchAgent to block
+  on, unlike the cert and authorization locks. The connection must stay
+  referenced until the work ends, since one that is collected closes and drops
+  the lock. It is the CLI's alone, so the gateway profile needs no rule for it.
   `cog rm` pulls the VM first unless `--discard-sessions`; `cog ls` warns after
-  45 minutes without a success. `fetch DIR` keeps `.cog-fetch.json` there and
-  refuses keys that would leave `DIR`, and its error for an object that the
-  identity cannot decrypt names the key. `tests/test_cog.zsh` allows the age,
-  archive, keychain and sessions files of `cog/` to use the Keychain, and no
-  file of `gateway/`.
+  45 minutes without a success, and fails after the list when `status.json` is
+  damaged or the recipient file cannot be examined, as a pull would. `fetch DIR`
+  makes a missing `DIR` and its parents with mode 700 and never changes the mode
+  of one that exists, which must be a directory (a link to one will do) closed
+  to group and other, since transcripts hold secrets; it refuses a `DIR` that
+  starts with `-`, keeps
+  `.cog-fetch.json` there and refuses keys that would leave `DIR`. An object
+  whose name is in the way of another's (a directory where another is a file, or
+  the reverse) or is too long to write is left out, since an agent chooses the
+  names: the rest is fetched and then it fails with a count and the first key.
+  A write that the disk refuses, and an object that the identity cannot decrypt
+  (its error names the key), stop it at once. The keychain item is returned as
+  stored, and only `fetch` parses it, so an item that is not an identity counts
+  as no key for `key import` and `key new` still refuses while any item exists.
+  `tests/test_cog.zsh` allows the age, archive, keychain and sessions files of
+  `cog/` to use the Keychain, and no file of `gateway/`.
 - The Worker's `/sessions` routes (`cloudflare/worker.ts`), behind the admin
   token and before the `/instances` match, are `PUT` and `GET
 /sessions/objects/KEY` and `GET /sessions/objects?prefix=&cursor=`, on the R2
   binding `SESSIONS` (bucket `cog-sessions`, created by `deploy.sh` when
   `wrangler r2 bucket info` says error 10006). A key is `lima` or `cloudflare`,
   a UUID, then segments of `[A-Za-z0-9._@+=,-]` ending in `.age`, at most 1024
-  characters. A `PUT` needs a `Content-Length` of 1 to 100 MiB (else a
+  characters. A prefix takes an empty segment only as its last, and the client's
+  `validObjectPrefix` matches the Worker's `sessionPrefix`. A `PUT` needs a
+  `Content-Length` of 1 to 100 MiB (else a
   `PolicyError`, 403), overwrites, and answers 204. There is no delete route,
   and other methods answer 405.
 - `cloudflare/deploy.sh`, `cloudflare/context.sh` and `tools/stage_tree.sh` also

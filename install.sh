@@ -111,10 +111,28 @@ unload_sessions() {
 install_sessions() {
     local failure="the gateway is installed and healthy, but the sessions agent was not installed"
     sessions_note="$failure: "
+    plutil -lint "$plist_dir/$sessions_label.plist" >/dev/null || die "${sessions_note}the staged $sessions_label plist is invalid"
+    rm -f "$sessions_plist.previous"
     unload_sessions
+    local had_previous=0
+    if [[ -e $sessions_plist ]]; then
+        ln "$sessions_plist" "$sessions_plist.previous" || die "${sessions_note}could not keep $sessions_plist"
+        had_previous=1
+    fi
     mv -f "$plist_dir/$sessions_label.plist" "$sessions_plist" || die "${sessions_note}could not install $sessions_plist"
-    plutil -lint "$sessions_plist" >/dev/null || die "${sessions_note}$sessions_plist is invalid"
-    launchctl bootstrap "$domain" "$sessions_plist" || die "${sessions_note}launchctl could not load $sessions_plist"
+    if ! launchctl bootstrap "$domain" "$sessions_plist"; then
+        if [[ $had_previous == 1 ]] &&
+            mv -f "$sessions_plist.previous" "$sessions_plist" &&
+            launchctl bootstrap "$domain" "$sessions_plist"; then
+            die "${sessions_note}launchctl could not load the new $sessions_plist; the previous sessions agent was restored"
+        fi
+        if [[ $had_previous == 1 ]]; then
+            die "${sessions_note}launchctl could not load the new $sessions_plist, and the previous sessions agent could not be restored"
+        fi
+        rm -f "$sessions_plist"
+        die "${sessions_note}launchctl could not load $sessions_plist"
+    fi
+    rm -f "$sessions_plist.previous"
 }
 
 gateway_answers() {
@@ -225,7 +243,7 @@ if [[ ${1:-} == --uninstall ]]; then
     if [[ $link_is_ours == 1 ]]; then
         rm -f "$link"
     fi
-    rm -f "$plist" "$sessions_plist" "$binary" "$profile" "$plist.previous" "$binary.previous" "$profile.previous"
+    rm -f "$plist" "$sessions_plist" "$sessions_plist.previous" "$binary" "$profile" "$plist.previous" "$binary.previous" "$profile.previous"
     # SIGKILL and SIGQUIT end the installer without its EXIT trap, which leaves
     # its staging directories.
     rm -rf "$share"/.build.?????? "${plist%/*}"/.cog.??????

@@ -56,9 +56,10 @@ export function validObjectPrefix(prefix: string): boolean {
     prefix
       .split("/")
       .every(
-        (segment) =>
+        (segment, index, segments) =>
           segment !== "." &&
           segment !== ".." &&
+          (segment !== "" || index === segments.length - 1) &&
           /^[A-Za-z0-9._@+=,-]*$/.test(segment),
       )
   );

@@ -13,9 +13,17 @@
 // limitations under the License.
 
 import assert from "node:assert/strict";
-import { existsSync, readFileSync, statSync, writeFileSync } from "node:fs";
+import {
+  existsSync,
+  mkdtempSync,
+  readFileSync,
+  rmSync,
+  statSync,
+  writeFileSync,
+} from "node:fs";
+import os from "node:os";
 import path from "node:path";
-import { test } from "bun:test";
+import { onTestFinished, test } from "bun:test";
 import { Secret } from "../gateway/secret.ts";
 import {
   decrypt,
@@ -27,6 +35,7 @@ import {
   validRecipient,
 } from "./age.ts";
 import { sessionsCommand } from "./commands/sessions.ts";
+import { macKeychain } from "./keychain.ts";
 import { validObjectKey, validObjectPrefix } from "./session-store.ts";
 import {
   captureOutput,
@@ -268,6 +277,18 @@ test("prefixes follow the key alphabet", () => {
   assert.equal(validObjectPrefix("lima/a b"), false);
 });
 
+test.each([
+  ["lima/", true],
+  ["", true],
+  ["/", false],
+  ["lima", true],
+  ["a//b", false],
+  ["/lima", false],
+  ["lima//", false],
+] as const)("prefix %j is valid: %s", (prefix, valid) => {
+  assert.equal(validObjectPrefix(prefix), valid);
+});
+
 test("an object key is the instance, the path and .age", () => {
   assert.equal(
     objectKey(uuid, ".claude/projects/d/s.jsonl"),
@@ -443,6 +464,121 @@ test("key show prints the recipient, and an invalid file is an error", async () 
   writeFileSync(recipientFile(config), "age1junk\n");
   await assert.rejects(sessionsCommand(["key", "show"], context), {
     message: /not an age recipient/,
+  });
+});
+
+test("an item that is not an age identity is no key: import replaces it and new refuses", async () => {
+  const identity = await generateIdentity();
+  const imported = keyContext(`${identity.reveal()}\n`);
+  const junk = fakeKeychain();
+  junk.item = new Secret("not an identity");
+  await sessionsCommand(["key", "import"], imported.context, {
+    keychain: junk,
+  });
+  assert.equal(junk.item.reveal(), identity.reveal());
+  assert.equal(
+    readFileSync(recipientFile(imported.config), "utf8").trim(),
+    await recipientOf(identity),
+  );
+
+  const made = keyContext();
+  const held = fakeKeychain();
+  held.item = new Secret("not an identity");
+  await assert.rejects(
+    sessionsCommand(["key", "new"], made.context, { keychain: held }),
+    { message: /keychain already holds/ },
+  );
+  assert.equal(held.item.reveal(), "not an identity");
+  assert.equal(existsSync(recipientFile(made.config)), false);
+});
+
+function stubSecurity(): { program: string; directory: string } {
+  const directory = mkdtempSync(path.join(os.tmpdir(), "cog-security-"));
+  onTestFinished(() => {
+    rmSync(directory, { recursive: true, force: true });
+  });
+  const program = path.join(directory, "security");
+  writeFileSync(
+    program,
+    `#!/bin/bash
+here=$(dirname "$0")
+printf '%s\\n' "$*" >>"$here/argv"
+case $1 in
+find-generic-password)
+  [ ! -e "$here/fail-find" ] || exit 51
+  [ -e "$here/item" ] || exit 44
+  cat "$here/item"
+  ;;
+-i)
+  read -r verb flag1 flag2 service flag3 account flag4 value
+  [ ! -e "$here/fail-add" ] || exit 161
+  printf '%s %s\\n' "$service" "$account" >"$here/added"
+  [ -e "$here/no-store" ] || printf '%s\\n' "$value" >"$here/item"
+  ;;
+*)
+  exit 2
+  ;;
+esac
+`,
+    { mode: 0o755 },
+  );
+  return { program, directory };
+}
+
+test("the keychain answers null for no item and stores an identity through standard input", async () => {
+  const { program, directory } = stubSecurity();
+  const keychain = macKeychain(program);
+  assert.equal(await keychain.load(), null);
+  const identity = await generateIdentity();
+  await keychain.store(identity);
+  assert.equal((await keychain.load())?.reveal(), identity.reveal());
+  assert.equal(
+    readFileSync(path.join(directory, "added"), "utf8"),
+    "dev.msrl.cog.sessions age-identity\n",
+  );
+  const argv = readFileSync(path.join(directory, "argv"), "utf8");
+  assert.ok(!argv.includes(identity.reveal()));
+  assert.match(
+    argv,
+    /^find-generic-password -s dev\.msrl\.cog\.sessions -a age-identity -w$/m,
+  );
+  assert.match(argv, /^-i$/m);
+});
+
+test("the keychain loads an item that is not an identity as it is stored", async () => {
+  const { program, directory } = stubSecurity();
+  writeFileSync(path.join(directory, "item"), "something else\n");
+  assert.equal((await macKeychain(program).load())?.reveal(), "something else");
+});
+
+test.each([
+  ["exits 0 and keeps the old item", "no-store"],
+  ["fails as on macOS 27", "fail-add"],
+] as const)(
+  "a keychain store that %s is an error that does not show the identity",
+  async (_name, control) => {
+    const { program, directory } = stubSecurity();
+    const older = await generateIdentity();
+    writeFileSync(path.join(directory, "item"), `${older.reveal()}\n`);
+    writeFileSync(path.join(directory, control), "");
+    const identity = await generateIdentity();
+    await assert.rejects(
+      macKeychain(program).store(identity),
+      (error: Error) =>
+        error.message === "cannot store the age identity in the keychain",
+    );
+    assert.equal(
+      readFileSync(path.join(directory, "item"), "utf8").trim(),
+      older.reveal(),
+    );
+  },
+);
+
+test("a failing keychain lookup is an error and not a missing item", async () => {
+  const { program, directory } = stubSecurity();
+  writeFileSync(path.join(directory, "fail-find"), "");
+  await assert.rejects(macKeychain(program).load(), {
+    message: "cannot read the age identity from the keychain",
   });
 });
 

@@ -53,8 +53,14 @@ case ${0##*/} in
         [[ $# == 2 && $1 == -lint ]] || exit 1
         printf 'lint\n' >> "$TEST_STATE/calls"
         [[ ! -f "$TEST_STATE/invalid-plist" ]] || exit 1
-        [[ ! -f "$TEST_STATE/invalid-installed-sessions" ||
-            $2 != */Library/LaunchAgents/dev.msrl.cog.sessions.plist ]] || exit 1
+        if [[ -f $TEST_STATE/invalid-staged-sessions &&
+            $2 == */.cog.*/dev.msrl.cog.sessions.plist ]]; then
+            count=0
+            [[ ! -e $TEST_STATE/count-lint-sessions ]] ||
+                count=$(<"$TEST_STATE/count-lint-sessions")
+            printf '%s\n' "$((count + 1))" > "$TEST_STATE/count-lint-sessions"
+            [[ $((count + 1)) != 2 ]] || exit 1
+        fi
         python3 -I -c \
             'import plistlib, sys; plistlib.load(open(sys.argv[1], "rb"))' "$2"
         ;;
@@ -137,6 +143,10 @@ case ${0##*/} in
                     [[ $2 == "$TEST_DOMAIN" && -f $3 &&
                         ! -e $TEST_STATE/loaded-sessions &&
                         ! -f $TEST_STATE/sessions-bootstrap-fails ]] || exit 1
+                    if [[ -f $TEST_STATE/sessions-bootstrap-fails-once ]]; then
+                        rm "$TEST_STATE/sessions-bootstrap-fails-once"
+                        exit 5
+                    fi
                     python3 -I -c '
 import os, plistlib, sys
 arguments = plistlib.load(open(sys.argv[1], "rb"))["ProgramArguments"]
@@ -329,8 +339,8 @@ def test_first_install(installation: Installation) -> None:
         "health",
         f"bootstrap {DOMAIN} {installation.plist}",
         "health",
-        f"print {SESSIONS_SERVICE}",
         "lint",
+        f"print {SESSIONS_SERVICE}",
         f"bootstrap {DOMAIN} {installation.sessions_plist}",
     ]
     assert installation.link.readlink() == installation.binary
@@ -400,10 +410,10 @@ def test_reinstall_replaces_the_binary_after_the_label_is_released(
         "health",
         f"bootstrap {DOMAIN} {installation.plist}",
         "health",
+        "lint",
         f"print {SESSIONS_SERVICE}",
         f"bootout {SESSIONS_SERVICE}",
         f"print {SESSIONS_SERVICE}",
-        "lint",
         f"bootstrap {DOMAIN} {installation.sessions_plist}",
     ]
 
@@ -1429,16 +1439,78 @@ def test_failed_sessions_bootout_leaves_the_gateway_installed(
     assert not any(path.exists() for path in kept_copies(installation))
 
 
-def test_invalid_installed_sessions_plist_is_reported_after_the_gateway(
+def test_invalid_staged_sessions_plist_leaves_the_running_agent_alone(
     installation: Installation,
 ) -> None:
-    (installation.root / "invalid-installed-sessions").touch()
+    first = installation.run()
+    assert first.returncode == 0, first.stderr
+    before = len(installation.calls)
+    old = installation.sessions_plist.read_bytes()
+    (installation.root / "invalid-staged-sessions").touch()
     result = installation.run()
     assert result.returncode == 1
     assert "the gateway is installed and healthy" in result.stderr
-    assert f"{installation.sessions_plist} is invalid" in result.stderr
-    assert (installation.root / "loaded").is_file()
+    assert "is invalid" in result.stderr
+    assert not any(
+        SESSIONS_LABEL in call and call.startswith(("bootout", "bootstrap"))
+        for call in installation.calls[before:]
+    )
+    assert (installation.root / "loaded-sessions").is_file()
+    assert installation.sessions_plist.read_bytes() == old
+    assert not Path(f"{installation.sessions_plist}.previous").exists()
+
+
+def test_failed_sessions_bootstrap_restores_the_previous_agent(
+    installation: Installation,
+) -> None:
+    first = installation.run()
+    assert first.returncode == 0, first.stderr
+    old = installation.sessions_plist.read_bytes() + b"\n\n"
+    _ = installation.sessions_plist.write_bytes(old)
+    (installation.root / "sessions-bootstrap-fails-once").touch()
+    before = len(installation.calls)
+    result = installation.run()
+    assert result.returncode == 1
+    assert "the gateway is installed and healthy" in result.stderr
+    assert "the previous sessions agent was restored" in result.stderr
+    assert installation.sessions_plist.read_bytes() == old
+    assert (installation.root / "loaded-sessions").is_file()
+    bootstraps = [
+        call
+        for call in installation.calls[before:]
+        if call == f"bootstrap {DOMAIN} {installation.sessions_plist}"
+    ]
+    assert len(bootstraps) == 2
+    assert not Path(f"{installation.sessions_plist}.previous").exists()
+
+
+def test_failed_sessions_bootstrap_on_a_first_install_leaves_no_plist(
+    installation: Installation,
+) -> None:
+    (installation.root / "sessions-bootstrap-fails").touch()
+    result = installation.run()
+    assert result.returncode == 1
+    assert "launchctl could not load" in result.stderr
+    assert "restored" not in result.stderr
+    assert not installation.sessions_plist.exists()
+    assert not Path(f"{installation.sessions_plist}.previous").exists()
     assert not (installation.root / "loaded-sessions").exists()
+
+
+def test_a_leftover_sessions_previous_is_replaced_and_uninstall_removes_it(
+    installation: Installation,
+) -> None:
+    first = installation.run()
+    assert first.returncode == 0, first.stderr
+    leftover = Path(f"{installation.sessions_plist}.previous")
+    _ = leftover.write_text("stale")
+    second = installation.run()
+    assert second.returncode == 0, second.stderr
+    assert not leftover.exists()
+    _ = leftover.write_text("stale")
+    removed = installation.run("--uninstall")
+    assert removed.returncode == 0, removed.stderr
+    assert not leftover.exists()
 
 
 def test_uninstall_removes_the_sessions_agent_and_keeps_its_logs(

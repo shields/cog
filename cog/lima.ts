@@ -13,7 +13,7 @@
 // limitations under the License.
 
 import path from "node:path";
-import { CogError } from "./errors.ts";
+import { CogError, CommandFailed } from "./errors.ts";
 import {
   capture,
   captureBytes,
@@ -65,17 +65,20 @@ export interface Lima {
   ): Promise<void>;
   shellOutput(name: string, command: readonly string[]): Promise<string>;
   // A guest is not trusted: a call is killed when its output or its time
-  // passes the limits.
+  // passes the limits, and its standard error stays off the terminal except for
+  // a cleaned excerpt of a failed call.
   runScript(
     name: string,
     script: string,
     limits: CaptureLimits,
   ): Promise<string>;
+  // Null when the file is gone, as a transcript can be between the listing and
+  // the read.
   readHomeFile(
     name: string,
     relative: string,
     limits: CaptureLimits,
-  ): Promise<Uint8Array>;
+  ): Promise<Uint8Array | null>;
   // What the other end of a pipe runs, for pipe().
   shellArgv(
     name: string,
@@ -99,6 +102,10 @@ export function findLimactl(): string {
   }
   return path.resolve(found);
 }
+
+const guestStderrBytes = 2048;
+
+const missingFileStatus = 66;
 
 export function createLima(limactl: string): Lima {
   const label = (subcommand: string): RunOptions => ({
@@ -176,11 +183,20 @@ export function createLima(limactl: string): Lima {
       )
         .split("\n")
         .includes(name),
+    // A directory without lima.yaml has no .Config, which the template must
+    // skip, or limactl exits 1.
     hasGatewaySocket: async (name, socket) => {
-      const forwards = await output("list", [
-        "--format",
-        '{{range .Config.PortForwards}}{{if .Reverse}}{{printf "%s\\t%s\\n" $.Name .HostSocket}}{{end}}{{end}}',
-      ]);
+      const forwards = await capture(
+        [
+          limactl,
+          "--log-level",
+          "error",
+          "list",
+          "--format",
+          '{{if .Config}}{{range .Config.PortForwards}}{{if .Reverse}}{{printf "%s\\t%s\\n" $.Name .HostSocket}}{{end}}{{end}}{{end}}',
+        ],
+        label("list"),
+      );
       return forwards.split("\n").includes(`${name}\t${socket}`);
     },
     isProtected: async (name) =>
@@ -223,25 +239,37 @@ export function createLima(limactl: string): Lima {
         shellArgv(name, [
           "bash",
           "-c",
-          'script=$(cat) && exec bash -c "$script"',
+          'script=$(cat) && [ -n "$script" ] && exec bash -c "$script"',
         ]),
         {
           ...label("shell"),
           ...limits,
+          stderrBytes: guestStderrBytes,
           stdin: Buffer.from(script),
         },
       ),
-    readHomeFile: (name, relative, limits) =>
-      captureBytes(
-        shellArgv(name, [
-          "bash",
-          "-c",
-          'cd && exec cat -- "$1"',
-          "bash",
-          relative,
-        ]),
-        { ...label("shell"), ...limits },
-      ),
+    readHomeFile: async (name, relative, limits) => {
+      try {
+        return await captureBytes(
+          shellArgv(name, [
+            "bash",
+            "-c",
+            `cd && { [ -e "$1" ] || exit ${String(missingFileStatus)}; } && exec cat -- "$1"`,
+            "bash",
+            relative,
+          ]),
+          { ...label("shell"), ...limits, stderrBytes: guestStderrBytes },
+        );
+      } catch (error) {
+        if (
+          error instanceof CommandFailed &&
+          error.status === missingFileStatus
+        ) {
+          return null;
+        }
+        throw error;
+      }
+    },
     shellArgv,
     pipeInto: (producer, name, command, options = {}) =>
       pipe(producer, shellArgv(name, command), {

@@ -13,6 +13,7 @@
 // limitations under the License.
 
 import { locations, type Control } from "../../gateway/control.ts";
+import type { Secret } from "../../gateway/secret.ts";
 import {
   generateIdentity,
   isConfigured,
@@ -58,6 +59,7 @@ export interface SessionsOptions {
   readonly keychain?: Keychain;
   readonly store?: (config: Config) => SessionStore;
   readonly now?: () => Date;
+  readonly vmBudget?: number;
 }
 
 export type SessionsContext = Pick<Context, "config" | "env" | "lima"> & {
@@ -91,6 +93,7 @@ function archiveDeps(
     instance: latest(context),
     store: () => (options.store ?? connectStore)(context.config),
     ...(options.now === undefined ? {} : { now: options.now }),
+    ...(options.vmBudget === undefined ? {} : { vmBudget: options.vmBudget }),
   };
 }
 
@@ -252,13 +255,29 @@ async function fetchCommand(
   options: SessionsOptions,
 ): Promise<void> {
   const [directory, ...extra] = args;
-  if (directory === undefined || directory === "" || extra.length > 0) {
+  if (
+    directory === undefined ||
+    directory === "" ||
+    directory.startsWith("-") ||
+    extra.length > 0
+  ) {
     throw new CogError("usage: cog sessions fetch DIR");
   }
-  const identity = await (options.keychain ?? macKeychain()).load();
-  if (identity === null) {
+  const held = await (options.keychain ?? macKeychain()).load();
+  if (held === null) {
     throw new CogError(
       "the keychain has no age identity; run cog sessions key import",
+    );
+  }
+  let identity: Secret;
+  try {
+    identity = await parseIdentity(held.reveal());
+  } catch (error) {
+    if (!(error instanceof CogError)) {
+      throw error;
+    }
+    throw new CogError(
+      "the keychain item is not an age identity; run cog sessions key import",
     );
   }
   const store = (options.store ?? connectStore)(context.config);

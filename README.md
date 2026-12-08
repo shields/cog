@@ -36,8 +36,9 @@ directory of `limactl` first on its `PATH` and, if `LIMA_HOME` is set when you
 run the installer, that directory as `LIMA_HOME`; reinstall after moving
 either. It writes `~/Library/Logs/dev.msrl.cog.sessions.out` and `.err`. If
 loading it fails, the installer exits 1 and says that the gateway is installed
-and healthy; the gateway is not rolled back. Without a configured session
-archive the pull exits at once and does nothing.
+and healthy; the gateway is not rolled back, and on a reinstall the previous
+sessions agent is loaded again, which the message says. Without a configured
+session archive the pull exits at once and does nothing.
 
 The gateway runs under a Seatbelt profile (`gateway/gateway.sb`, installed as
 `~/.local/share/cog/gateway.sb`) through `sandbox-exec`. In
@@ -960,40 +961,59 @@ writes the recipient file. It refuses to replace a different key unless given
   the gateway knows, or the named ones. For each file in a VM's
   `~/.claude/projects` and `~/.codex/sessions` whose size changed, it uploads
   the content up to the last newline, since a transcript may end in a line that
-  is still being written. A grown transcript replaces its object. Stopped VMs
+  is still being written. A grown transcript replaces its object; one that
+  shrank keeps it and goes to `lima/INSTANCE-UUID/versions/TIME/PATH.age`
+  instead, so that nothing archived is lost. A transcript that is deleted during
+  the pull is passed over. Stopped VMs
   are skipped and never started. It exits 1 if any VM failed, after trying the
-  others. `--if-configured` exits 0 and does nothing when there is no key.
+  others. `--if-configured` exits 0 and does nothing when there is no key. A
+  VM gets 10 minutes of reads and uploads in a pull, so a large backlog is
+  saved over several pulls: the pull starts no further transcript of that VM,
+  fails for it with the count that is left, and the next one goes on. What the
+  guest writes on standard error is not shown unless a call fails, and then
+  only a short excerpt with every character outside printable ASCII replaced
+  by `?`, since the guest chooses it.
 - `cog sessions status` shows the recipient, the last attempt and success and
   each VM's last result.
 - `cog sessions fetch DIR` downloads the objects whose etag changed, decrypts
   them with the keychain identity and writes the transcripts under `DIR`, in
-  directories of mode 700 and files of mode 600.
+  directories of mode 700 and files of mode 600. A missing `DIR` is made
+  with mode 700, and an existing one must already be closed to other users
+  (`chmod 700 DIR`) and is never changed. It refuses a `DIR` that starts with
+  `-`. An object
+  that cannot be placed, because an agent named one transcript as the
+  directory of another or gave it a name that is too long to write, is left
+  out: the rest is fetched, and then it fails with the count and the first key.
 
 The installer's LaunchAgent `dev.msrl.cog.sessions` runs `pull --if-configured`
 every 15 minutes. `cog ls` prints a line on standard error when no pull has
-succeeded for 45 minutes. `cog rm NAME` first pulls that VM and refuses to
-delete it if the pull fails or the VM is stopped; `cog rm --discard-sessions
-NAME` deletes without saving. A transcript over 100 MiB cannot be stored: the
-pull saves the rest of the VM and then fails for it, until that file is gone,
-so `cog rm` of the VM needs `--discard-sessions`. A transcript whose path
-holds a character other than letters, digits and `._@+=,-` is handled the same
-way.
+succeeded for 45 minutes, and fails after the list when the archive's status
+file is damaged. `cog rm NAME` first pulls that VM and refuses to delete it if
+the pull fails or the VM is stopped; `cog rm --discard-sessions NAME` deletes
+without saving. A transcript over 100 MiB cannot be stored: the pull saves the
+rest of the VM and then fails for it, until that file is gone, so `cog rm` of
+the VM needs `--discard-sessions`. A transcript whose path holds a character
+other than letters, digits and `._@+=,-` is handled the same way.
 
 Objects are `lima/INSTANCE-UUID/PATH.age`, where PATH is relative to the VM's
 home, and `lima/INSTANCE-UUID/sessions.json.age`, a manifest that maps each
 session id to `{agent, cwd, repository, source}`. `repository` is
-`host/owner/repo`, from the clone's `origin` (userinfo dropped, so a token in
-the URL is never stored) or, failing that, from a working directory under
-`.../src/github.com/OWNER/REPO` (`source` is `origin` or `path`). To analyse,
-run `cog sessions fetch DIR` and point a tool such as ccusage at the
-transcripts, joining on the manifest.
+`host/owner/repo`, with the host in lower case and the owner and repository
+spelled as the remote spells them, from the clone's `origin` (userinfo dropped,
+so a token in the URL is never stored) or, failing that, from a working
+directory under `.../src/github.com/OWNER/REPO` (`source` is `origin` or
+`path`). To analyse, run `cog sessions fetch DIR` and point a tool such as
+ccusage at the transcripts, joining on the manifest. A compressed Codex rollout
+(`.jsonl.zst`) is saved whole; in a guest without `zstd` its session has no
+working directory or repository.
 
-Replacing the key (`key import --replace` with another identity, or `key new` after
-removing the recipient file) makes the next pull send every transcript and the
-manifest of the running VMs again under the new key. The objects of VMs that no
-longer exist stay readable only with their old key, and cog cannot delete them:
-`fetch` stops at the first object that it cannot decrypt and names it, so
-remove those objects in the Cloudflare dashboard.
+Replacing the key (`key import --replace` with another identity, or `key new`
+after removing both the recipient file and the keychain item) makes the next
+pull send every transcript and the manifest of the running VMs again under the
+new key. The objects of VMs that no longer exist stay readable only with their
+old key, and cog cannot delete them: `fetch` stops at the first object that it
+cannot decrypt and names it, so remove those objects in the Cloudflare
+dashboard.
 
 ## What is isolated
 
@@ -1242,6 +1262,16 @@ public repository. Then check:
   a VM whose nftables table is deleted, `curl -m3 host.lima.internal:17443`
   still fails. After `cog proxy disable`, `c` on the Mac uses its own login
   again and nothing listens on the port.
+- With the Worker deployed and `cog cloud config` run, `cog sessions key new`
+  prints a recipient. After `claude -p hi` in a running VM, `cog sessions pull`
+  saves its transcript (which runs `guest/list-sessions.sh` in a real guest),
+  `cog sessions status` lists the VM as saved, and `cog sessions fetch DIR`
+  writes the transcript and `sessions.json` under `DIR`.
+  `launchctl print gui/$UID/dev.msrl.cog.sessions` lists the agent,
+  `~/Library/Logs/dev.msrl.cog.sessions.err` has no line after a load, and
+  `cog rm t1` saves the VM first and refuses to delete it while it is stopped.
+  With `jq` moved aside in the guest, `cog sessions pull` fails and prints one
+  `limactl shell:` line that names it, and nothing else of the guest's.
 
 ## Cloudflare containers
 
