@@ -17,6 +17,7 @@ import path from "node:path";
 import configureGithubAccess from "../guest/configure-github-access.sh" with { type: "text" };
 import githubGatewayCredential from "../guest/github-gateway-credential" with { type: "text" };
 import installPushInstructions from "../guest/install-push-instructions.sh" with { type: "text" };
+import listSessionsText from "../guest/list-sessions.sh" with { type: "text" };
 import resetIdentity from "../guest/reset-identity.sh" with { type: "text" };
 import setupGithubGateway from "../guest/setup-github-gateway" with { type: "text" };
 import setupModelGateway from "../guest/setup-model-gateway" with { type: "text" };
@@ -26,6 +27,8 @@ import limaTemplate from "../lima/dev.yaml" with { type: "text" };
 import stageTree from "../tools/stage_tree.sh" with { type: "text" };
 
 export { limaTemplate, stageTree };
+
+export const listSessions = listSessionsText;
 
 export interface ResourceFile {
   readonly name: string;
@@ -37,6 +40,7 @@ export const guestFiles: readonly ResourceFile[] = [
   { name: "configure-github-access.sh", text: configureGithubAccess },
   { name: "github-gateway-credential", text: githubGatewayCredential },
   { name: "install-push-instructions.sh", text: installPushInstructions },
+  { name: "list-sessions.sh", text: listSessionsText },
   { name: "reset-identity.sh", text: resetIdentity },
   { name: "setup-github-gateway", text: setupGithubGateway },
   { name: "setup-model-gateway", text: setupModelGateway },

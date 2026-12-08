@@ -30,6 +30,8 @@ REPO = Path(__file__).resolve().parents[1]
 LABEL = "dev.msrl.cog.gateway"
 DOMAIN = f"gui/{os.getuid()}"
 SERVICE = f"{DOMAIN}/{LABEL}"
+SESSIONS_LABEL = "dev.msrl.cog.sessions"
+SESSIONS_SERVICE = f"{DOMAIN}/{SESSIONS_LABEL}"
 
 STUB = r"""#!/bin/bash
 set -euo pipefail
@@ -51,6 +53,8 @@ case ${0##*/} in
         [[ $# == 2 && $1 == -lint ]] || exit 1
         printf 'lint\n' >> "$TEST_STATE/calls"
         [[ ! -f "$TEST_STATE/invalid-plist" ]] || exit 1
+        [[ ! -f "$TEST_STATE/invalid-installed-sessions" ||
+            $2 != */Library/LaunchAgents/dev.msrl.cog.sessions.plist ]] || exit 1
         python3 -I -c \
             'import plistlib, sys; plistlib.load(open(sys.argv[1], "rb"))' "$2"
         ;;
@@ -96,7 +100,12 @@ case ${0##*/} in
         printf '%s\n' "$*" >> "$TEST_STATE/calls"
         case $1 in
             print)
-                [[ $# == 2 && $2 == "$TEST_SERVICE" ]] || exit 1
+                [[ $# == 2 ]] || exit 1
+                if [[ $2 == "$TEST_SESSIONS_SERVICE" ]]; then
+                    [[ -f $TEST_STATE/loaded-sessions ]] || exit 1
+                    exit 0
+                fi
+                [[ $2 == "$TEST_SERVICE" ]] || exit 1
                 if [[ -f $TEST_STATE/unloading ]]; then
                     remaining=$(<"$TEST_STATE/unloading")
                     if (( remaining == 0 )); then
@@ -108,6 +117,12 @@ case ${0##*/} in
                 [[ -f $TEST_STATE/loaded ]] || exit 1
                 ;;
             bootout)
+                if [[ $# == 2 && $2 == "$TEST_SESSIONS_SERVICE" ]]; then
+                    [[ -f $TEST_STATE/loaded-sessions &&
+                        ! -f $TEST_STATE/sessions-bootout-fails ]] || exit 1
+                    rm "$TEST_STATE/loaded-sessions"
+                    exit 0
+                fi
                 [[ $# == 2 && $2 == "$TEST_SERVICE" &&
                     -f $TEST_STATE/loaded ]] || exit 1
                 printf '%s\n' "${TEST_UNLOAD_DELAY:-0}" > "$TEST_STATE/unloading"
@@ -118,6 +133,17 @@ case ${0##*/} in
                 fi
                 ;;
             bootstrap)
+                if [[ $# == 3 && ${3##*/} == dev.msrl.cog.sessions.plist ]]; then
+                    [[ $2 == "$TEST_DOMAIN" && -f $3 &&
+                        ! -e $TEST_STATE/loaded-sessions &&
+                        ! -f $TEST_STATE/sessions-bootstrap-fails ]] || exit 1
+                    python3 -I -c '
+import os, plistlib, sys
+arguments = plistlib.load(open(sys.argv[1], "rb"))["ProgramArguments"]
+sys.exit(not os.access(arguments[0], os.X_OK))' "$3" || exit 1
+                    : > "$TEST_STATE/loaded-sessions"
+                    exit 0
+                fi
                 [[ $# == 3 && $2 == "$TEST_DOMAIN" && -f $3 &&
                     ! -e $TEST_STATE/loaded ]] || exit 1
                 if [[ -f $TEST_STATE/bootstrap-fails-once ]]; then
@@ -180,6 +206,10 @@ class Installation:
         return self.home / f"Library/LaunchAgents/{LABEL}.plist"
 
     @property
+    def sessions_plist(self) -> Path:
+        return self.home / f"Library/LaunchAgents/{SESSIONS_LABEL}.plist"
+
+    @property
     def profile(self) -> Path:
         return self.home / ".local/share/cog/gateway.sb"
 
@@ -225,6 +255,7 @@ class Installation:
                 "TEST_REPO": str(REPO),
                 "TEST_DOMAIN": DOMAIN,
                 "TEST_SERVICE": SERVICE,
+                "TEST_SESSIONS_SERVICE": SESSIONS_SERVICE,
                 **overrides,
             },
             stdin=subprocess.DEVNULL,
@@ -281,6 +312,10 @@ def installed(installation: Installation) -> list[Path]:
     return sorted(installation.binary.parent.iterdir())
 
 
+def agent_plists(installation: Installation) -> list[Path]:
+    return sorted(installation.plist.parent.iterdir())
+
+
 def test_first_install(installation: Installation) -> None:
     result = installation.run()
     assert result.returncode == 0, result.stderr
@@ -288,17 +323,24 @@ def test_first_install(installation: Installation) -> None:
         "install deps",
         "build",
         "lint",
+        "lint",
         "sandbox-exec",
         f"print {SERVICE}",
         "health",
         f"bootstrap {DOMAIN} {installation.plist}",
         "health",
+        f"print {SESSIONS_SERVICE}",
+        "lint",
+        f"bootstrap {DOMAIN} {installation.sessions_plist}",
     ]
     assert installation.link.readlink() == installation.binary
     assert os.access(installation.binary, os.X_OK)
     assert installation.logs.is_dir()
     assert installed(installation) == [installation.binary, installation.profile]
-    assert list(installation.plist.parent.iterdir()) == [installation.plist]
+    assert agent_plists(installation) == [
+        installation.plist,
+        installation.sessions_plist,
+    ]
     real = installation.real
     with installation.plist.open("rb") as stream:
         assert plistlib.load(stream) == {
@@ -346,6 +388,7 @@ def test_reinstall_replaces_the_binary_after_the_label_is_released(
         "install deps",
         "build",
         "lint",
+        "lint",
         "sandbox-exec",
         f"print {SERVICE}",
         f"bootout {SERVICE}",
@@ -357,6 +400,11 @@ def test_reinstall_replaces_the_binary_after_the_label_is_released(
         "health",
         f"bootstrap {DOMAIN} {installation.plist}",
         "health",
+        f"print {SESSIONS_SERVICE}",
+        f"bootout {SESSIONS_SERVICE}",
+        f"print {SESSIONS_SERVICE}",
+        "lint",
+        f"bootstrap {DOMAIN} {installation.sessions_plist}",
     ]
 
 
@@ -369,7 +417,7 @@ def test_reinstall_waits_for_a_gateway_that_finishes_its_requests(
     second = installation.run(TEST_UNLOAD_DELAY="120")
     assert second.returncode == 0, second.stderr
     assert installation.calls[offset:].count("sleep 0.1") == 120
-    assert installation.calls[-2:] == [
+    assert installation.calls[-7:-5] == [
         f"bootstrap {DOMAIN} {installation.plist}",
         "health",
     ]
@@ -411,7 +459,10 @@ def test_bad_plist_leaves_the_running_install_alone(installation: Installation) 
     assert (installation.root / "loaded").is_file()
     assert f"bootout {SERVICE}" not in installation.calls
     assert installed(installation) == [installation.binary, installation.profile]
-    assert list(installation.plist.parent.iterdir()) == [installation.plist]
+    assert agent_plists(installation) == [
+        installation.plist,
+        installation.sessions_plist,
+    ]
 
 
 def test_failing_profile_validation_leaves_the_running_install_alone(
@@ -433,7 +484,10 @@ def test_failing_profile_validation_leaves_the_running_install_alone(
     assert (installation.root / "loaded").is_file()
     assert f"bootout {SERVICE}" not in installation.calls
     assert installed(installation) == [installation.binary, installation.profile]
-    assert list(installation.plist.parent.iterdir()) == [installation.plist]
+    assert agent_plists(installation) == [
+        installation.plist,
+        installation.sessions_plist,
+    ]
 
 
 def test_installed_profile_is_the_repository_profile(
@@ -949,7 +1003,10 @@ def test_healthy_install_leaves_no_kept_copies(installation: Installation) -> No
     assert second.returncode == 0, second.stderr
     assert not any(path.exists() for path in kept_copies(installation))
     assert installed(installation) == [installation.binary, installation.profile]
-    assert list(installation.plist.parent.iterdir()) == [installation.plist]
+    assert agent_plists(installation) == [
+        installation.plist,
+        installation.sessions_plist,
+    ]
 
 
 def test_unhealthy_new_build_restores_the_previous_gateway(
@@ -1229,3 +1286,199 @@ def test_uninstall_keeps_a_file_it_did_not_create(installation: Installation) ->
     assert removed.returncode == 1
     assert "not empty" in removed.stderr
     assert notes.read_text() == "not ours\n"
+
+
+def sessions_document(installation: Installation) -> dict[str, object]:
+    with installation.sessions_plist.open("rb") as stream:
+        return cast("dict[str, object]", plistlib.load(stream))
+
+
+def test_sessions_agent_runs_the_pull_on_a_timer_without_the_sandbox(
+    installation: Installation,
+) -> None:
+    result = installation.run()
+    assert result.returncode == 0, result.stderr
+    assert sessions_document(installation) == {
+        "Label": SESSIONS_LABEL,
+        "ProgramArguments": [
+            str(installation.real / ".local/share/cog/cog"),
+            "sessions",
+            "pull",
+            "--if-configured",
+        ],
+        "WorkingDirectory": "/",
+        "EnvironmentVariables": {
+            "PATH": ":".join(
+                [
+                    str(installation.tools),
+                    "/opt/homebrew/bin",
+                    "/usr/local/bin",
+                    "/usr/bin",
+                    "/bin",
+                    "/usr/sbin",
+                    "/sbin",
+                ]
+            )
+        },
+        "RunAtLoad": True,
+        "StartInterval": 900,
+        "ExitTimeOut": 30,
+        "StandardOutPath": str(installation.logs / f"{SESSIONS_LABEL}.out"),
+        "StandardErrorPath": str(installation.logs / f"{SESSIONS_LABEL}.err"),
+    }
+    assert (installation.root / "loaded-sessions").is_file()
+    assert (installation.root / "loaded").is_file()
+    assert str(REPO) not in installation.sessions_plist.read_text()
+
+
+def test_sessions_agent_gets_the_resolved_lima_home(
+    installation: Installation,
+) -> None:
+    target = installation.root / "volume & <lima>"
+    target.mkdir()
+    (installation.root / "lima-link").symlink_to(target)
+    result = installation.run(LIMA_HOME=str(installation.root / "lima-link"))
+    assert result.returncode == 0, result.stderr
+    environment = cast(
+        "dict[str, str]", sessions_document(installation)["EnvironmentVariables"]
+    )
+    assert environment["LIMA_HOME"] == str(target.resolve())
+    assert environment["PATH"].startswith(f"{installation.tools}:")
+    assert "LIMA_HOME" not in installation.plist.read_text()
+
+
+def test_sessions_agent_gets_no_lima_home_when_none_is_set(
+    installation: Installation,
+) -> None:
+    result = installation.run()
+    assert result.returncode == 0, result.stderr
+    environment = cast(
+        "dict[str, str]", sessions_document(installation)["EnvironmentVariables"]
+    )
+    assert list(environment) == ["PATH"]
+
+
+@pytest.mark.parametrize("value", ["relative/lima", "/lima\nhome", "/does/not/exist"])
+def test_unusable_lima_home_is_refused_before_anything_changes(
+    installation: Installation, value: str
+) -> None:
+    result = installation.run(LIMA_HOME=value)
+    assert result.returncode == 1
+    assert "LIMA_HOME" in result.stderr or "cannot resolve" in result.stderr
+    assert not installation.binary.exists()
+    assert not installation.sessions_plist.exists()
+    assert f"bootstrap {DOMAIN} {installation.plist}" not in installation.calls
+
+
+def test_reinstall_replaces_the_loaded_sessions_agent(
+    installation: Installation,
+) -> None:
+    first = installation.run()
+    assert first.returncode == 0, first.stderr
+    before = installation.calls
+    second = installation.run()
+    assert second.returncode == 0, second.stderr
+    calls = installation.calls[len(before) :]
+    assert calls.index(f"bootout {SESSIONS_SERVICE}") > calls.index(
+        f"bootstrap {DOMAIN} {installation.plist}"
+    )
+    assert calls[-1] == f"bootstrap {DOMAIN} {installation.sessions_plist}"
+    assert (installation.root / "loaded-sessions").is_file()
+
+
+def test_sessions_agent_is_not_installed_when_the_gateway_is_unhealthy(
+    installation: Installation,
+) -> None:
+    (installation.root / "unhealthy-new").touch()
+    result = installation.run()
+    assert result.returncode == 1
+    assert not installation.sessions_plist.exists()
+    assert not (installation.root / "loaded-sessions").exists()
+    assert not any(SESSIONS_LABEL in call for call in installation.calls)
+
+
+def test_failed_sessions_bootstrap_leaves_the_gateway_installed(
+    installation: Installation,
+) -> None:
+    previous = install_two_builds(installation)
+    _ = (installation.root / "build").write_text("third")
+    (installation.root / "sessions-bootstrap-fails").touch()
+    result = installation.run()
+    assert result.returncode == 1
+    assert "the gateway is installed and healthy" in result.stderr
+    assert "launchctl could not load" in result.stderr
+    assert "restoring" not in result.stderr
+    assert (installation.root / "loaded").is_file()
+    assert snapshot(installation) != previous
+    assert installation.link.readlink() == installation.binary
+    assert not any(path.exists() for path in kept_copies(installation))
+    assert not (installation.root / "loaded-sessions").exists()
+
+
+def test_failed_sessions_bootout_leaves_the_gateway_installed(
+    installation: Installation,
+) -> None:
+    first = installation.run()
+    assert first.returncode == 0, first.stderr
+    (installation.root / "sessions-bootout-fails").touch()
+    second = installation.run()
+    assert second.returncode == 1
+    assert "the gateway is installed and healthy" in second.stderr
+    assert f"could not unload {SESSIONS_LABEL}" in second.stderr
+    assert (installation.root / "loaded").is_file()
+    assert not any(path.exists() for path in kept_copies(installation))
+
+
+def test_invalid_installed_sessions_plist_is_reported_after_the_gateway(
+    installation: Installation,
+) -> None:
+    (installation.root / "invalid-installed-sessions").touch()
+    result = installation.run()
+    assert result.returncode == 1
+    assert "the gateway is installed and healthy" in result.stderr
+    assert f"{installation.sessions_plist} is invalid" in result.stderr
+    assert (installation.root / "loaded").is_file()
+    assert not (installation.root / "loaded-sessions").exists()
+
+
+def test_uninstall_removes_the_sessions_agent_and_keeps_its_logs(
+    installation: Installation,
+) -> None:
+    first = installation.run()
+    assert first.returncode == 0, first.stderr
+    _ = (installation.logs / f"{SESSIONS_LABEL}.err").write_text("kept\n")
+    before = len(installation.calls)
+    removed = installation.run("--uninstall")
+    assert removed.returncode == 0, removed.stderr
+    calls = installation.calls[before:]
+    assert calls.index(f"bootout {SESSIONS_SERVICE}") < calls.index(
+        f"bootout {SERVICE}"
+    )
+    assert not installation.sessions_plist.exists()
+    assert not installation.plist.exists()
+    assert not (installation.root / "loaded-sessions").exists()
+    assert (installation.logs / f"{SESSIONS_LABEL}.err").read_text() == "kept\n"
+    assert installation.plist.parent.is_dir()
+    assert not list(installation.plist.parent.iterdir())
+
+
+def test_uninstall_without_a_loaded_sessions_agent_removes_its_plist(
+    installation: Installation,
+) -> None:
+    first = installation.run()
+    assert first.returncode == 0, first.stderr
+    (installation.root / "loaded-sessions").unlink()
+    removed = installation.run("--uninstall")
+    assert removed.returncode == 0, removed.stderr
+    assert f"bootout {SESSIONS_SERVICE}" not in installation.calls
+    assert not installation.sessions_plist.exists()
+
+
+def test_directory_at_the_sessions_plist_path_is_refused(
+    installation: Installation,
+) -> None:
+    installation.sessions_plist.mkdir(parents=True)
+    result = installation.run()
+    assert result.returncode == 1
+    assert "unexpected cog installation paths" in result.stderr
+    assert not installation.calls

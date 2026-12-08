@@ -90,6 +90,33 @@ unload() {
     fi
 }
 
+# launchd releases the label of an agent that is being booted out only once the
+# process has exited, which for a pull in flight is a signal away.
+unload_sessions() {
+    if launchctl print "$sessions_service" >/dev/null 2>&1; then
+        launchctl bootout "$sessions_service" || die "${sessions_note}could not unload $sessions_label"
+        local attempt
+        for ((attempt = 0; attempt < (sessions_exit_timeout + 10) * 10; ++attempt)); do
+            if ! launchctl print "$sessions_service" >/dev/null 2>&1; then
+                return 0
+            fi
+            sleep 0.1
+        done
+        die "${sessions_note}timed out waiting for $sessions_label to unload"
+    fi
+}
+
+# The gateway is already installed and healthy by now and stays so when this
+# fails.
+install_sessions() {
+    local failure="the gateway is installed and healthy, but the sessions agent was not installed"
+    sessions_note="$failure: "
+    unload_sessions
+    mv -f "$plist_dir/$sessions_label.plist" "$sessions_plist" || die "${sessions_note}could not install $sessions_plist"
+    plutil -lint "$sessions_plist" >/dev/null || die "${sessions_note}$sessions_plist is invalid"
+    launchctl bootstrap "$domain" "$sessions_plist" || die "${sessions_note}launchctl could not load $sessions_plist"
+}
+
 gateway_answers() {
     "$1" gateway health >/dev/null 2>&1 </dev/null
 }
@@ -180,19 +207,25 @@ profile=$share/gateway.sb
 link=$HOME/bin/cog
 plist=$HOME/Library/LaunchAgents/$label.plist
 logs=$HOME/Library/Logs
+sessions_label=dev.msrl.cog.sessions
+sessions_exit_timeout=30
+sessions_note=
+sessions_service=$domain/$sessions_label
+sessions_plist=$HOME/Library/LaunchAgents/$sessions_label.plist
 
-[[ ! -L $share && ! -d $binary && ! -d $plist && ! -d $profile ]] || die "unexpected cog installation paths"
+[[ ! -L $share && ! -d $binary && ! -d $plist && ! -d $profile && ! -d $sessions_plist ]] || die "unexpected cog installation paths"
 link_is_ours=0
 if [[ -L $link && $(readlink "$link") == "$binary" ]]; then
     link_is_ours=1
 fi
 
 if [[ ${1:-} == --uninstall ]]; then
+    unload_sessions
     unload
     if [[ $link_is_ours == 1 ]]; then
         rm -f "$link"
     fi
-    rm -f "$plist" "$binary" "$profile" "$plist.previous" "$binary.previous" "$profile.previous"
+    rm -f "$plist" "$sessions_plist" "$binary" "$profile" "$plist.previous" "$binary.previous" "$profile.previous"
     # SIGKILL and SIGQUIT end the installer without its EXIT trap, which leaves
     # its staging directories.
     rm -rf "$share"/.build.?????? "${plist%/*}"/.cog.??????
@@ -300,6 +333,58 @@ ${xml_arguments}        <string>$(xml "$real_share/cog")</string>
 EOF
 plutil -lint "$plist_dir/$label.plist" >/dev/null || die "the generated LaunchAgent plist is invalid"
 
+# The pull runs the CLI, which is not sandboxed, so this agent has no profile.
+# launchd gives agents a bare PATH, which lacks the directory of limactl.
+sessions_path=/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin
+lima_path=$(command -v limactl)
+lima_bin=${lima_path%/*}
+check_path "$lima_bin" "the directory of limactl"
+[[ $lima_bin != *:* ]] || die "the directory of limactl must not contain a colon"
+sessions_path=$lima_bin:$sessions_path
+sessions_environment="        <key>PATH</key>
+        <string>$(xml "$sessions_path")</string>
+"
+if [[ -n ${LIMA_HOME:-} ]]; then
+    check_path "$LIMA_HOME" "LIMA_HOME"
+    real_lima_home=$(real_dir "$LIMA_HOME")
+    sessions_environment+="        <key>LIMA_HOME</key>
+        <string>$(xml "$real_lima_home")</string>
+"
+fi
+cat >"$plist_dir/$sessions_label.plist" <<EOF
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>Label</key>
+    <string>$sessions_label</string>
+    <key>ProgramArguments</key>
+    <array>
+        <string>$(xml "$real_share/cog")</string>
+        <string>sessions</string>
+        <string>pull</string>
+        <string>--if-configured</string>
+    </array>
+    <key>WorkingDirectory</key>
+    <string>/</string>
+    <key>EnvironmentVariables</key>
+    <dict>
+${sessions_environment}    </dict>
+    <key>RunAtLoad</key>
+    <true/>
+    <key>StartInterval</key>
+    <integer>900</integer>
+    <key>ExitTimeOut</key>
+    <integer>$sessions_exit_timeout</integer>
+    <key>StandardOutPath</key>
+    <string>$xml_home/Library/Logs/$sessions_label.out</string>
+    <key>StandardErrorPath</key>
+    <string>$xml_home/Library/Logs/$sessions_label.err</string>
+</dict>
+</plist>
+EOF
+plutil -lint "$plist_dir/$sessions_label.plist" >/dev/null || die "the generated sessions LaunchAgent plist is invalid"
+
 validation=$(
     cd / &&
         unset COG_ROOT COG_BASE &&
@@ -341,6 +426,8 @@ if wait_healthy; then
     swapping=0
     rm -f "$binary.previous" "$profile.previous" "$plist.previous"
     printf 'Installed %s; the gateway is ready.\n' "$link"
+    install_sessions
+    printf 'Installed %s; sessions are pulled every 15 minutes.\n' "$sessions_label"
     exit 0
 fi
 exit 1

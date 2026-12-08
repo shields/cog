@@ -12,7 +12,6 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-import { readFileSync, statSync } from "node:fs";
 import path from "node:path";
 import { AppAuth, DeviceFlowError } from "../../gateway/auth.ts";
 import {
@@ -20,35 +19,17 @@ import {
   normalizeRepository,
   parseGrants,
 } from "../../gateway/policy.ts";
+import {
+  cloudFetch,
+  connectionFiles,
+  origin,
+  readConnection,
+} from "../cloud-connection.ts";
 import type { Config } from "../config.ts";
 import { CogError } from "../errors.ts";
-import { Secret } from "../../gateway/secret.ts";
 import { writeSecretFile } from "../secrets.ts";
 
 const usage = "usage: cog cloud";
-
-function origin(address: string): string {
-  const url = URL.parse(address);
-  if (
-    url?.protocol !== "https:" ||
-    address !== address.trim() ||
-    !/^https:\/\/[^/?#@\\\s]+\/?$/i.test(address)
-  ) {
-    throw new CogError("Cloudflare URL must be a bare HTTPS origin");
-  }
-  return url.origin;
-}
-
-function readConfigFile(file: string, message: string): string {
-  try {
-    if (statSync(file).isFile()) {
-      return readFileSync(file, "utf8").trim();
-    }
-  } catch {
-    throw new CogError(message);
-  }
-  throw new CogError(message);
-}
 
 const policyFailures = new Set([
   "invalid VM name",
@@ -88,24 +69,8 @@ async function policyFailure(response: Response): Promise<string | undefined> {
   return policyFailures.has(reply.error) ? reply.error : undefined;
 }
 
-function cloudFetch(url: string, init: BunFetchRequestInit): Promise<Response> {
-  return fetch(url, {
-    ...init,
-    verbose: false,
-    tls: { ...init.tls, rejectUnauthorized: true },
-  });
-}
-
 function connect(urlFile: string, tokenFile: string) {
-  const endpoint = origin(
-    readConfigFile(urlFile, "cannot read cloudflare-url; run cog cloud config"),
-  );
-  const token = new Secret(
-    readConfigFile(tokenFile, "cannot read Cloudflare admin token file"),
-  );
-  if (!/^[0-9a-f]{64}$/.test(token.reveal())) {
-    throw new CogError("Cloudflare admin token file is invalid");
-  }
+  const { endpoint, token } = readConnection(urlFile, tokenFile);
   return async (
     method: string,
     route: string,
@@ -184,10 +149,9 @@ export async function cloudCommand(
   config: Config,
 ): Promise<unknown> {
   const [action, first, second, option, profile = "cog"] = args;
-  const urlFile = path.join(config.home, ".config", "cog", "cloudflare-url");
-  const secretDir = path.join(config.home, ".config", "secrets", "cog");
-  const api = () =>
-    connect(urlFile, path.join(secretDir, "cloudflare-admin-token"));
+  const { urlFile, tokenFile } = connectionFiles(config);
+  const secretDir = path.dirname(tokenFile);
+  const api = () => connect(urlFile, tokenFile);
   switch (action) {
     case "config": {
       if (args.length !== 2 || !first) {

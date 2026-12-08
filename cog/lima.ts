@@ -16,10 +16,12 @@ import path from "node:path";
 import { CogError } from "./errors.ts";
 import {
   capture,
+  captureBytes,
   pipe,
   replace,
   run,
   runStatus,
+  type CaptureLimits,
   type RunOptions,
   type Stdin,
 } from "./proc.ts";
@@ -34,6 +36,7 @@ export interface ShellOptions {
 // unless a method says otherwise.
 export interface Lima {
   list(): Promise<void>;
+  running(): Promise<string[]>;
   // Matches the name in the list of every instance, damaged ones included:
   // limactl list -q NAME exits 1 both for an unknown name and for a failure,
   // so its status cannot say which. A failure of limactl throws.
@@ -61,6 +64,18 @@ export interface Lima {
     options?: ShellOptions,
   ): Promise<void>;
   shellOutput(name: string, command: readonly string[]): Promise<string>;
+  // A guest is not trusted: a call is killed when its output or its time
+  // passes the limits.
+  runScript(
+    name: string,
+    script: string,
+    limits: CaptureLimits,
+  ): Promise<string>;
+  readHomeFile(
+    name: string,
+    relative: string,
+    limits: CaptureLimits,
+  ): Promise<Uint8Array>;
   // What the other end of a pipe runs, for pipe().
   shellArgv(
     name: string,
@@ -120,6 +135,36 @@ export function createLima(limactl: string): Lima {
   ): string[] => [limactl, "shell", ...shellArgs(name, command, options)];
   return {
     list: () => call("list", []),
+    running: async () => {
+      const text = await capture(
+        [limactl, "--log-level", "error", "list", "--format", "json"],
+        label("list"),
+      );
+      const names: string[] = [];
+      for (const line of text.split("\n")) {
+        if (line.trim() === "") {
+          continue;
+        }
+        let entry: unknown;
+        try {
+          entry = JSON.parse(line);
+        } catch {
+          throw new CogError("limactl list printed JSON that cog cannot read");
+        }
+        if (
+          !entry ||
+          typeof entry !== "object" ||
+          !("name" in entry) ||
+          typeof entry.name !== "string"
+        ) {
+          throw new CogError("limactl list printed an unexpected entry");
+        }
+        if ("status" in entry && entry.status === "Running") {
+          names.push(entry.name);
+        }
+      }
+      return names;
+    },
     // At its default level limactl warns on stderr of an empty LIMA_HOME and
     // of each directory without lima.yaml, on every call.
     exists: async (name) =>
@@ -173,6 +218,30 @@ export function createLima(limactl: string): Lima {
     },
     shellOutput: (name, command) =>
       capture(shellArgv(name, command), label("shell")),
+    runScript: (name, script, limits) =>
+      capture(
+        shellArgv(name, [
+          "bash",
+          "-c",
+          'script=$(cat) && exec bash -c "$script"',
+        ]),
+        {
+          ...label("shell"),
+          ...limits,
+          stdin: Buffer.from(script),
+        },
+      ),
+    readHomeFile: (name, relative, limits) =>
+      captureBytes(
+        shellArgv(name, [
+          "bash",
+          "-c",
+          'cd && exec cat -- "$1"',
+          "bash",
+          relative,
+        ]),
+        { ...label("shell"), ...limits },
+      ),
     shellArgv,
     pipeInto: (producer, name, command, options = {}) =>
       pipe(producer, shellArgv(name, command), {

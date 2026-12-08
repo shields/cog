@@ -23,6 +23,7 @@ import { newVM } from "./commands/new.ts";
 import { accountCommand } from "./commands/account.ts";
 import { authorize, edit, logs, revoke, show } from "./commands/policy.ts";
 import { proxyCommand } from "./commands/proxy.ts";
+import { sessionHooks, sessionsCommand } from "./commands/sessions.ts";
 import { dotfilesRepo, loadConfig, type Config, type Env } from "./config.ts";
 import { CogError, exitStatus } from "./errors.ts";
 import { createLima, findLimactl, type Lima } from "./lima.ts";
@@ -58,11 +59,16 @@ function usage(config: Config, env: Env): string {
        cog account add claude|codex NAME | rm claude|codex NAME | rename claude|codex OLD NEW | list | status
                               keep Claude accounts in the gateway's pool and
                               Codex logins in its store
+       cog sessions key new|import|show | pull [NAME...] [--if-configured] | fetch DIR | status
+                              keep the transcripts of running VMs, encrypted with age, in
+                              Cloudflare R2
        cog proxy enable|disable|status|logs [--follow|--all]
                               let Claude Code on this Mac use the pool through the gateway
        cog disable NAME       cut a VM off from the gateway (GitHub and the models) for
                               good; there is no enable, and cog rm NAME then deletes it
-       cog rm NAME            delete a VM (${base} is refused)
+       cog rm NAME [--discard-sessions]
+                              delete a VM (${base} is refused); when the session archive is
+                              configured, save its transcripts first
        cog list | ls          list the VMs
 
 DIR defaults to ${defaultDotfiles} and is never taken from the current
@@ -130,13 +136,13 @@ async function dispatch(
       return await newVM(args, context);
     case "list":
     case "ls":
-      await list(args, context);
+      await list(args, context, sessionHooks(context));
       return 0;
     case "disable":
       await disable(args, context);
       return 0;
     case "rm":
-      await remove(args, context);
+      await remove(args, context, sessionHooks(context));
       return 0;
     case "grant":
       if (context.env.COG_PROFILES) {
@@ -170,6 +176,8 @@ async function dispatch(
     case "proxy":
       await proxyCommand(args, context);
       return 0;
+    case "sessions":
+      return await sessionsCommand(args, context);
     case "cloud":
       say(JSON.stringify(await cloudCommand(args, context.config), null, 2));
       return 0;

@@ -106,6 +106,19 @@ jq --arg key "$public_key" --arg dockerfile "$stage/tree/cloudflare/Dockerfile" 
 mv "$stage/wrangler.jsonc" cloudflare/wrangler.jsonc
 bun install --frozen-lockfile
 umask 077
+sessions_bucket=$(jq -r '.r2_buckets[] | select(.binding == "SESSIONS") | .bucket_name' cloudflare/wrangler.jsonc)
+[[ -n $sessions_bucket ]] || {
+    printf '%s\n' 'wrangler.jsonc has no SESSIONS bucket' >&2
+    exit 1
+}
+if ! bucket_info=$(bunx wrangler r2 bucket info "$sessions_bucket" --json 2>&1); then
+    # R2 error 10006: the bucket does not exist.
+    if [[ $bucket_info != *10006* ]]; then
+        printf '%s\n' "$bucket_info" >&2
+        exit 1
+    fi
+    bunx wrangler r2 bucket create "$sessions_bucket" --no-update-config
+fi
 set -- --config cloudflare/wrangler.jsonc --secrets-file "$stage/admin.env"
 if [[ $worker_only == 1 ]]; then
     set -- "$@" --containers-rollout=none

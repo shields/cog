@@ -14,6 +14,7 @@
       { "name": "AGENTS", "class_name": "AgentContainer" }
     ]
   },
+  "r2_buckets": [{ "binding": "SESSIONS", "bucket_name": "cog-sessions" }],
   "exports": {
     "AuthorityDO": { "type": "durable-object", "storage": "sqlite" },
     "AgentContainer": {

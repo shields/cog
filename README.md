@@ -29,6 +29,16 @@ same way after updating the checkout. Nothing installed points into the
 checkout. The executable embeds the Lima template, guest scripts and stager.
 It does not load `.env` or `bunfig.toml` at runtime.
 
+The installer also loads a second LaunchAgent, `dev.msrl.cog.sessions`, after
+the gateway is installed and healthy. It runs `cog sessions pull
+--if-configured` when it loads and every 15 minutes, unsandboxed, with the
+directory of `limactl` first on its `PATH` and, if `LIMA_HOME` is set when you
+run the installer, that directory as `LIMA_HOME`; reinstall after moving
+either. It writes `~/Library/Logs/dev.msrl.cog.sessions.out` and `.err`. If
+loading it fails, the installer exits 1 and says that the gateway is installed
+and healthy; the gateway is not rolled back. Without a configured session
+archive the pull exits at once and does nothing.
+
 The gateway runs under a Seatbelt profile (`gateway/gateway.sb`, installed as
 `~/.local/share/cog/gateway.sb`) through `sandbox-exec`. In
 `~/.config/secrets/cog` it may read and write only the four certificate files
@@ -107,6 +117,8 @@ disables each such registration and writes one line to
 that an older cog registered it and that its access is disabled. Run
 `cog rm NAME` and make the VM again with `cog new`; `cog rm` still deletes it
 and cleans up its Tailscale device, and `cog logs ID` still shows its history.
+With the session archive configured, `cog rm` first saves the VM's sessions,
+which needs it running, or takes `--discard-sessions` (see "Session archive").
 
 The installer stops the old agent first: the gateway finishes the requests in
 flight, such as a streaming model response, and exits as soon as there are
@@ -114,8 +126,8 @@ none; launchd kills it after 60 seconds, so the installer checks for it to go up
 to 700 times, pausing 0.1 second after each check. Then it waits for
 `cog gateway health` to report readiness. If that fails, check
 `~/Library/Logs/dev.msrl.cog.gateway.err`; standard output goes to the adjacent
-`.out` file. `./install.sh --uninstall` unloads the agent and removes its plist,
-binary, profile and link. It keeps logs, `~/.local/state/cog`,
+`.out` file. `./install.sh --uninstall` unloads both agents and removes their
+plists, the binary, profile and link. It keeps logs, `~/.local/state/cog`,
 `~/.config/secrets/cog`, `~/.config/cog` and the VMs. If `cog proxy enable` has
 run, run `cog proxy disable` first: the kept `proxy-url` makes dotfiles' `c`
 fail, with `cog` gone, until you delete that file.
@@ -148,7 +160,7 @@ cog account add claude|codex NAME | rm claude|codex NAME | rename claude|codex O
 cog proxy enable | disable | status | logs [--follow|--all]
 cog tailscale config CLIENT-ID
 cog disable NAME
-cog rm NAME
+cog rm NAME [--discard-sessions]
 cog list | ls
 ```
 
@@ -162,9 +174,10 @@ that runs on the Mac use those accounts too (see "Claude Code on the Mac").
 `cog disable`
 cuts a VM off from the gateway (GitHub and the models) for good: there is no
 enable, and `cog rm NAME` then deletes the VM. `cog rm` disables the VM's
-gateway access itself and deletes it, and refuses the base. `cog list`, also
-spelled `cog ls`, is `limactl list`. `ssh lima-NAME` also works, through
-`~/.lima/*/ssh.config`.
+gateway access itself and deletes it, and refuses the base; with the session
+archive configured it saves the VM's sessions first (see "Session archive").
+`cog list`, also spelled `cog ls`, is `limactl list`. `ssh lima-NAME` also
+works, through `~/.lima/*/ssh.config`.
 
 `cog base` takes the dotfiles checkout from `--dotfiles DIR`, or else
 `~/src/github.com/shields/dotfiles`; it never infers it from the current
@@ -271,8 +284,10 @@ log in and run `limactl start NAME`. Cog starts the gateway at login. The VM
 keeps its Tailscale identity and address on restart, even after the join key
 expires. Tailscale normally removes an [ephemeral node] after 30–60 minutes
 offline, so cog uses persistent nodes. With device write access, `cog rm NAME`
-removes its device even when the VM is stopped. If cleanup is pending, check
-connectivity and the credential's permissions, then repeat `cog rm NAME`.
+removes its device even when the VM is stopped, unless the session archive is
+configured, which refuses a stopped VM without `--discard-sessions`. If cleanup
+is pending, check connectivity and the credential's permissions, then repeat
+`cog rm NAME`.
 Cog keeps the cleanup record on the Mac until it succeeds.
 
 Enrollment starts with new Lima clones created after configuration. On a
@@ -907,6 +922,79 @@ the six paths. The login's tokens stay on the Mac.
   it, and then says to run `codex login --device-auth` in the VM, after you turn
   on device code login in ChatGPT's security settings.
 
+## Session archive
+
+`cog sessions` keeps the Claude Code and Codex transcripts of your Lima VMs, so
+that you can analyse productivity and allocate token spend to repositories (one
+project per session). Each transcript is encrypted on the Mac with age (X25519)
+and stored in the private Cloudflare R2 bucket `cog-sessions`, which only cog's
+Worker reaches, with the admin token that `cog cloud` already uses. Cloudflare
+sees the contents only as ciphertext; the object keys, sizes and upload times
+are in the clear, and a key holds the guest path, in which Claude Code encodes
+the working directory, so it names the repository. The archive needs the Worker
+deployed by
+`cloudflare/deploy.sh`, which creates the bucket if it is missing, and
+`cog cloud config`.
+
+Transcripts hold whatever the agent read or ran, secrets included. They are not
+scanned. Cloudflare containers are not covered yet; the key format reserves
+`cloudflare/` for them.
+
+Create the key once with `cog sessions key new`. It stores the age identity in
+your login keychain (service `dev.msrl.cog.sessions`, account `age-identity`),
+writes the public recipient to `~/.config/cog/sessions-recipient` and prints the
+recipient. Then save the identity in your password manager, since without it
+the archive cannot be read:
+
+```sh
+security find-generic-password -s dev.msrl.cog.sessions -a age-identity -w | pbcopy
+```
+
+The archive is on exactly when the recipient file exists. To restore the key on
+another Mac, or after losing the keychain, run `cog sessions key import` and
+paste the identity at the no-echo prompt; it stores it in the keychain and
+writes the recipient file. It refuses to replace a different key unless given
+`--replace`. `cog sessions key show` prints the recipient.
+
+- `cog sessions pull [NAME...] [--if-configured]` saves the running VMs that
+  the gateway knows, or the named ones. For each file in a VM's
+  `~/.claude/projects` and `~/.codex/sessions` whose size changed, it uploads
+  the content up to the last newline, since a transcript may end in a line that
+  is still being written. A grown transcript replaces its object. Stopped VMs
+  are skipped and never started. It exits 1 if any VM failed, after trying the
+  others. `--if-configured` exits 0 and does nothing when there is no key.
+- `cog sessions status` shows the recipient, the last attempt and success and
+  each VM's last result.
+- `cog sessions fetch DIR` downloads the objects whose etag changed, decrypts
+  them with the keychain identity and writes the transcripts under `DIR`, in
+  directories of mode 700 and files of mode 600.
+
+The installer's LaunchAgent `dev.msrl.cog.sessions` runs `pull --if-configured`
+every 15 minutes. `cog ls` prints a line on standard error when no pull has
+succeeded for 45 minutes. `cog rm NAME` first pulls that VM and refuses to
+delete it if the pull fails or the VM is stopped; `cog rm --discard-sessions
+NAME` deletes without saving. A transcript over 100 MiB cannot be stored: the
+pull saves the rest of the VM and then fails for it, until that file is gone,
+so `cog rm` of the VM needs `--discard-sessions`. A transcript whose path
+holds a character other than letters, digits and `._@+=,-` is handled the same
+way.
+
+Objects are `lima/INSTANCE-UUID/PATH.age`, where PATH is relative to the VM's
+home, and `lima/INSTANCE-UUID/sessions.json.age`, a manifest that maps each
+session id to `{agent, cwd, repository, source}`. `repository` is
+`host/owner/repo`, from the clone's `origin` (userinfo dropped, so a token in
+the URL is never stored) or, failing that, from a working directory under
+`.../src/github.com/OWNER/REPO` (`source` is `origin` or `path`). To analyse,
+run `cog sessions fetch DIR` and point a tool such as ccusage at the
+transcripts, joining on the manifest.
+
+Replacing the key (`key import --replace` with another identity, or `key new` after
+removing the recipient file) makes the next pull send every transcript and the
+manifest of the running VMs again under the new key. The objects of VMs that no
+longer exist stay readable only with their old key, and cog cannot delete them:
+`fetch` stops at the first object that it cannot decrypt and names it, so
+remove those objects in the Cloudflare dashboard.
+
 ## What is isolated
 
 Isolated, with `lima/dev.yaml` as the source:
@@ -1165,7 +1253,9 @@ randomly generated admin secret kept in
 `~/.ssh/id_ed25519.pub` to the staged Wrangler configuration for SSH access,
 and needs `git`, `tar`, `bun`, `jq`, `openssl` and `gitleaks` 8.19 or newer.
 Unless it is given `--worker-only`, Wrangler also builds the image, so Docker
-must be installed and running.
+must be installed and running. The Worker binds the R2 bucket of the session
+archive, so every deploy needs R2 enabled on the account; `deploy.sh` creates
+the bucket `cog-sessions` when it is missing.
 
 The image context is assembled by `cloudflare/context.sh DEST [--dotfiles DIR]`
 in a temporary directory outside both checkouts: `dotfiles/` (a staged and

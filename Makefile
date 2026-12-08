@@ -26,6 +26,7 @@ SHELL_SOURCES = \
 	guest/configure-github-access.sh \
 	guest/github-gateway-credential \
 	guest/install-push-instructions.sh \
+	guest/list-sessions.sh \
 	guest/reset-identity.sh \
 	guest/setup-github-gateway \
 	guest/setup-model-gateway \

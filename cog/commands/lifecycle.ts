@@ -53,14 +53,25 @@ export async function inferRepository(webUrl: string): Promise<string | null> {
   }
 }
 
+export interface SessionHooks {
+  readonly configured: () => boolean;
+  readonly save: (name: string) => Promise<void>;
+  readonly staleNote: () => string | null;
+}
+
 export async function list(
   args: readonly string[],
   context: LifecycleContext<"list">,
+  sessions?: SessionHooks,
 ): Promise<void> {
   if (args.length !== 0) {
     throw new CogError("usage: cog list");
   }
   await context.lima.list();
+  const stale = sessions?.staleNote();
+  if (stale) {
+    note(stale);
+  }
 }
 
 export async function disable(
@@ -77,15 +88,21 @@ export async function disable(
 export async function remove(
   args: readonly string[],
   context: LifecycleContext<"remove" | "hasGatewaySocket", "disable" | "state">,
+  sessions?: SessionHooks,
 ): Promise<void> {
-  const [first, ...rest] = args;
-  if (first === undefined || rest.length !== 0) {
-    throw new CogError("usage: cog rm NAME");
+  const usage = "usage: cog rm NAME [--discard-sessions]";
+  const discard = args.includes("--discard-sessions");
+  const [first, ...rest] = args.filter((arg) => arg !== "--discard-sessions");
+  if (first === undefined || rest.length !== 0 || first.startsWith("-")) {
+    throw new CogError(usage);
   }
   const name = validName(first);
   const { base } = context.config;
   if (name === base || name === "cog-base") {
     throw new CogError(`refusing to delete ${name}; cog base rebuilds it`);
+  }
+  if (!discard && sessions?.configured()) {
+    await sessions.save(name);
   }
   const lima = context.lima;
   const gateway = context.gateway();

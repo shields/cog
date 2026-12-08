@@ -332,3 +332,74 @@ test("a cleanup retry recognizes only the reverse socket belonging to the saved 
     else process.env.STUB_OUT = original;
   }
 });
+
+test("running lists the instances whose status is Running", async () => {
+  const { limactl, calls } = stub();
+  const lima = createLima(limactl);
+  process.env.STUB_OUT = [
+    '{"name":"a","status":"Running"}',
+    '{"name":"b","status":"Stopped"}',
+    '{"name":"c","status":"Running"}',
+  ].join("\n");
+  onTestFinished(() => {
+    delete process.env.STUB_OUT;
+  });
+  assert.deepEqual(await lima.running(), ["a", "c"]);
+  assert.deepEqual(calls(), [
+    ["--log-level", "error", "list", "--format", "json"],
+  ]);
+  process.env.STUB_OUT = "not json";
+  await assert.rejects(lima.running(), {
+    message: "limactl list printed JSON that cog cannot read",
+  });
+  process.env.STUB_OUT = '{"status":"Running"}';
+  await assert.rejects(lima.running(), {
+    message: "limactl list printed an unexpected entry",
+  });
+  delete process.env.STUB_OUT;
+  assert.deepEqual(await lima.running(), []);
+});
+
+test("a script goes to bash on standard input and a file is read byte for byte", async () => {
+  const { limactl, calls, stdin } = stub();
+  const lima = createLima(limactl);
+  await lima.runScript("t1", "echo hi\n", {});
+  await lima.readHomeFile("t1", ".claude/projects/d/s.jsonl", {});
+  assert.deepEqual(calls(), [
+    ["shell", "t1", "bash", "-c", 'script=$(cat) && exec bash -c "$script"'],
+    [
+      "shell",
+      "t1",
+      "bash",
+      "-c",
+      'cd && exec cat -- "$1"',
+      "bash",
+      ".claude/projects/d/s.jsonl",
+    ],
+  ]);
+  assert.equal(stdin(), "echo hi\n");
+});
+
+test("a guest call that prints more than its limit fails with a message that quotes nothing", async () => {
+  const { limactl } = stub();
+  const lima = createLima(limactl);
+  process.env.STUB_OUT = "secret transcript text";
+  onTestFinished(() => {
+    delete process.env.STUB_OUT;
+  });
+  await assert.rejects(lima.runScript("t1", "echo hi\n", { maxBytes: 8 }), {
+    message: "limactl shell printed too much",
+  });
+  await assert.rejects(
+    lima.readHomeFile("t1", ".claude/projects/d/s.jsonl", { maxBytes: 8 }),
+    { message: "limactl shell printed too much" },
+  );
+  assert.equal(
+    new TextDecoder().decode(
+      await lima.readHomeFile("t1", ".claude/projects/d/s.jsonl", {
+        maxBytes: 1000,
+      }),
+    ),
+    "secret transcript text\n\n",
+  );
+});

@@ -18,7 +18,15 @@ import os, { constants } from "node:os";
 import path from "node:path";
 import { afterEach, describe, onTestFinished, test } from "bun:test";
 import { CogError, CommandFailed, Interrupted } from "./errors.ts";
-import { capture, pipe, run, runStatus, signals, statusOf } from "./proc.ts";
+import {
+  capture,
+  captureBytes,
+  pipe,
+  run,
+  runStatus,
+  signals,
+  statusOf,
+} from "./proc.ts";
 
 function directory(): string {
   const result = mkdtempSync(path.join(os.tmpdir(), "cog-proc-"));
@@ -180,6 +188,23 @@ describe("capture", () => {
     assert.equal(await capture(["/usr/bin/printf", ""]), "");
   });
 
+  test("drops a byte order mark at the start, as a response's text() does", async () => {
+    assert.equal(
+      await capture(["/usr/bin/printf", "\\357\\273\\277a\\n"]),
+      "a",
+    );
+  });
+
+  test("takes linear time for a long run of newlines that is not at the end", async () => {
+    const run = 150_000;
+    const text = await capture([
+      "/bin/sh",
+      "-c",
+      String.raw`head -c ${String(run)} /dev/zero | tr '\0' '\n'; printf x`,
+    ]);
+    assert.equal(text, `${"\n".repeat(run)}x`);
+  });
+
   test("throws the status of a failing child", async () => {
     const error = await failure(() =>
       capture(["/bin/sh", "-c", "echo out; exit 4"]),
@@ -189,15 +214,92 @@ describe("capture", () => {
   });
 });
 
+describe("captureBytes", () => {
+  test("returns the output byte for byte, newlines and invalid UTF-8 included", async () => {
+    const bytes = await captureBytes([
+      "/usr/bin/printf",
+      "a\\n\\377\\000b\\n\\n",
+    ]);
+    assert.deepEqual([...bytes], [0x61, 0x0a, 0xff, 0x00, 0x62, 0x0a, 0x0a]);
+  });
+
+  test("a failing child is a CommandFailed", async () => {
+    await assert.rejects(
+      captureBytes(["/bin/sh", "-c", "echo out; exit 4"]),
+      CommandFailed,
+    );
+  });
+
+  test("a child that prints more than maxBytes is killed, and the message quotes nothing", async () => {
+    const error = await failure(() =>
+      captureBytes(["/usr/bin/yes", "secret"], {
+        label: "guest",
+        maxBytes: 1000,
+      }),
+    );
+    assert.ok(error instanceof CogError);
+    assert.equal(error.message, "guest printed too much");
+    assert.equal(
+      (
+        await captureBytes(["/usr/bin/head", "-c", "1000", "/dev/zero"], {
+          maxBytes: 1000,
+        })
+      ).length,
+      1000,
+    );
+    await assert.rejects(
+      captureBytes(["/usr/bin/head", "-c", "1001", "/dev/zero"], {
+        label: "guest",
+        maxBytes: 1000,
+      }),
+      { message: "guest printed too much" },
+    );
+  });
+
+  test("a child that has not exited by the timeout is killed", async () => {
+    const started = Date.now();
+    await assert.rejects(
+      captureBytes(["/bin/sleep", "30"], { label: "guest", timeout: 200 }),
+      { message: "guest did not finish in time" },
+    );
+    assert.ok(Date.now() - started < 10_000);
+    assert.deepEqual(
+      [...(await captureBytes(["/usr/bin/printf", "ok"], { timeout: 10_000 }))],
+      [0x6f, 0x6b],
+    );
+  });
+
+  test("a timeout does not wait for a grandchild that holds the pipe open", async () => {
+    const started = Date.now();
+    await assert.rejects(
+      captureBytes(["/bin/sh", "-c", "sleep 6 & wait"], {
+        label: "guest",
+        quiet: true,
+        timeout: 200,
+      }),
+      { message: "guest did not finish in time" },
+    );
+    assert.ok(Date.now() - started < 4000);
+  });
+
+  test("a signal that was recorded wins over a limit", async () => {
+    signals.install();
+    onTestFinished(() => {
+      signals.uninstall();
+    });
+    const reading = captureBytes(["/usr/bin/yes"], { maxBytes: 1000 });
+    process.emit("SIGINT", "SIGINT");
+    await assert.rejects(reading, Interrupted);
+  });
+});
+
 describe("capture and unhandled rejections", () => {
   test("a failed read of standard output leaves no rejection unobserved", async () => {
     const script = `
       import { capture } from ${JSON.stringify(path.resolve(import.meta.dir, "proc.ts"))};
-      const original = globalThis.Response;
-      globalThis.Response = class {
-        constructor() {}
-        text() { return Promise.reject(new Error("read failed")); }
-      };
+      const original = ReadableStreamDefaultReader.prototype.read;
+      ReadableStreamDefaultReader.prototype.read = () =>
+        Promise.reject(new Error("read failed"));
       const marker = ${JSON.stringify(path.join(os.tmpdir(), `cog-capture-${String(process.pid)}`))};
       try {
         await capture(["/bin/sh", "-c", 'sleep 0.2; : > "$1"', "sh", marker]);
@@ -206,7 +308,7 @@ describe("capture and unhandled rejections", () => {
       }
       console.log(await Bun.file(marker).exists() ? "child ended" : "child running");
       await Bun.file(marker).delete();
-      globalThis.Response = original;
+      ReadableStreamDefaultReader.prototype.read = original;
     `;
     const child = Bun.spawn([process.execPath, "-e", script], {
       stdout: "pipe",

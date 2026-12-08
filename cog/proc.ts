@@ -164,7 +164,7 @@ interface Child {
   readonly exitCode: number | null;
   readonly signalCode: string | number | null;
   readonly stdout: ReadableStream<Uint8Array>;
-  kill(): void;
+  kill(signal?: NodeJS.Signals): void;
 }
 
 function spawn(
@@ -251,18 +251,66 @@ export async function run(
   }
 }
 
-// The standard output of the child, without the newlines at the end.
-export async function capture(
+// A child that passes maxBytes of output, or has not exited after timeout
+// milliseconds, is killed with SIGKILL, which no cog handler reads as an
+// interruption, and the call fails with a message that never quotes the output.
+export interface CaptureLimits {
+  maxBytes?: number;
+  timeout?: number;
+}
+
+export async function captureBytes(
   argv: readonly string[],
-  options: RunOptions = {},
-): Promise<string> {
+  options: RunOptions & CaptureLimits = {},
+): Promise<Uint8Array> {
   const child = spawn(argv, options, "pipe");
-  const [, read] = await Promise.allSettled([
-    child.exited,
-    new Response(child.stdout).text(),
-  ]);
+  const reader = child.stdout.getReader();
+  const stopped: { why: string | null } = { why: null };
+  const abandon = async (): Promise<void> => {
+    try {
+      await reader.cancel();
+    } catch {
+      // The reason to stop is what gets reported.
+    }
+  };
+  // A grandchild, such as the ssh of limactl shell, can hold the pipe open
+  // after the child is gone, so the read is cancelled as well.
+  const stop = (why: string): void => {
+    stopped.why ??= why;
+    child.kill("SIGKILL");
+    void abandon();
+  };
+  const timer =
+    options.timeout === undefined
+      ? undefined
+      : setTimeout(() => {
+          if (child.exitCode === null && child.signalCode === null) {
+            stop("did not finish in time");
+          }
+        }, options.timeout);
+  const chunks: Uint8Array[] = [];
+  const reading = (async (): Promise<void> => {
+    let total = 0;
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) {
+        return;
+      }
+      total += value.length;
+      if (options.maxBytes !== undefined && total > options.maxBytes) {
+        stop("printed too much");
+        return;
+      }
+      chunks.push(value);
+    }
+  })();
+  const [, read] = await Promise.allSettled([child.exited, reading]);
+  clearTimeout(timer);
   await signals.settle();
   signals.check(child.signalCode);
+  if (stopped.why !== null) {
+    throw new CogError(`${labelOf(argv, options)} ${stopped.why}`);
+  }
   if (read.status === "rejected") {
     throw read.reason;
   }
@@ -270,7 +318,34 @@ export async function capture(
   if (status !== 0) {
     throw new CommandFailed(labelOf(argv, options), status);
   }
-  return read.value.replace(/\n+$/, "");
+  const bytes = new Uint8Array(
+    chunks.reduce((n, chunk) => n + chunk.length, 0),
+  );
+  let offset = 0;
+  for (const chunk of chunks) {
+    bytes.set(chunk, offset);
+    offset += chunk.length;
+  }
+  return bytes;
+}
+
+// A loop, since a pattern that ends in $ takes time that grows with the square
+// of a run of newlines inside the output of a guest.
+function withoutTrailingNewlines(text: string): string {
+  let end = text.length;
+  while (end > 0 && text.codePointAt(end - 1) === 0x0a) {
+    end--;
+  }
+  return text.slice(0, end);
+}
+
+export async function capture(
+  argv: readonly string[],
+  options: RunOptions & CaptureLimits = {},
+): Promise<string> {
+  return withoutTrailingNewlines(
+    new TextDecoder().decode(await captureBytes(argv, options)),
+  );
 }
 
 // producer | consumer: either failing fails the pipeline.

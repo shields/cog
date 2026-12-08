@@ -713,8 +713,8 @@ assert_eq "install.sh is run by the system bash" "#!/bin/bash" "$(head -1 "$INST
 assert_eq "no eval" "" \
     "$(grep -rEn '(^|[^[:alnum:]_])eval[ (]|new Function\(|Bun\.\$' "$HERE/../cog" "$HERE/../gateway" || true)"
 assert_eq "cog is executable" yes "$([[ -x $COGBIN ]] && echo yes || echo no)"
-assert_eq "cog does not use the Keychain" "" \
-    "$(grep -rinE 'keychain|need security|find-generic-password' "$HERE/../cog" "$HERE/../gateway" || true)"
+assert_eq "only the session archive uses the Keychain" "" \
+    "$(grep -rilE 'keychain|need security|find-generic-password' "$HERE/../cog" "$HERE/../gateway" | grep -vE '/cog/(commands/)?(age|archive|keychain|sessions)(\.test|\.fixture)?\.ts$' || true)"
 
 # --- 2. help and bad invocations ---
 new_case

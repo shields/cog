@@ -132,3 +132,295 @@ test("the outbound entrypoint wraps the token that the authority replied with an
   assert.deepEqual(sent, [`Basic ${btoa("x-access-token:access-token")}`]);
   assert.deepEqual(finished, [200]);
 });
+
+const uuid = "01234567-89ab-4cde-8fab-0123456789ab";
+const goodKey = `lima/${uuid}/.claude/projects/-home-u-src-x/s.jsonl.age`;
+
+class FakeBucket {
+  readonly store = new Map<string, { bytes: Uint8Array; uploaded: Date }>();
+  puts = 0;
+
+  async put(key: string, value: ReadableStream | null): Promise<void> {
+    this.puts += 1;
+    const bytes = new Uint8Array(await new Response(value).arrayBuffer());
+    this.store.set(key, { bytes, uploaded: new Date(1_700_000_000_000) });
+  }
+
+  get(key: string): Promise<unknown> {
+    const entry = this.store.get(key);
+    return Promise.resolve(
+      entry && {
+        body: new Response(entry.bytes.slice().buffer).body,
+        size: entry.bytes.length,
+        httpEtag: `"${String(entry.bytes.length)}"`,
+      },
+    );
+  }
+
+  list(options: {
+    prefix?: string;
+    cursor?: string;
+    limit: number;
+  }): Promise<unknown> {
+    const keys = [...this.store.keys()]
+      .filter((key) => key.startsWith(options.prefix ?? ""))
+      .toSorted((a, b) => a.localeCompare(b));
+    const start = options.cursor ? keys.indexOf(options.cursor) + 1 : 0;
+    const page = keys.slice(start, start + 2);
+    const truncated = start + 2 < keys.length;
+    return Promise.resolve({
+      objects: page.map((key) => ({
+        key,
+        size: this.store.get(key)?.bytes.length,
+        httpEtag: `"e-${String(key.length)}"`,
+        uploaded: this.store.get(key)?.uploaded,
+      })),
+      truncated,
+      cursor: truncated ? page.at(-1) : undefined,
+    });
+  }
+}
+
+function sessionsEnv(bucket: FakeBucket): WorkerEnv {
+  return {
+    ADMIN_TOKEN: adminToken,
+    SESSIONS: bucket,
+  } as unknown as WorkerEnv;
+}
+
+function sessionRequest(
+  path: string,
+  init: { method?: string; body?: string; length?: string | null } = {},
+): Request {
+  const headers: Record<string, string> = {
+    authorization: `Bearer ${adminToken}`,
+  };
+  const body = init.body;
+  const length =
+    init.length === undefined && body !== undefined
+      ? String(new TextEncoder().encode(body).length)
+      : init.length;
+  if (length) {
+    headers["content-length"] = length;
+  }
+  return new Request(`https://worker.example${path}`, {
+    method: init.method ?? "GET",
+    headers,
+    ...(body === undefined ? {} : { body }),
+  });
+}
+
+test("session routes require the admin token", async () => {
+  const bucket = new FakeBucket();
+  for (const method of ["GET", "PUT"]) {
+    const response = await worker.fetch(
+      new Request(`https://worker.example/sessions/objects/${goodKey}`, {
+        method,
+        ...(method === "PUT" ? { body: "x" } : {}),
+      }),
+      sessionsEnv(bucket),
+    );
+    assert.equal(response.status, 401);
+  }
+  assert.equal(bucket.puts, 0);
+});
+
+test("session object keys are validated", async () => {
+  const bucket = new FakeBucket();
+  const base = `lima/${uuid}`;
+  const good = [
+    goodKey,
+    `cloudflare/${uuid}/sessions.json.age`,
+    `${base}/.codex/sessions/2026/12/07/rollout-a=b,c+d@e.jsonl.zst.age`,
+    `${base}/-x/a..b.age`,
+  ];
+  const bad = [
+    `${base}/a.txt`,
+    `${base}/a.age/`,
+    `${base}//a.age`,
+    `${base}/x//a.age`,
+    `${base}/../a.age`,
+    `${base}/x/%2e%2e/%2e%2e/a.age`,
+    `${base}/a%2fb%2f%2e%2e%2fc.age`,
+    `${base}/a%2f..%2fc.age`,
+    `${base}/a%20b.age`,
+    `${base}/a%zz.age`,
+    `${base}/a%00.age`,
+    `lima/${uuid.toUpperCase()}/a.age`,
+    `lima/${uuid.slice(1)}/a.age`,
+    `other/${uuid}/a.age`,
+    `${base}/${"a".repeat(1100)}.age`,
+    `lima/${uuid}`,
+    "",
+  ];
+  for (const key of good) {
+    const response = await worker.fetch(
+      sessionRequest(`/sessions/objects/${key}`, { method: "PUT", body: "x" }),
+      sessionsEnv(bucket),
+    );
+    assert.equal(response.status, 204, key);
+  }
+  for (const key of bad) {
+    const response = await worker.fetch(
+      sessionRequest(`/sessions/objects/${key}`, { method: "PUT", body: "x" }),
+      sessionsEnv(bucket),
+    );
+    assert.ok([403, 404].includes(response.status), key);
+  }
+  assert.equal(bucket.puts, good.length);
+});
+
+test("a query on an object route is refused", async () => {
+  const bucket = new FakeBucket();
+  for (const method of ["GET", "PUT"]) {
+    const response = await worker.fetch(
+      sessionRequest(`/sessions/objects/${goodKey}?x=1`, { method, body: "x" }),
+      sessionsEnv(bucket),
+    );
+    assert.equal(response.status, 404);
+  }
+  assert.equal(bucket.puts, 0);
+});
+
+test("a session upload needs a Content-Length of 1 to 100 MiB", async () => {
+  const bucket = new FakeBucket();
+  const path = `/sessions/objects/${goodKey}`;
+  for (const length of [
+    null,
+    "0",
+    "-1",
+    "1e3",
+    "abc",
+    "104857601",
+    "1".repeat(12),
+  ]) {
+    const response = await worker.fetch(
+      sessionRequest(path, { method: "PUT", body: "x", length }),
+      sessionsEnv(bucket),
+    );
+    assert.equal(response.status, 403, String(length));
+    assert.deepEqual(await response.json(), {
+      error: "session object size is missing or too large",
+    });
+  }
+  const empty = await worker.fetch(
+    sessionRequest(path, { method: "PUT" }),
+    sessionsEnv(bucket),
+  );
+  assert.equal(empty.status, 403);
+  assert.equal(bucket.puts, 0);
+});
+
+test("a session object round-trips through put and get", async () => {
+  const bucket = new FakeBucket();
+  const path = `/sessions/objects/${goodKey}`;
+  const missing = await worker.fetch(sessionRequest(path), sessionsEnv(bucket));
+  assert.equal(missing.status, 404);
+  for (const body of ["first", "second, longer"]) {
+    const put = await worker.fetch(
+      sessionRequest(path, { method: "PUT", body }),
+      sessionsEnv(bucket),
+    );
+    assert.equal(put.status, 204);
+    const got = await worker.fetch(sessionRequest(path), sessionsEnv(bucket));
+    assert.equal(got.status, 200);
+    assert.equal(got.headers.get("content-type"), "application/octet-stream");
+    assert.equal(got.headers.get("content-length"), String(body.length));
+    assert.equal(got.headers.get("etag"), `"${String(body.length)}"`);
+    assert.equal(await got.text(), body);
+  }
+});
+
+test("listing session objects filters by prefix and pages by cursor", async () => {
+  const bucket = new FakeBucket();
+  const other = "11111111-89ab-4cde-8fab-0123456789ab";
+  const keys = [
+    `lima/${uuid}/a.age`,
+    `lima/${uuid}/b.age`,
+    `lima/${uuid}/c.age`,
+    `lima/${other}/d.age`,
+  ];
+  for (const key of keys) {
+    await worker.fetch(
+      sessionRequest(`/sessions/objects/${key}`, { method: "PUT", body: "x" }),
+      sessionsEnv(bucket),
+    );
+  }
+  const seen: string[] = [];
+  let cursor: string | null = null;
+  do {
+    const query: string = new URLSearchParams({
+      prefix: `lima/${uuid}/`,
+      ...(cursor ? { cursor } : {}),
+    }).toString();
+    const response = await worker.fetch(
+      sessionRequest(`/sessions/objects?${query}`),
+      sessionsEnv(bucket),
+    );
+    assert.equal(response.status, 200);
+    const page = await response.json<{
+      objects: { key: string; size: number; etag: string; uploaded: string }[];
+      cursor: string | null;
+    }>();
+    for (const object of page.objects) {
+      assert.equal(object.size, 1);
+      assert.equal(object.uploaded, "2023-11-14T22:13:20.000Z");
+      assert.match(object.etag, /^"e-/);
+      seen.push(object.key);
+    }
+    cursor = page.cursor;
+  } while (cursor);
+  assert.deepEqual(seen, keys.slice(0, 3));
+  const all = await worker.fetch(
+    sessionRequest("/sessions/objects"),
+    sessionsEnv(bucket),
+  );
+  const first = await all.json<{ cursor: string | null }>();
+  assert.equal(first.cursor, `lima/${uuid}/b.age`);
+});
+
+test("listing refuses bad prefixes and other parameters", async () => {
+  const bucket = new FakeBucket();
+  for (const query of [
+    "prefix=lima/../x",
+    "prefix=lima//x",
+    "prefix=a%20b",
+    "prefix=./",
+  ]) {
+    const response = await worker.fetch(
+      sessionRequest(`/sessions/objects?${query}`),
+      sessionsEnv(bucket),
+    );
+    assert.equal(response.status, 403, query);
+  }
+  for (const query of ["limit=1", "prefix=lima/&prefix=x", "delimiter=/"]) {
+    const response = await worker.fetch(
+      sessionRequest(`/sessions/objects?${query}`),
+      sessionsEnv(bucket),
+    );
+    assert.equal(response.status, 404, query);
+  }
+});
+
+test("session routes have no delete and no other methods", async () => {
+  const bucket = new FakeBucket();
+  for (const path of [`/sessions/objects/${goodKey}`, "/sessions/objects"]) {
+    for (const method of ["DELETE", "POST", "PATCH"]) {
+      const response = await worker.fetch(
+        sessionRequest(path, { method, body: "x" }),
+        sessionsEnv(bucket),
+      );
+      assert.equal(response.status, 405, `${method} ${path}`);
+    }
+  }
+  const put = await worker.fetch(
+    sessionRequest("/sessions/objects", { method: "PUT", body: "x" }),
+    sessionsEnv(bucket),
+  );
+  assert.equal(put.status, 405);
+  const other = await worker.fetch(
+    sessionRequest("/sessions/other"),
+    sessionsEnv(bucket),
+  );
+  assert.equal(other.status, 404);
+});

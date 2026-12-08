@@ -22,6 +22,20 @@
   the `.cog.*` one in `~/Library/LaunchAgents`; `--uninstall` removes them
   before its `rmdir` of the share directory, which still fails on any other
   file. State is not rolled back.
+  The installer also loads a second LaunchAgent, `dev.msrl.cog.sessions`, that
+  runs `cog sessions pull --if-configured` at load and every 900 seconds
+  (`StartInterval`), with no `KeepAlive` and no `sandbox-exec`, since the CLI is
+  not sandboxed and the daemon never touches `STATE/sessions/`, so the profile
+  needs no rule for it. Its `PATH` starts with the directory of `limactl` at
+  install time (no colon allowed), then the Homebrew and system directories,
+  and `LIMA_HOME` is passed, resolved, only when the installer's environment
+  sets it. Its plist is staged and linted with the gateway's, but is installed
+  only after the gateway swap succeeded and `gateway health` answered, by
+  `install_sessions`: boot out the old agent and wait for its label
+  (`ExitTimeOut` 30 seconds), rename the plist into place, `plutil -lint`,
+  bootstrap. A failure there is a `die` that says the gateway is installed and
+  healthy, and rolls nothing back (`swapping` is already 0). `--uninstall`
+  boots it out before the gateway and removes its plist; its logs stay.
   An answer to the staged binary's `gateway health` once the label is released
   is also a plain `die` with no rollback, since `stopping` is cleared first: no
   agent is loaded then, so the answer is from a gateway that launchd did not
@@ -79,6 +93,81 @@
   a new file in `guest/` needs an import there, and `cog/embedded.d.ts` declares
   each import's type, since bun-types types `*.yaml` as a parsed object.
   Both native builds disable Bun's dotenv and bunfig autoloaders.
+- The session archive (`cog sessions`, `cog/commands/sessions.ts`) saves the
+  transcripts of Lima VMs to R2 through the Worker. `cog/age.ts` holds the
+  recipient file (`~/.config/cog/sessions-recipient`, whose existence is
+  "configured") and the age calls (`age-encryption`, pinned exactly), and
+  `cog/keychain.ts` the login-keychain item (service `dev.msrl.cog.sessions`,
+  account `age-identity`) behind an interface that tests replace. `store` runs
+  `/usr/bin/security -i` with the command on stdin, since the identity may not
+  be in an argument list, and reads the item back, so that a command that
+  exits 0 without storing it is an error too; a failing command exits with its
+  own status (161 for a failed add on macOS 27), which `store` turns into the
+  same fixed message. `key import` refuses a
+  pasted identity whose recipient differs from the recipient file's or the
+  keychain item's unless `--replace` is given; one that does not parse is not a
+  key and is replaced. `key new` stores the identity before it writes the
+  recipient, so that a kill between the two leaves no archive that is on with
+  a key that nobody holds. The identity is a `Secret` from the moment it
+  exists. `cog/cloud-connection.ts` is the Worker connection
+  that `cog/commands/cloud.ts` and `cog/session-store.ts` (binary PUT and GET,
+  paginated list; 300 seconds for a transfer) share. `cog/archive.ts` is the
+  pull and `saveBeforeRemoval`, `cog/sessions.ts` the pure logic (repository
+  normalisation, truncation to the last newline, manifest merge),
+  `cog/session-state.ts` the files and the lock, and `cog/fetch.ts` the fetch.
+  `guest/list-sessions.sh`, embedded like the other guest scripts and sent to
+  `bash` on stdin by `lima.runScript`, prints JSON lines for the transcripts
+  and sessions; it is in `SHELL_SOURCES`.
+  A pull skips stopped VMs, takes the instance UUID from the newest `lima:NAME`
+  row of the gateway database (read directly, since `State` has no accessor
+  that includes disabled rows) when the VM still forwards to its socket, and
+  uploads a file whose guest size differs from the recorded one, cut at its
+  last newline, as `lima/UUID/PATH.age`, plus `lima/UUID/sessions.json.age`.
+  `.zst` rollouts go whole, and a file with no complete line waits. A guest
+  path outside `.claude/projects/` and `.codex/sessions/`, or with an empty,
+  `.` or `..` segment, is one that the script cannot list, and the VM fails with
+  a fixed message before anything is read. A file whose name leaves the Worker's
+  segment alphabet (an agent chooses names), or whose listed size or ciphertext
+  passes the Worker's 100 MiB, is skipped and counted: the rest of the VM is
+  saved and then the VM fails with the counts, until the file is gone. The
+  script leaves out a session whose id the Mac would refuse, which would
+  otherwise make the whole listing invalid. One VM's failure does not stop the
+  others: one stderr line each, exit 1, and `lastSuccess` moves only when a pull
+  of all VMs had no failure. An error that is neither a `CogError` nor
+  `CommandFailed` is recorded as its class and code only, since its message
+  may quote the guest.
+  The guest is not trusted, so `runScript` and `readHomeFile` take
+  `CaptureLimits`: `captureBytes` kills the child with SIGKILL (no handler reads
+  that as an interruption) when its output passes `maxBytes` or it outlives
+  `timeout`, with a message that quotes nothing, and `capture` trims trailing
+  newlines in a loop, since `/\n+$/` takes time that grows with the square of a
+  run of newlines (`withoutTrailingSlashes` in `cog/sessions.ts` is the same).
+  Each store call and each guest call waits under `signals.race` or ends in
+  `signals.check`, and the hooks and commands end with a `signals.check()`
+  before they uninstall their handlers, so that a signal is never dropped
+  before `cog rm` deletes the VM.
+  State is `STATE/sessions/` (mode 700): `UUID.json` (the `recipient` that its
+  objects were encrypted to, which sends everything again when the key changes,
+  `files` with `seen` and `uploaded` sizes, and the manifest, written atomically
+  after each upload), `status.json` and a `.lock` directory with a bounded wait
+  whose error names it, and which a run killed with SIGKILL leaves behind (the
+  cert and authorization locks are the same). It is the CLI's alone, so the
+  gateway profile needs no rule for it.
+  `cog rm` pulls the VM first unless `--discard-sessions`; `cog ls` warns after
+  45 minutes without a success. `fetch DIR` keeps `.cog-fetch.json` there and
+  refuses keys that would leave `DIR`, and its error for an object that the
+  identity cannot decrypt names the key. `tests/test_cog.zsh` allows the age,
+  archive, keychain and sessions files of `cog/` to use the Keychain, and no
+  file of `gateway/`.
+- The Worker's `/sessions` routes (`cloudflare/worker.ts`), behind the admin
+  token and before the `/instances` match, are `PUT` and `GET
+/sessions/objects/KEY` and `GET /sessions/objects?prefix=&cursor=`, on the R2
+  binding `SESSIONS` (bucket `cog-sessions`, created by `deploy.sh` when
+  `wrangler r2 bucket info` says error 10006). A key is `lima` or `cloudflare`,
+  a UUID, then segments of `[A-Za-z0-9._@+=,-]` ending in `.age`, at most 1024
+  characters. A `PUT` needs a `Content-Length` of 1 to 100 MiB (else a
+  `PolicyError`, 403), overwrites, and answers 204. There is no delete route,
+  and other methods answer 405.
 - `cloudflare/deploy.sh`, `cloudflare/context.sh` and `tools/stage_tree.sh` also
   run on the Mac under bash 3.2. `guest/` and `cloudflare/guest/` run in the
   guest (Debian 13) and are installed root-owned in `/usr/local/lib/cog` by
@@ -903,4 +992,7 @@ URL, the CA copy's place or the marker needs the same change there.
 - No automated test covers a live launchd install, real GitHub authorization,
   network isolation and the relay in a VM, live Tailscale enrollment or a
   Herdr phone connection, agent behavior under the installed
-  managed settings, a Wrangler deploy or a build of the agent image.
+  managed settings, a Wrangler deploy (the R2 bucket creation in `deploy.sh`
+  included) or a build of the agent image. Nor does one run
+  `guest/list-sessions.sh`: the session fixtures fake its output, so a change to
+  it needs a run in a real guest or against GNU `find` and `jq`.

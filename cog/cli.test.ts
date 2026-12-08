@@ -698,7 +698,7 @@ test("lifecycle verbs reject invalid arguments before using a VM", () => {
       ["account", "add", "work"],
       'unknown provider "work"; claude and codex are the providers',
     ],
-    [["rm"], "usage: cog rm NAME"],
+    [["rm"], "usage: cog rm NAME [--discard-sessions]"],
     [["list", "x"], "usage: cog list"],
     [["ls", "x"], "usage: cog list"],
   ] as const) {

@@ -49,6 +49,10 @@ DOTFILES_CHECKOUT = {
 BUNX_STUB = """\
 #!/bin/bash
 set -euo pipefail
+if [[ $1 == wrangler && $2 == r2 ]]; then
+    printf '%s\\n' "$*" >>"$STUB_LOG/r2-calls"
+    exit 0
+fi
 printf '%s\\n' "$@" >"$STUB_LOG/bunx-args"
 config=
 secrets=

@@ -27,6 +27,7 @@ import { handleOutbound, type OutboundAuthority } from "./outbound.ts";
 interface Env {
   AUTHORITY: DurableObjectNamespace<AuthorityDO>;
   AGENTS: DurableObjectNamespace<AgentContainer>;
+  SESSIONS: R2Bucket;
   GITHUB_CLIENT_ID: string;
   ADMIN_TOKEN: string;
 }
@@ -249,6 +250,123 @@ async function input(request: Request): Promise<Record<string, unknown>> {
   return payload as Record<string, unknown>;
 }
 
+const sessionKeyPattern =
+  /^(?:lima|cloudflare)\/[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}\/[A-Za-z0-9._@+=,-]+(?:\/[A-Za-z0-9._@+=,-]+)*\.age$/;
+const sessionPrefixPattern = /^[A-Za-z0-9._@+=,/-]*$/;
+const sessionObjectLimit = 104_857_600;
+
+function decodedOnce(encoded: string): string {
+  try {
+    return decodeURIComponent(encoded);
+  } catch {
+    throw new PolicyError("invalid session object key");
+  }
+}
+
+function dotSegment(segment: string): boolean {
+  return segment === "." || segment === "..";
+}
+
+function sessionKey(encoded: string): string {
+  const key = decodedOnce(encoded);
+  if (
+    key.length > 1024 ||
+    !sessionKeyPattern.test(key) ||
+    key.split("/").some(dotSegment)
+  ) {
+    throw new PolicyError("invalid session object key");
+  }
+  return key;
+}
+
+function sessionPrefix(prefix: string): string {
+  const segments = prefix.split("/");
+  if (
+    prefix.length > 1024 ||
+    !sessionPrefixPattern.test(prefix) ||
+    segments.some(dotSegment) ||
+    segments.slice(0, -1).includes("")
+  ) {
+    throw new PolicyError("invalid session object prefix");
+  }
+  return prefix;
+}
+
+function sessionSize(request: Request): number {
+  const header = request.headers.get("content-length");
+  const size = header !== null && /^[0-9]{1,9}$/.test(header) ? +header : 0;
+  if (size < 1 || size > sessionObjectLimit || request.body === null) {
+    throw new PolicyError("session object size is missing or too large");
+  }
+  return size;
+}
+
+async function sessions(
+  request: Request,
+  url: URL,
+  env: Env,
+): Promise<Response> {
+  const objects = "/sessions/objects";
+  if (url.pathname === objects) {
+    if (request.method !== "GET") {
+      return new Response(null, { status: 405 });
+    }
+    for (const name of new Set(url.searchParams.keys())) {
+      if (
+        (name !== "prefix" && name !== "cursor") ||
+        url.searchParams.getAll(name).length > 1
+      ) {
+        return new Response(null, { status: 404 });
+      }
+    }
+    const prefix = url.searchParams.get("prefix");
+    const cursor = url.searchParams.get("cursor");
+    if (prefix) {
+      sessionPrefix(prefix);
+    }
+    if (cursor && cursor.length > 4096) {
+      throw new PolicyError("invalid session object cursor");
+    }
+    const page = await env.SESSIONS.list({
+      ...(prefix ? { prefix } : {}),
+      ...(cursor ? { cursor } : {}),
+      limit: 1000,
+    });
+    return Response.json({
+      objects: page.objects.map((object) => ({
+        key: object.key,
+        size: object.size,
+        etag: object.httpEtag,
+        uploaded: object.uploaded.toISOString(),
+      })),
+      cursor: page.truncated ? page.cursor : null,
+    });
+  }
+  if (!url.pathname.startsWith(`${objects}/`) || url.search) {
+    return new Response(null, { status: 404 });
+  }
+  const key = sessionKey(url.pathname.slice(objects.length + 1));
+  if (request.method === "PUT") {
+    sessionSize(request);
+    await env.SESSIONS.put(key, request.body);
+    return new Response(null, { status: 204 });
+  }
+  if (request.method === "GET") {
+    const object = await env.SESSIONS.get(key);
+    if (!object) {
+      return new Response(null, { status: 404 });
+    }
+    return new Response(object.body, {
+      headers: {
+        "content-type": "application/octet-stream",
+        "content-length": String(object.size),
+        etag: object.httpEtag,
+      },
+    });
+  }
+  return new Response(null, { status: 405 });
+}
+
 async function route(request: Request, env: Env): Promise<Response> {
   const url = new URL(request.url);
   if (url.pathname === "/health" && request.method === "GET") {
@@ -256,6 +374,9 @@ async function route(request: Request, env: Env): Promise<Response> {
   }
   if (!(await authorized(request, new Secret(env.ADMIN_TOKEN)))) {
     return new Response(null, { status: 401 });
+  }
+  if (url.pathname === "/sessions" || url.pathname.startsWith("/sessions/")) {
+    return sessions(request, url, env);
   }
   const state = authority(env);
   if (url.pathname === "/authorizations" && request.method === "POST") {
