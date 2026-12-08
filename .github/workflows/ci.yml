@@ -39,7 +39,7 @@ jobs:
           persist-credentials: false
       - uses: astral-sh/setup-uv@v10.4.2
         with:
-          version: "0.13.12"
+          version: "0.13.13"
           enable-cache: false
       - uses: oven-sh/setup-bun@v2.2.0
         with:
