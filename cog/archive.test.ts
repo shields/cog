@@ -678,11 +678,43 @@ function rmFile(file: string): void {
 test("pull needs the Cloudflare URL and token", async () => {
   const f = await fixture();
   f.addVm("vm");
-  rmFile(path.join(f.home.config.home, ".config", "cog", "cloudflare-url"));
+  const urlFile = path.join(
+    f.home.config.home,
+    ".config",
+    "cog",
+    "cloudflare-url",
+  );
+  rmFile(urlFile);
   await assert.rejects(f.run("pull"), {
-    message: "cannot read cloudflare-url; run cog cloud config",
+    message: `cannot read ${urlFile}; save the Worker URL that cloudflare/deploy.sh prints with cog cloud config https://cog-agent.SUBDOMAIN.workers.dev`,
   });
   assert.equal(existsSync(sessionsDirectory(f.home.stateDirectory)), false);
+});
+
+test("a Worker without the session routes or that refuses the token says what to do", async () => {
+  const f = await fixture();
+  f.addVm("vm");
+  f.worker.withoutSessions = true;
+  const out = captureOutput();
+  assert.equal(await f.run("pull"), 1);
+  assert.deepEqual(out.err, [
+    `cog: sessions of vm not saved: the Worker at ${f.worker.origin} has no session store; deploy this version of it with cloudflare/deploy.sh, or save its URL with cog cloud config\n`,
+  ]);
+  f.worker.withoutSessions = false;
+  const tokenFile = path.join(
+    f.home.config.home,
+    ".config",
+    "secrets",
+    "cog",
+    "cloudflare-admin-token",
+  );
+  writeFileSync(tokenFile, `${"cd".repeat(32)}\n`);
+  out.err.length = 0;
+  assert.equal(await f.run("pull"), 1);
+  assert.deepEqual(out.err, [
+    `cog: sessions of vm not saved: the Worker at ${f.worker.origin} refused the admin token in ${tokenFile}; run cloudflare/deploy.sh, which gives the Worker that token\n`,
+  ]);
+  assert.ok(!out.err.join("").includes("cd".repeat(32)));
 });
 
 test("a named pull takes only those VMs and leaves lastSuccess alone", async () => {
@@ -846,6 +878,16 @@ test("fetch decrypts every object into a private tree and fetches only what chan
   await f.run("fetch", target);
   assert.deepEqual(out.out, ["cog: fetched 1 object(s), 2 already current\n"]);
   assert.equal(readFileSync(file, "utf8"), `${line1}${line2}{"c":3}\n`);
+});
+
+test("an object that the list names and a GET cannot find is a plain 404", async () => {
+  const f = await fixture();
+  const { id } = f.addVm("vm");
+  await f.run("pull");
+  f.worker.gone.add(objectKey(id, claudeFile));
+  await assert.rejects(f.run("fetch", scratch("cog-fetch-")), {
+    message: "Cloudflare session store request failed with HTTP 404",
+  });
 });
 
 test("fetch pages through the whole list", async () => {

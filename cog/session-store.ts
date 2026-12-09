@@ -16,6 +16,7 @@ import {
   cloudFetch,
   connectionFiles,
   readConnection,
+  tokenRefused,
 } from "./cloud-connection.ts";
 import type { Config } from "./config.ts";
 import { CogError } from "./errors.ts";
@@ -74,11 +75,12 @@ function route(key: string): string {
 
 export function connectStore(config: Config): SessionStore {
   const { urlFile, tokenFile } = connectionFiles(config);
-  const { endpoint, token } = readConnection(urlFile, tokenFile);
+  const connection = readConnection(urlFile, tokenFile);
+  const { endpoint, token } = connection;
   const request = async (
     method: string,
     target: string,
-    options: { body?: Uint8Array; timeout: number },
+    options: { body?: Uint8Array; timeout: number; mayBeMissing?: true },
   ): Promise<Response> => {
     let response: Response;
     try {
@@ -105,6 +107,14 @@ export function connectStore(config: Config): SessionStore {
       } catch {
         // The status below is what failed.
       }
+      if (response.status === 401) {
+        throw new CogError(tokenRefused(connection));
+      }
+      if (response.status === 404 && options.mayBeMissing !== true) {
+        throw new CogError(
+          `the Worker at ${endpoint} has no session store; deploy this version of it with cloudflare/deploy.sh, or save its URL with cog cloud config`,
+        );
+      }
       throw new CogError(
         `Cloudflare session store request failed with HTTP ${String(response.status)}`,
       );
@@ -130,6 +140,7 @@ export function connectStore(config: Config): SessionStore {
       }
       const response = await request("GET", route(key), {
         timeout: transferTimeout,
+        mayBeMissing: true,
       });
       try {
         return new Uint8Array(await response.arrayBuffer());

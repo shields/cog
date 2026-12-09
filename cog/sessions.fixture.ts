@@ -104,6 +104,8 @@ export interface WorkerStub {
   readonly requests: { method: string; path: string }[];
   readonly failing: Set<string>;
   pageSize: number;
+  withoutSessions: boolean;
+  readonly gone: Set<string>;
 }
 
 export function startWorker(): WorkerStub {
@@ -115,6 +117,8 @@ export function startWorker(): WorkerStub {
     requests: [],
     failing: new Set(),
     pageSize: 1000,
+    withoutSessions: false,
+    gone: new Set(),
   };
   const server = Bun.serve({
     hostname: "127.0.0.1",
@@ -125,6 +129,9 @@ export function startWorker(): WorkerStub {
       stub.requests.push({ method: request.method, path: url.pathname });
       if (request.headers.get("authorization") !== `Bearer ${adminToken}`) {
         return new Response("no", { status: 401 });
+      }
+      if (stub.withoutSessions) {
+        return new Response(null, { status: 404 });
       }
       const prefix = "/sessions/objects";
       if (url.pathname === prefix && request.method === "GET") {
@@ -159,7 +166,7 @@ export function startWorker(): WorkerStub {
           return new Response(null, { status: 204 });
         }
         if (request.method === "GET") {
-          const blob = stub.objects.get(name);
+          const blob = stub.gone.has(name) ? undefined : stub.objects.get(name);
           return blob === undefined
             ? new Response("no", { status: 404 })
             : new Response(Buffer.from(blob.bytes), {

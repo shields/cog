@@ -411,6 +411,15 @@ test("cloud authorize explains device-flow failures without quoting unknown ones
   });
 });
 
+test("a refused admin token names the file and the deploy that sends it", async () => {
+  const { run, tokenFile } = setup();
+  const origin = worker(() => new Response(null, { status: 401 }));
+  await run(["config", origin]);
+  await assert.rejects(run(["list"]), {
+    message: `the Worker at ${origin} refused the admin token in ${tokenFile}; run cloudflare/deploy.sh, which gives the Worker that token`,
+  });
+});
+
 test("cloud errors and successful responses cannot echo the admin token", async () => {
   const { run, tokenFile } = setup();
   const replies = [

@@ -24,6 +24,7 @@ import {
   connectionFiles,
   origin,
   readConnection,
+  tokenRefused,
 } from "../cloud-connection.ts";
 import type { Config } from "../config.ts";
 import { CogError } from "../errors.ts";
@@ -70,7 +71,8 @@ async function policyFailure(response: Response): Promise<string | undefined> {
 }
 
 function connect(urlFile: string, tokenFile: string) {
-  const { endpoint, token } = readConnection(urlFile, tokenFile);
+  const connection = readConnection(urlFile, tokenFile);
+  const { endpoint, token } = connection;
   return async (
     method: string,
     route: string,
@@ -92,6 +94,9 @@ function connect(urlFile: string, tokenFile: string) {
       throw new CogError("Cloudflare request failed");
     }
     if (!response.ok) {
+      if (response.status === 401) {
+        throw new CogError(tokenRefused(connection));
+      }
       const failure = await policyFailure(response);
       throw new CogError(
         failure ??

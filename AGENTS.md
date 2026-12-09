@@ -118,9 +118,15 @@
   a key that nobody holds. The identity is a `Secret` from the moment it
   exists. `cog/cloud-connection.ts` is the Worker connection
   that `cog/commands/cloud.ts` and `cog/session-store.ts` (binary PUT and GET,
-  paginated list; 300 seconds for a transfer) share. `cog/archive.ts` is the
-  pull and `saveBeforeRemoval`, `cog/sessions.ts` the pure logic (repository
-  normalisation, truncation to the last newline, manifest merge),
+  paginated list; 300 seconds for a transfer) share. A missing URL or token
+  file names the file and what writes it, and a 401 (`tokenRefused`) names the
+  token file and `cloudflare/deploy.sh`, which gives the Worker its token. The
+  store reads a 404 to a PUT or a list as a Worker deployed before the session
+  routes or a URL that is not the Worker's, and says to deploy or save the
+  URL; only an object GET can find nothing.
+  `cog/archive.ts` is the pull and `saveBeforeRemoval`, `cog/sessions.ts` the
+  pure logic (repository normalisation, truncation to the last newline,
+  manifest merge),
   `cog/session-state.ts` the files and the lock, and `cog/fetch.ts` the fetch.
   `guest/list-sessions.sh`, embedded like the other guest scripts and sent to
   `bash` on stdin by `lima.runScript`, prints JSON lines for the transcripts

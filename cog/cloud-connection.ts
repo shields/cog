@@ -55,6 +55,7 @@ export function cloudFetch(
 export interface Connection {
   readonly endpoint: string;
   readonly token: Secret;
+  readonly tokenFile: string;
 }
 
 export function configDirectory(config: Config): string {
@@ -79,13 +80,22 @@ export function connectionFiles(config: Config): {
 
 export function readConnection(urlFile: string, tokenFile: string): Connection {
   const endpoint = origin(
-    readConfigFile(urlFile, "cannot read cloudflare-url; run cog cloud config"),
+    readConfigFile(
+      urlFile,
+      `cannot read ${urlFile}; save the Worker URL that cloudflare/deploy.sh prints with cog cloud config https://cog-agent.SUBDOMAIN.workers.dev`,
+    ),
   );
   const token = new Secret(
-    readConfigFile(tokenFile, "cannot read Cloudflare admin token file"),
+    readConfigFile(
+      tokenFile,
+      `cannot read ${tokenFile}; cloudflare/deploy.sh writes it`,
+    ),
   );
   if (!/^[0-9a-f]{64}$/.test(token.reveal())) {
     throw new CogError("Cloudflare admin token file is invalid");
   }
-  return { endpoint, token };
+  return { endpoint, token, tokenFile };
 }
+
+export const tokenRefused = (connection: Connection): string =>
+  `the Worker at ${connection.endpoint} refused the admin token in ${connection.tokenFile}; run cloudflare/deploy.sh, which gives the Worker that token`;
