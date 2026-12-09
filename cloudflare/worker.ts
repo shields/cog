@@ -192,7 +192,7 @@ export class AgentContainer extends DurableObject<Env> {
     }
     container.start({
       image,
-      instance: { vcpu: 1, memoryMib: 4096, diskMb: 20_000 },
+      instance: { vcpu: 4, memoryMib: 12_288, diskMb: 20_000 },
       enableInternet: false,
       labels: { vm_id: instanceId },
       entrypoint: ["/usr/local/lib/cog/cloudflare/entrypoint.sh", instanceId],

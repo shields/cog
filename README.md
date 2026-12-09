@@ -1357,9 +1357,15 @@ logged. The refresh token stays in Durable Object storage. GitHub access logs
 record the VM, repository, operation, refs, decision, policy revision, upstream
 status, and duration without credentials; policy events record before and after
 grants. Access logs are retained for 30 days and policy events for 365 days. The
-container's filesystem is disposable. An instance has 1 vCPU, 4 GiB of memory
-and 20 GB of disk, to leave workspace room around the installed toolchain, and
-its inactivity timeout is six hours.
+container's filesystem is disposable. An instance has 4 vCPU, 12 GiB of memory
+and 20 GB of disk, the largest size that Cloudflare offers by default: CPU is
+billed only as it is used, so the extra cores make builds faster at little
+cost, while memory and disk are billed for as long as the container runs. Its
+inactivity timeout is six hours, Cloudflare's maximum: Cloudflare counts the
+requests that its Durable Object handles as activity, and neither SSH nor the
+agents' outbound traffic (handled by the `Outbound` entrypoint) passes through
+it, so a shorter timeout could stop a container in use, with no graceful
+shutdown.
 
 ## The contract with dotfiles
 
