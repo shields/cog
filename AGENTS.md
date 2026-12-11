@@ -606,7 +606,10 @@
   the request does not wait; a failed report is logged and the next model
   request reports again. `handleOutbound` answers a WebSocket upgrade to
   `chatgpt.com` with 426, as the Mac's gateway does, so that Codex sends its
-  turns as requests that count. `setInactivityTimeout` stays at six hours, its
+  turns as requests that count. The alarm also stops a container 20 hours
+  after `start()` recorded `started` (one with none, started by an older
+  Worker, gets its time at the first alarm), whatever its use, since the guest
+  controls every signal of use. `setInactivityTimeout` stays at six hours, its
   maximum, and each alarm sets it again, since the platform counts only
   requests that the object handles.
   `cog/commands/cloud.ts` administers the Worker using the

@@ -437,9 +437,16 @@ class FakeStorage {
     return Promise.resolve(this.values.get(key) as T | undefined);
   }
 
-  put(key: string, value: unknown): Promise<void> {
-    this.values.set(key, value);
+  put(key: string | Record<string, unknown>, value?: unknown): Promise<void> {
+    const entries = typeof key === "string" ? { [key]: value } : key;
+    for (const [name, entry] of Object.entries(entries)) {
+      this.values.set(name, entry);
+    }
     return Promise.resolve();
+  }
+
+  delete(key: string): Promise<boolean> {
+    return Promise.resolve(this.values.delete(key));
   }
 
   getAlarm(): Promise<number | null> {
@@ -562,6 +569,7 @@ test("start gives the container 4 vCPU and 12 GiB, the backstop, a first use and
     });
     assert.deepEqual(container.timeouts, [21_600_000]);
     assert.equal(storage.values.get("lastUse"), time.now);
+    assert.equal(storage.values.get("started"), time.now);
     assert.equal(storage.alarm, time.now + 5 * minute);
 
     time.advance(minute);
@@ -569,6 +577,7 @@ test("start gives the container 4 vCPU and 12 GiB, the backstop, a first use and
     await object.start();
     assert.equal(container.started.length, 1);
     assert.equal(storage.values.get("lastUse"), time.now);
+    assert.equal(storage.values.get("started"), time.now - minute);
     assert.equal(storage.alarm, time.now + 5 * minute);
   } finally {
     time.restore();
@@ -603,6 +612,7 @@ test("the alarm keeps a container in use, stops one idle for an hour, and checks
     await object.alarm();
     assert.deepEqual(container.destroyed, ["idle"]);
     assert.equal(storage.alarm, null);
+    assert.equal(storage.values.has("started"), false);
 
     await object.alarm();
     assert.equal(storage.alarm, null);
@@ -696,8 +706,10 @@ test("stop removes the alarm and destroys the container", async () => {
   const { object, storage, settled } = agentContainer(container);
   await settled();
   assert.notEqual(storage.alarm, null);
+  await storage.put("started", 1);
   await object.stop();
   assert.equal(storage.alarm, null);
+  assert.equal(storage.values.has("started"), false);
   assert.deepEqual(container.destroyed, ["VM removed"]);
 });
 
@@ -804,6 +816,45 @@ test("a use report that fails is logged and the next model request reports again
   } finally {
     errors.mockRestore();
     upstream.mockRestore();
+    time.restore();
+  }
+});
+
+test("a container in use is stopped 20 hours after it started", async () => {
+  const time = clock(1_000_000);
+  try {
+    const container = new FakeContainer();
+    container.running = false;
+    const { object, storage } = agentContainer(container);
+    await object.start();
+    container.check = 0;
+    time.advance(20 * 60 * minute - minute);
+    await object.used();
+    await object.start();
+    await object.alarm();
+    assert.deepEqual(container.destroyed, []);
+    time.advance(minute);
+    await object.alarm();
+    assert.deepEqual(container.destroyed, ["age limit"]);
+    assert.equal(storage.alarm, null);
+    assert.equal(storage.values.has("started"), false);
+  } finally {
+    time.restore();
+  }
+});
+
+test("a container started before the age limit existed gets 20 hours from its first alarm", async () => {
+  const time = clock(1_000_000);
+  try {
+    const container = new FakeContainer();
+    container.check = 0;
+    const { object, storage } = agentContainer(container);
+    await object.alarm();
+    assert.equal(storage.values.get("started"), time.now);
+    time.advance(20 * 60 * minute);
+    await object.alarm();
+    assert.deepEqual(container.destroyed, ["age limit"]);
+  } finally {
     time.restore();
   }
 });

@@ -1277,7 +1277,9 @@ public repository. Then check:
   exits 0 right after typing. With `bunx wrangler tail cog-agent` running, a VM
   left idle logs `stopping an idle container` about an hour later, and one in
   which you type every few minutes, or Claude Code works, is still running
-  after two hours.
+  after two hours. One kept busy (`yes >/dev/null`) logs
+  `stopping a container after 20 hours` about 20 hours after
+  `cog cloud start`.
 
 ## Cloudflare containers
 
@@ -1380,8 +1382,12 @@ use, and the `Outbound` entrypoint counts an agent's model call
 other traffic does not count, since an idle agent still sends telemetry. The
 Worker refuses a WebSocket upgrade to `chatgpt.com` with 426, as the Mac's
 gateway does, so that Codex sends each turn as such a request. A check that
-fails is neither use nor idleness, and that container gets the six hours. `cog cloud start` of a running VM counts as use. A stop is immediate,
-with no graceful shutdown, and the container's filesystem goes with it.
+fails is neither use nor idleness, and that container gets the six hours.
+Whatever the use, a container is stopped 20 hours after it started, since
+anything running in it can look like use; `cog cloud start` starts it again.
+`cog cloud start` of a running VM counts as use but does not restart the 20
+hours. A stop is immediate, with no graceful shutdown, and the container's
+filesystem goes with it.
 
 ## The contract with dotfiles
 

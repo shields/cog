@@ -185,6 +185,10 @@ const idleLimit = 3_600_000;
 const checkInterval = 300_000;
 const backstop = 21_600_000;
 const lastUseKey = "lastUse";
+// Anything in the container can look like use, so a runaway agent would keep
+// it billing for good without a limit on its age that use does not extend.
+const ageLimit = 72_000_000;
+const startedKey = "started";
 
 export class AgentContainer extends DurableObject<Env> {
   constructor(ctx: DurableObjectState, env: Env) {
@@ -214,6 +218,15 @@ export class AgentContainer extends DurableObject<Env> {
     const now = Date.now();
     await this.ctx.storage.setAlarm(now + checkInterval);
     await container.setInactivityTimeout(backstop);
+    const started = await this.ctx.storage.get<number>(startedKey);
+    if (started === undefined) {
+      await this.ctx.storage.put(startedKey, now);
+    } else if (now - started >= ageLimit) {
+      console.log("stopping a container after 20 hours", this.ctx.id.name);
+      await container.destroy("age limit");
+      await this.forget();
+      return;
+    }
     const inUse = await this.inUse(container);
     if (inUse === true) {
       await this.ctx.storage.put(lastUseKey, now);
@@ -231,7 +244,12 @@ export class AgentContainer extends DurableObject<Env> {
     }
     console.log("stopping an idle container", this.ctx.id.name);
     await container.destroy("idle");
+    await this.forget();
+  }
+
+  private async forget(): Promise<void> {
     await this.ctx.storage.deleteAlarm();
+    await this.ctx.storage.delete(startedKey);
   }
 
   // Idle is a status of its own, since 1 is what a shell or a runtime gives
@@ -302,8 +320,9 @@ export class AgentContainer extends DurableObject<Env> {
       labels: { vm_id: instanceId },
       entrypoint: ["/usr/local/lib/cog/cloudflare/entrypoint.sh", instanceId],
     });
-    await this.ctx.storage.put(lastUseKey, Date.now());
-    await this.ctx.storage.setAlarm(Date.now() + checkInterval);
+    const now = Date.now();
+    await this.ctx.storage.put({ [startedKey]: now, [lastUseKey]: now });
+    await this.ctx.storage.setAlarm(now + checkInterval);
     await container.setInactivityTimeout(backstop);
   }
 
@@ -311,7 +330,7 @@ export class AgentContainer extends DurableObject<Env> {
     if (this.ctx.container?.running) {
       await this.ctx.container.destroy("VM removed");
     }
-    await this.ctx.storage.deleteAlarm();
+    await this.forget();
   }
 
   running(): boolean {
