@@ -17,7 +17,62 @@ import { afterEach, beforeEach, mock, spyOn, test } from "bun:test";
 import { gzipSync } from "node:zlib";
 import { authorize, type Classification } from "../gateway/policy.ts";
 import { Secret } from "../gateway/secret.ts";
-import { handleOutbound, type OutboundAuthority } from "./outbound.ts";
+import {
+  handleOutbound,
+  isModelRequest,
+  type OutboundAuthority,
+} from "./outbound.ts";
+
+test("a WebSocket upgrade to chatgpt.com is refused with 426 and never sent", async () => {
+  const sent: string[] = [];
+  const forward = (request: Request) => {
+    sent.push(request.url);
+    return Promise.resolve(new Response("ok"));
+  };
+  const refusing = {} as OutboundAuthority;
+  const upgrade = await handleOutbound(
+    new Request("https://chatgpt.com/backend-api/codex/responses", {
+      headers: { upgrade: "websocket", connection: "Upgrade" },
+    }),
+    "instance",
+    refusing,
+    forward,
+  );
+  assert.equal(upgrade.status, 426);
+  assert.equal(upgrade.headers.get("content-length"), "0");
+  assert.deepEqual(sent, []);
+  const elsewhere = await handleOutbound(
+    new Request("https://example.com/socket", {
+      headers: { upgrade: "websocket", connection: "Upgrade" },
+    }),
+    "instance",
+    refusing,
+    forward,
+  );
+  assert.equal(elsewhere.status, 200);
+  assert.deepEqual(sent, ["https://example.com/socket"]);
+});
+
+test("only an agent's model calls count as model requests", () => {
+  const cases: [string, string, boolean][] = [
+    ["POST", "https://api.anthropic.com/v1/messages", true],
+    ["POST", "https://api.anthropic.com/v1/messages?beta=true", true],
+    ["POST", "https://chatgpt.com/backend-api/codex/responses", true],
+    ["GET", "https://api.anthropic.com/v1/messages", false],
+    ["POST", "http://api.anthropic.com/v1/messages", false],
+    ["POST", "https://api.anthropic.com/v1/messages/count_tokens", false],
+    ["POST", "https://api.anthropic.com/api/event_logging/batch", false],
+    ["GET", "https://chatgpt.com/backend-api/codex/models", false],
+    ["POST", "https://example.com/v1/messages", false],
+  ];
+  for (const [method, url, expected] of cases) {
+    const request = new Request(url, {
+      method,
+      ...(method === "POST" ? { body: "{}" } : {}),
+    });
+    assert.equal(isModelRequest(request), expected, `${method} ${url}`);
+  }
+});
 
 const NativeRequest = Request;
 

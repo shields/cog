@@ -49,6 +49,21 @@ export interface OutboundAuthority {
   ): Promise<void>;
 }
 
+// An agent at work sends these; an idle one still sends telemetry and polls,
+// so other requests do not keep a container running.
+const modelRequests = new Set([
+  "POST api.anthropic.com /v1/messages",
+  "POST chatgpt.com /backend-api/codex/responses",
+]);
+
+export function isModelRequest(request: Request): boolean {
+  const url = URL.parse(request.url);
+  return (
+    url?.protocol === "https:" &&
+    modelRequests.has(`${request.method} ${url.hostname} ${url.pathname}`)
+  );
+}
+
 const forwardedHeaders = [
   "accept",
   "content-type",
@@ -226,6 +241,15 @@ export async function handleOutbound(
   // A URL that does not parse cannot be shown to name another host, so it goes
   // on to the denial below.
   if (url !== null && !namesGitHubHost(url.hostname)) {
+    // Codex falls back to HTTP for a thread whose WebSocket attempt is refused
+    // with 426, as the Mac's gateway refuses it, and only its HTTP requests
+    // show the container's keep-alive that an agent is at work.
+    if (url.hostname === "chatgpt.com" && request.headers.has("upgrade")) {
+      return new Response(null, {
+        status: 426,
+        headers: { "content-length": "0" },
+      });
+    }
     return forward(
       request.url === url.href ? request : new Request(url.href, request),
     );

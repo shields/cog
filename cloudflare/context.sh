@@ -162,7 +162,7 @@ mkdir -p "$dest"
 mkdir "$dest/guest" "$dest/cloudflare"
 copy_tree "$work/cog/guest" "$dest/guest"
 copy_tree "$work/cog/cloudflare/guest" "$dest/cloudflare"
-for file in guest/throwaway.sh guest/reset-identity.sh guest/github-gateway-credential guest/configure-github-access.sh guest/install-push-instructions.sh cloudflare/entrypoint.sh; do
+for file in guest/throwaway.sh guest/reset-identity.sh guest/github-gateway-credential guest/configure-github-access.sh guest/install-push-instructions.sh cloudflare/entrypoint.sh cloudflare/in-use.sh; do
     [[ -f $dest/$file && -x $dest/$file ]] || die "$file is missing from the assembled context, or is not executable"
 done
 

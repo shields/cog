@@ -22,7 +22,11 @@ import {
   type CloudInstance,
   type CloudPolicyEvent,
 } from "./authority.ts";
-import { handleOutbound, type OutboundAuthority } from "./outbound.ts";
+import {
+  handleOutbound,
+  isModelRequest,
+  type OutboundAuthority,
+} from "./outbound.ts";
 
 interface Env {
   AUTHORITY: DurableObjectNamespace<AuthorityDO>;
@@ -124,8 +128,21 @@ export class AuthorityDO extends DurableObject<Env> {
   }
 }
 
+// When each instance last told its container object that it was in use, so
+// that a stream of model requests costs one call a minute.
+const reported = new Map<string, number>();
+
 export class Outbound extends WorkerEntrypoint<Env, { instanceId: string }> {
   fetch(request: Request): Promise<Response> {
+    const { instanceId } = this.ctx.props;
+    const now = Date.now();
+    if (
+      isModelRequest(request) &&
+      now - (reported.get(instanceId) ?? 0) >= 60_000
+    ) {
+      reported.set(instanceId, now);
+      this.ctx.waitUntil(this.reportUse(instanceId));
+    }
     const stub = authority(this.env);
     const connector: OutboundAuthority = {
       async allow(id, classification) {
@@ -146,19 +163,103 @@ export class Outbound extends WorkerEntrypoint<Env, { instanceId: string }> {
         return stub.finish(requestId, status, durationMs, outcome);
       },
     };
-    return handleOutbound(request, this.ctx.props.instanceId, connector);
+    return handleOutbound(request, instanceId, connector);
+  }
+
+  private async reportUse(instanceId: string): Promise<void> {
+    try {
+      await this.env.AGENTS.get(this.env.AGENTS.idFromName(instanceId)).used();
+    } catch (error) {
+      reported.delete(instanceId);
+      console.error("cannot record container use", instanceId, String(error));
+    }
   }
 }
+
+// A container stops after an hour in which nobody typed in it, its load stayed
+// low and no agent in it called a model. The platform's own inactivity timeout
+// counts only the requests that this object handles, which SSH and outbound
+// traffic are not, so it is kept at its six-hour maximum as a backstop and the
+// alarm decides.
+const idleLimit = 3_600_000;
+const checkInterval = 300_000;
+const backstop = 21_600_000;
+const lastUseKey = "lastUse";
 
 export class AgentContainer extends DurableObject<Env> {
   constructor(ctx: DurableObjectState, env: Env) {
     super(ctx, env);
     const container = ctx.container;
     if (container?.running) {
-      void ctx.blockConcurrencyWhile(() =>
-        container.setInactivityTimeout(21_600_000),
-      );
+      void ctx.blockConcurrencyWhile(async () => {
+        await container.setInactivityTimeout(backstop);
+        if ((await ctx.storage.getAlarm()) === null) {
+          await ctx.storage.setAlarm(Date.now() + checkInterval);
+        }
+      });
     }
+  }
+
+  async used(): Promise<void> {
+    if (this.ctx.container?.running) {
+      await this.ctx.storage.put(lastUseKey, Date.now());
+    }
+  }
+
+  async alarm(): Promise<void> {
+    const container = this.ctx.container;
+    if (!container?.running) {
+      return;
+    }
+    const now = Date.now();
+    await this.ctx.storage.setAlarm(now + checkInterval);
+    await container.setInactivityTimeout(backstop);
+    const inUse = await this.inUse(container);
+    if (inUse === true) {
+      await this.ctx.storage.put(lastUseKey, now);
+      return;
+    }
+    const lastUse = await this.ctx.storage.get<number>(lastUseKey);
+    if (lastUse === undefined) {
+      await this.ctx.storage.put(lastUseKey, now);
+      return;
+    }
+    // A check that fails cannot show that nobody is typing, so the container
+    // gets the backstop's six hours instead of being stopped while in use.
+    if (now - lastUse < (inUse === null ? backstop : idleLimit)) {
+      return;
+    }
+    console.log("stopping an idle container", this.ctx.id.name);
+    await container.destroy("idle");
+    await this.ctx.storage.deleteAlarm();
+  }
+
+  // Idle is a status of its own, since 1 is what a shell or a runtime gives
+  // for any failure.
+  private async inUse(container: Container): Promise<boolean | null> {
+    try {
+      const process = await container.exec(
+        ["/usr/local/lib/cog/cloudflare/in-use.sh"],
+        {
+          signal: AbortSignal.timeout(30_000),
+          stdout: "ignore",
+          stderr: "pipe",
+        },
+      );
+      const { exitCode, stderr } = await process.output();
+      if (exitCode === 0 || exitCode === 10) {
+        return exitCode === 0;
+      }
+      console.error(
+        "the in-use check failed",
+        this.ctx.id.name,
+        exitCode,
+        new TextDecoder().decode(stderr.slice(0, 1024)),
+      );
+    } catch (error) {
+      console.error("the in-use check failed", this.ctx.id.name, String(error));
+    }
+    return null;
   }
 
   async start(): Promise<void> {
@@ -184,6 +285,10 @@ export class AgentContainer extends DurableObject<Env> {
     await container.interceptOutboundHttps("*", outbound);
     console.log("outbound interception configured", instanceId);
     if (container.running) {
+      await this.used();
+      if ((await this.ctx.storage.getAlarm()) === null) {
+        await this.ctx.storage.setAlarm(Date.now() + checkInterval);
+      }
       return;
     }
     const image = container.images.base;
@@ -197,13 +302,16 @@ export class AgentContainer extends DurableObject<Env> {
       labels: { vm_id: instanceId },
       entrypoint: ["/usr/local/lib/cog/cloudflare/entrypoint.sh", instanceId],
     });
-    await container.setInactivityTimeout(21_600_000);
+    await this.ctx.storage.put(lastUseKey, Date.now());
+    await this.ctx.storage.setAlarm(Date.now() + checkInterval);
+    await container.setInactivityTimeout(backstop);
   }
 
   async stop(): Promise<void> {
     if (this.ctx.container?.running) {
       await this.ctx.container.destroy("VM removed");
     }
+    await this.ctx.storage.deleteAlarm();
   }
 
   running(): boolean {

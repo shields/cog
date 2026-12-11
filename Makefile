@@ -23,6 +23,7 @@ SHELL_SOURCES = \
 	cloudflare/context.sh \
 	cloudflare/deploy.sh \
 	cloudflare/guest/entrypoint.sh \
+	cloudflare/guest/in-use.sh \
 	guest/configure-github-access.sh \
 	guest/github-gateway-credential \
 	guest/install-push-instructions.sh \

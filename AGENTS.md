@@ -595,7 +595,21 @@
   their exact order.
   `cloudflare/` holds the Worker (`worker.ts`), the authority Durable Object and
   the outbound interceptor, which applies `gateway/policy.ts`. The container
-  gets no GitHub token. `cog/commands/cloud.ts` administers the Worker using the
+  gets no GitHub token. `AgentContainer` starts it at 4 vCPU, 12 GiB and 20 GB
+  and stops it after an hour without use (the README's "Cloudflare containers"
+  says what counts): a Durable Object alarm every five minutes runs
+  `cloudflare/guest/in-use.sh` through `exec` (0 in use, 10 idle, since 1 is
+  any failure's status; anything else is a failure, logged with up to 1 KiB of
+  the script's stderr, which never reads as idle and leaves the six-hour
+  backstop), and `Outbound` calls `used()` for a model request
+  (`isModelRequest`), at most once a minute per isolate, in `waitUntil` so that
+  the request does not wait; a failed report is logged and the next model
+  request reports again. `handleOutbound` answers a WebSocket upgrade to
+  `chatgpt.com` with 426, as the Mac's gateway does, so that Codex sends its
+  turns as requests that count. `setInactivityTimeout` stays at six hours, its
+  maximum, and each alarm sets it again, since the platform counts only
+  requests that the object handles.
+  `cog/commands/cloud.ts` administers the Worker using the
   HTTPS origin saved by `cog cloud config` and the admin token file written by
   `cloudflare/deploy.sh`. It refuses redirects and does not depend on the
   checkout. `gateway/policy.ts` defines both built-in grant profiles.

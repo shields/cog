@@ -266,6 +266,78 @@ def test_only_the_dockerfile_names_the_user() -> None:
         assert "shields" not in (REPO / script).read_text()
 
 
+def in_use(terminals: Path, load: Path) -> int:
+    return subprocess.run(
+        [str(REPO / "cloudflare/guest/in-use.sh"), str(terminals), str(load)],
+        capture_output=True,
+        check=False,
+    ).returncode
+
+
+def test_the_in_use_check_reads_typing_and_load(tmp_path: Path) -> None:
+    terminals = tmp_path / "pts"
+    terminals.mkdir()
+    (terminals / "ptmx").touch()
+    load = tmp_path / "loadavg"
+    _ = load.write_text("0.90 0.10 0.05 1/100 5\n")
+    assert in_use(terminals, load) == 10
+
+    terminal = terminals / "0"
+    terminal.touch()
+    assert in_use(terminals, load) == 0
+    an_hour_ago = terminal.stat().st_mtime - 3600
+    os.utime(terminal, (an_hour_ago, terminal.stat().st_mtime))
+    assert in_use(terminals, load) == 10
+
+    _ = load.write_text("0.10 0.50 0.05 1/100 5\n")
+    assert in_use(terminals, load) == 0
+
+
+@pytest.mark.parametrize("content", ["", "x y z\n", "-1 -1 -1\n"])
+def test_the_in_use_check_fails_rather_than_say_idle(
+    tmp_path: Path, content: str
+) -> None:
+    terminals = tmp_path / "pts"
+    terminals.mkdir()
+    load = tmp_path / "loadavg"
+    _ = load.write_text(content)
+    assert in_use(terminals, load) == 2
+    assert in_use(tmp_path / "missing", load) == 2
+    assert in_use(terminals, tmp_path / "missing") == 2
+
+
+def test_the_in_use_check_without_awk_fails_rather_than_say_idle(
+    tmp_path: Path,
+) -> None:
+    terminals = tmp_path / "pts"
+    terminals.mkdir()
+    load = tmp_path / "loadavg"
+    _ = load.write_text("0.10 0.10 0.05 1/100 5\n")
+    tools = tmp_path / "bin"
+    tools.mkdir()
+    find = shutil.which("find")
+    assert find
+    (tools / "find").symlink_to(find)
+    result = subprocess.run(
+        [
+            "/bin/bash",
+            str(REPO / "cloudflare/guest/in-use.sh"),
+            str(terminals),
+            str(load),
+        ],
+        env={"PATH": str(tools)},
+        capture_output=True,
+        check=False,
+    )
+    assert result.returncode == 2
+
+
+def test_the_worker_runs_the_in_use_check_that_the_image_installs() -> None:
+    worker = (REPO / "cloudflare/worker.ts").read_text()
+    assert '["/usr/local/lib/cog/cloudflare/in-use.sh"]' in worker
+    assert os.access(REPO / "cloudflare/guest/in-use.sh", os.X_OK)
+
+
 def test_the_worker_passes_the_instance_id_to_the_guest_instructions() -> None:
     worker = (REPO / "cloudflare/worker.ts").read_text()
     assert (
@@ -300,6 +372,7 @@ def test_the_context_holds_the_three_trees(world: World) -> None:
     assert log.returncode != 0
     assert sorted(path.name for path in (dest / "cloudflare").iterdir()) == [
         "entrypoint.sh",
+        "in-use.sh",
     ]
     assert sorted(path.name for path in (dest / "guest").iterdir()) == sorted(
         path.name for path in (REPO / "guest").iterdir() if path.name != "__pycache__"
@@ -402,6 +475,7 @@ def test_a_secret_in_the_guest_scripts_stops_the_context(world: World) -> None:
         "guest/configure-github-access.sh",
         "guest/install-push-instructions.sh",
         "cloudflare/guest/entrypoint.sh",
+        "cloudflare/guest/in-use.sh",
     ],
 )
 def test_a_missing_guest_script_stops_the_context(world: World, missing: str) -> None:

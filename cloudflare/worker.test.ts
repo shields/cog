@@ -424,3 +424,386 @@ test("session routes have no delete and no other methods", async () => {
   );
   assert.equal(other.status, 404);
 });
+
+const { AgentContainer } = await import("./worker.ts");
+
+const minute = 60_000;
+
+class FakeStorage {
+  readonly values = new Map<string, unknown>();
+  alarm: number | null = null;
+
+  get<T>(key: string): Promise<T | undefined> {
+    return Promise.resolve(this.values.get(key) as T | undefined);
+  }
+
+  put(key: string, value: unknown): Promise<void> {
+    this.values.set(key, value);
+    return Promise.resolve();
+  }
+
+  getAlarm(): Promise<number | null> {
+    return Promise.resolve(this.alarm);
+  }
+
+  setAlarm(time: number): Promise<void> {
+    this.alarm = time;
+    return Promise.resolve();
+  }
+
+  deleteAlarm(): Promise<void> {
+    this.alarm = null;
+    return Promise.resolve();
+  }
+}
+
+class FakeContainer {
+  running = true;
+  check: number | Error = 10;
+  readonly images = { base: "image" };
+  readonly started: unknown[] = [];
+  readonly destroyed: unknown[] = [];
+  readonly timeouts: number[] = [];
+  readonly commands: string[][] = [];
+
+  start(options: unknown): void {
+    this.started.push(options);
+    this.running = true;
+  }
+
+  destroy(reason: unknown): Promise<void> {
+    this.destroyed.push(reason);
+    this.running = false;
+    return Promise.resolve();
+  }
+
+  setInactivityTimeout(duration: number): Promise<void> {
+    this.timeouts.push(duration);
+    return Promise.resolve();
+  }
+
+  interceptAllOutboundHttp(): Promise<void> {
+    return Promise.resolve();
+  }
+
+  interceptOutboundHttps(): Promise<void> {
+    return Promise.resolve();
+  }
+
+  exec(command: string[]): Promise<unknown> {
+    this.commands.push(command);
+    const { check } = this;
+    return check instanceof Error
+      ? Promise.reject(check)
+      : Promise.resolve({
+          output: () =>
+            Promise.resolve({
+              exitCode: check,
+              stdout: new ArrayBuffer(0),
+              stderr: new TextEncoder().encode("check failed").buffer,
+            }),
+        });
+  }
+}
+
+function agentContainer(container: FakeContainer) {
+  const storage = new FakeStorage();
+  const pending: Promise<unknown>[] = [];
+  const ctx = {
+    id: { name: uuid },
+    storage,
+    container,
+    exports: { Outbound: () => ({}) },
+    blockConcurrencyWhile: (work: () => Promise<unknown>) => {
+      const done = work();
+      pending.push(done);
+      return done;
+    },
+  };
+  const authorityStub = {
+    instance: () => Promise.resolve({ disabled: false }),
+  };
+  const object = new AgentContainer(
+    ctx as unknown as ConstructorParameters<typeof AgentContainer>[0],
+    {
+      AUTHORITY: { idFromName: () => "global", get: () => authorityStub },
+    } as unknown as ConstructorParameters<typeof AgentContainer>[1],
+  );
+  return { object, storage, settled: () => Promise.all(pending) };
+}
+
+function clock(start: number) {
+  let now = start;
+  const spy = spyOn(Date, "now").mockImplementation(() => now);
+  return {
+    advance(ms: number) {
+      now += ms;
+    },
+    get now() {
+      return now;
+    },
+    restore() {
+      spy.mockRestore();
+    },
+  };
+}
+
+test("start gives the container 4 vCPU and 12 GiB, the backstop, a first use and an alarm", async () => {
+  const time = clock(1_000_000);
+  try {
+    const container = new FakeContainer();
+    container.running = false;
+    const { object, storage } = agentContainer(container);
+    await object.start();
+    assert.deepEqual((container.started[0] as { instance: unknown }).instance, {
+      vcpu: 4,
+      memoryMib: 12_288,
+      diskMb: 20_000,
+    });
+    assert.deepEqual(container.timeouts, [21_600_000]);
+    assert.equal(storage.values.get("lastUse"), time.now);
+    assert.equal(storage.alarm, time.now + 5 * minute);
+
+    time.advance(minute);
+    await storage.deleteAlarm();
+    await object.start();
+    assert.equal(container.started.length, 1);
+    assert.equal(storage.values.get("lastUse"), time.now);
+    assert.equal(storage.alarm, time.now + 5 * minute);
+  } finally {
+    time.restore();
+  }
+});
+
+test("the alarm keeps a container in use, stops one idle for an hour, and checks again in five minutes", async () => {
+  const time = clock(1_000_000);
+  try {
+    const container = new FakeContainer();
+    const { object, storage } = agentContainer(container);
+    await storage.put("lastUse", time.now);
+
+    container.check = 0;
+    time.advance(90 * minute);
+    await object.alarm();
+    assert.deepEqual(container.commands, [
+      ["/usr/local/lib/cog/cloudflare/in-use.sh"],
+    ]);
+    assert.deepEqual(container.timeouts, [21_600_000, 21_600_000]);
+    assert.equal(storage.values.get("lastUse"), time.now);
+    assert.equal(storage.alarm, time.now + 5 * minute);
+    assert.deepEqual(container.destroyed, []);
+
+    container.check = 10;
+    time.advance(59 * minute);
+    await object.alarm();
+    assert.deepEqual(container.destroyed, []);
+    assert.equal(storage.alarm, time.now + 5 * minute);
+
+    time.advance(minute);
+    await object.alarm();
+    assert.deepEqual(container.destroyed, ["idle"]);
+    assert.equal(storage.alarm, null);
+
+    await object.alarm();
+    assert.equal(storage.alarm, null);
+    assert.equal(container.destroyed.length, 1);
+  } finally {
+    time.restore();
+  }
+});
+
+test("a model request counts as use, and a stopped container records none", async () => {
+  const time = clock(1_000_000);
+  try {
+    const container = new FakeContainer();
+    const { object, storage } = agentContainer(container);
+    await storage.put("lastUse", time.now);
+    time.advance(50 * minute);
+    await object.used();
+    time.advance(50 * minute);
+    await object.alarm();
+    assert.deepEqual(container.destroyed, []);
+
+    container.running = false;
+    storage.values.clear();
+    await object.used();
+    assert.equal(storage.values.has("lastUse"), false);
+  } finally {
+    time.restore();
+  }
+});
+
+test("a failed in-use check is neither use nor idleness: the backstop's six hours apply", async () => {
+  for (const failure of [1, 2, 127, new Error("exec failed")]) {
+    const time = clock(1_000_000);
+    const errors = spyOn(console, "error").mockReturnValue();
+    try {
+      const container = new FakeContainer();
+      container.check = failure;
+      const { object, storage } = agentContainer(container);
+      await storage.put("lastUse", time.now);
+      time.advance(5 * 60 * minute);
+      await object.alarm();
+      assert.deepEqual(container.destroyed, [], String(failure));
+      assert.equal(storage.values.get("lastUse"), 1_000_000);
+      assert.ok(errors.mock.calls.length > 0);
+      if (typeof failure === "number") {
+        assert.deepEqual(errors.mock.calls[0], [
+          "the in-use check failed",
+          uuid,
+          failure,
+          "check failed",
+        ]);
+      }
+      time.advance(60 * minute);
+      await object.alarm();
+      assert.deepEqual(container.destroyed, ["idle"], String(failure));
+    } finally {
+      errors.mockRestore();
+      time.restore();
+    }
+  }
+});
+
+test("a container with no recorded use gets an hour from the first alarm", async () => {
+  const time = clock(1_000_000);
+  try {
+    const container = new FakeContainer();
+    const { object, storage } = agentContainer(container);
+    await object.alarm();
+    assert.equal(storage.values.get("lastUse"), time.now);
+    assert.deepEqual(container.destroyed, []);
+  } finally {
+    time.restore();
+  }
+});
+
+test("a restarted object over a running container sets the backstop and an alarm if none is set", async () => {
+  const time = clock(1_000_000);
+  try {
+    const container = new FakeContainer();
+    const { storage, settled } = agentContainer(container);
+    await settled();
+    assert.deepEqual(container.timeouts, [21_600_000]);
+    assert.equal(storage.alarm, time.now + 5 * minute);
+  } finally {
+    time.restore();
+  }
+});
+
+test("stop removes the alarm and destroys the container", async () => {
+  const container = new FakeContainer();
+  const { object, storage, settled } = agentContainer(container);
+  await settled();
+  assert.notEqual(storage.alarm, null);
+  await object.stop();
+  assert.equal(storage.alarm, null);
+  assert.deepEqual(container.destroyed, ["VM removed"]);
+});
+
+test("the outbound entrypoint reports model requests as use at most once a minute", async () => {
+  const time = clock(1_000_000);
+  const upstream = spyOn(globalThis, "fetch").mockImplementation((() =>
+    Promise.resolve(new Response("ok"))) as unknown as typeof fetch);
+  try {
+    const instanceId = "11111111-89ab-4cde-8fab-0123456789ab";
+    const used: string[] = [];
+    const waited: Promise<unknown>[] = [];
+    const outbound = new Outbound(
+      {
+        props: { instanceId },
+        waitUntil: (promise: Promise<unknown>) => waited.push(promise),
+      } as unknown as ConstructorParameters<typeof Outbound>[0],
+      {
+        AUTHORITY: { idFromName: () => "global", get: () => ({}) },
+        AGENTS: {
+          idFromName: (name: string) => name,
+          get: (id: string) => ({
+            used: () => {
+              used.push(id);
+              return Promise.resolve();
+            },
+          }),
+        },
+      } as unknown as WorkerEnv,
+    );
+    const model = () =>
+      new Request("https://api.anthropic.com/v1/messages?beta=true", {
+        method: "POST",
+        body: "{}",
+      });
+    await outbound.fetch(model());
+    await outbound.fetch(model());
+    await outbound.fetch(
+      new Request("https://api.anthropic.com/api/event_logging/batch", {
+        method: "POST",
+        body: "{}",
+      }),
+    );
+    await outbound.fetch(new Request("https://example.com/"));
+    assert.deepEqual(used, [instanceId]);
+    time.advance(minute);
+    await outbound.fetch(
+      new Request("https://chatgpt.com/backend-api/codex/responses", {
+        method: "POST",
+        body: "{}",
+      }),
+    );
+    await Promise.all(waited);
+    assert.deepEqual(used, [instanceId, instanceId]);
+  } finally {
+    upstream.mockRestore();
+    time.restore();
+  }
+});
+
+test("a use report that fails is logged and the next model request reports again", async () => {
+  const time = clock(5_000_000);
+  const upstream = spyOn(globalThis, "fetch").mockImplementation((() =>
+    Promise.resolve(new Response("ok"))) as unknown as typeof fetch);
+  const errors = spyOn(console, "error").mockReturnValue();
+  try {
+    const instanceId = "22222222-89ab-4cde-8fab-0123456789ab";
+    let calls = 0;
+    const waited: Promise<unknown>[] = [];
+    const outbound = new Outbound(
+      {
+        props: { instanceId },
+        waitUntil: (promise: Promise<unknown>) => waited.push(promise),
+      } as unknown as ConstructorParameters<typeof Outbound>[0],
+      {
+        AUTHORITY: { idFromName: () => "global", get: () => ({}) },
+        AGENTS: {
+          idFromName: (name: string) => name,
+          get: () => ({
+            used: () => {
+              calls += 1;
+              return calls === 1
+                ? Promise.reject(new Error("overloaded"))
+                : Promise.resolve();
+            },
+          }),
+        },
+      } as unknown as WorkerEnv,
+    );
+    const model = () =>
+      new Request("https://api.anthropic.com/v1/messages", {
+        method: "POST",
+        body: "{}",
+      });
+    await outbound.fetch(model());
+    await Promise.all(waited);
+    assert.deepEqual(errors.mock.calls[0], [
+      "cannot record container use",
+      instanceId,
+      "Error: overloaded",
+    ]);
+    await outbound.fetch(model());
+    await Promise.all(waited);
+    assert.equal(calls, 2);
+  } finally {
+    errors.mockRestore();
+    upstream.mockRestore();
+    time.restore();
+  }
+});

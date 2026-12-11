@@ -1272,6 +1272,12 @@ public repository. Then check:
   `cog rm t1` saves the VM first and refuses to delete it while it is stopped.
   With `jq` moved aside in the guest, `cog sessions pull` fails and prints one
   `limactl shell:` line that names it, and nothing else of the guest's.
+- In a Cloudflare VM reached with `wrangler containers ssh`, `ls /dev/pts`
+  shows the session's terminal and `/usr/local/lib/cog/cloudflare/in-use.sh`
+  exits 0 right after typing. With `bunx wrangler tail cog-agent` running, a VM
+  left idle logs `stopping an idle container` about an hour later, and one in
+  which you type every few minutes, or Claude Code works, is still running
+  after two hours.
 
 ## Cloudflare containers
 
@@ -1360,12 +1366,22 @@ grants. Access logs are retained for 30 days and policy events for 365 days. The
 container's filesystem is disposable. An instance has 4 vCPU, 12 GiB of memory
 and 20 GB of disk, the largest size that Cloudflare offers by default: CPU is
 billed only as it is used, so the extra cores make builds faster at little
-cost, while memory and disk are billed for as long as the container runs. Its
-inactivity timeout is six hours, Cloudflare's maximum: Cloudflare counts the
-requests that its Durable Object handles as activity, and neither SSH nor the
-agents' outbound traffic (handled by the `Outbound` entrypoint) passes through
-it, so a shorter timeout could stop a container in use, with no graceful
-shutdown.
+cost, while memory and disk are billed for as long as the container runs, so
+the Worker stops a container after an hour that nobody used. Cloudflare's own
+inactivity timeout counts only the requests that the container's Durable
+Object handles, which neither SSH nor the agents' outbound traffic is, so it
+stays at its six-hour maximum as a backstop. Every five minutes a Durable
+Object alarm runs `/usr/local/lib/cog/cloudflare/in-use.sh` in the container,
+which counts typing in any terminal in the last ten minutes (a terminal's
+access time, as `w` reads it) or a five-minute load average of at least 0.5 as
+use, and the `Outbound` entrypoint counts an agent's model call
+(`POST https://api.anthropic.com/v1/messages` or
+`POST https://chatgpt.com/backend-api/codex/responses`), at most once a minute;
+other traffic does not count, since an idle agent still sends telemetry. The
+Worker refuses a WebSocket upgrade to `chatgpt.com` with 426, as the Mac's
+gateway does, so that Codex sends each turn as such a request. A check that
+fails is neither use nor idleness, and that container gets the six hours. `cog cloud start` of a running VM counts as use. A stop is immediate,
+with no graceful shutdown, and the container's filesystem goes with it.
 
 ## The contract with dotfiles
 
