@@ -21,7 +21,7 @@ import {
   validName,
   validRepository,
 } from "../names.ts";
-import { herdrCommand, herdrMachine } from "../herdr.ts";
+import { herdrMachine } from "../herdr.ts";
 import { note, say } from "../output.ts";
 import { capture, run } from "../proc.ts";
 import { deleteTailscale } from "../tailscale.ts";
@@ -104,7 +104,7 @@ async function forgetHerdrMachine(
       throw error;
     }
     throw new CogError(
-      `${name} is deleted, but Herdr may still have its machine ${machine} (${error.message}); run: ${herdrCommand} machine rm ${machine}`,
+      `${name} is deleted, but Herdr may still have its machine ${machine} (${error.message}); run: ${herdr.command} machine rm ${machine}`,
     );
   }
 }

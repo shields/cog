@@ -16,15 +16,18 @@ import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
 import {
   chmodSync,
+  mkdirSync,
   mkdtempSync,
   readFileSync,
   rmSync,
+  symlinkSync,
   writeFileSync,
 } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { onTestFinished, test } from "bun:test";
 import { CogError, CommandFailed } from "./errors.ts";
+import { shellWord } from "./names.ts";
 import {
   createHerdr,
   findHerdr,
@@ -185,10 +188,74 @@ test.each([
 
 test("findHerdr looks for herdr-core on the PATH it is given", () => {
   const { program } = stub(listing);
-  assert.notEqual(findHerdr({ PATH: path.dirname(program) }), null);
+  assert.equal(
+    findHerdr({ PATH: path.dirname(program) })?.command,
+    "herdr-core",
+  );
   assert.equal(findHerdr({ PATH: "/nonexistent" }), null);
   assert.equal(findHerdr({}), null);
 });
+
+test("findHerdr falls back to herdr-core in ~/.local/bin", async () => {
+  const home = mkdtempSync(path.join(os.tmpdir(), "cog-herdr-home-"));
+  onTestFinished(() => {
+    rmSync(home, { recursive: true, force: true });
+  });
+  assert.equal(findHerdr({ HOME: home, PATH: "/nonexistent" }), null);
+  const bin = path.join(home, ".local", "bin");
+  mkdirSync(bin, { recursive: true });
+  const installed = stub(JSON.stringify({ machines: [{ name: "home" }] }));
+  symlinkSync(installed.program, path.join(bin, "herdr-core"));
+  const fromHome = findHerdr({ HOME: home, PATH: "/nonexistent" });
+  assert.deepEqual(await fromHome?.machines(), ["home"]);
+  assert.equal(fromHome?.command, shellWord(path.join(bin, "herdr-core")));
+  assert.deepEqual(await findHerdr({ HOME: home })?.machines(), ["home"]);
+  const onPath = stub(JSON.stringify({ machines: [{ name: "path" }] }));
+  const first = findHerdr({ HOME: home, PATH: path.dirname(onPath.program) });
+  assert.deepEqual(await first?.machines(), ["path"]);
+  assert.equal(first?.command, "herdr-core");
+});
+
+test("findHerdr finds herdr-core under a HOME that a PATH or a shell would split", async () => {
+  const parent = mkdtempSync(path.join(os.tmpdir(), "cog-herdr-home-"));
+  onTestFinished(() => {
+    rmSync(parent, { recursive: true, force: true });
+  });
+  const bin = path.join(parent, "a:b c", ".local", "bin");
+  mkdirSync(bin, { recursive: true });
+  const installed = stub(JSON.stringify({ machines: [{ name: "home" }] }));
+  symlinkSync(installed.program, path.join(bin, "herdr-core"));
+  // A PATH of that directory would name this one first, up to the colon.
+  const decoy = stub(JSON.stringify({ machines: [{ name: "decoy" }] }));
+  mkdirSync(path.join(parent, "a"));
+  symlinkSync(decoy.program, path.join(parent, "a", "herdr-core"));
+  const herdr = findHerdr({ HOME: path.join(parent, "a:b c"), PATH: "" });
+  assert.deepEqual(await herdr?.machines(), ["home"]);
+  const words = spawnSync(
+    "/bin/sh",
+    ["-c", String.raw`set -- ${herdr?.command ?? ""}; printf '%s\n' "$@"`],
+    { encoding: "utf8" },
+  );
+  assert.equal(words.stdout, `${path.join(bin, "herdr-core")}\n`);
+});
+
+test.each(["missing", "not executable", "a directory"])(
+  "findHerdr takes no herdr-core in ~/.local/bin that is %s",
+  (kind) => {
+    const home = mkdtempSync(path.join(os.tmpdir(), "cog-herdr-home-"));
+    onTestFinished(() => {
+      rmSync(home, { recursive: true, force: true });
+    });
+    const file = path.join(home, ".local", "bin", "herdr-core");
+    mkdirSync(kind === "a directory" ? file : path.dirname(file), {
+      recursive: true,
+    });
+    if (kind === "not executable") {
+      writeFileSync(file, "#!/bin/sh\n", { mode: 0o644 });
+    }
+    assert.equal(findHerdr({ HOME: home, PATH: "" }), null);
+  },
+);
 
 test("herdrAccepts takes the names that Herdr takes", () => {
   for (const name of [

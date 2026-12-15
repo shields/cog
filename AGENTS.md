@@ -237,10 +237,15 @@
   its `dockerfile` and `build_context` in a staged copy to the context that
   `context.sh` assembles, and `jq` reads it, so it takes no comments.
 - `cog/herdr.ts` is the Mac's Herdr, through the `herdr-core` that
-  `findHerdr` finds on `PATH` (`Context.herdr`, null without it, so the tests
-  replace it). Before it clones, `cog new` refuses a name whose `lima-NAME`
-  Herdr would refuse (`herdrAccepts`: 1 to 32 of `a-z`, `0-9`, `.`, `_` and
-  `-`, which `validName` allows more than) or that is among
+  `findHerdr` finds on `PATH` or else in `$HOME/.local/bin`, where Herdr
+  installs it (`Context.herdr`, null without it, so the tests
+  replace it). It looks for the second by the file's own path, since a `PATH`
+  of that directory would be split at a colon in `HOME`. `Herdr.command` is
+  what a message tells the user to run: `herdr-core` when `PATH` has it, and
+  otherwise that path as one sh word, since a shell with the same `PATH` would
+  not find the bare name. Before it clones, `cog new` refuses a name whose
+  `lima-NAME` Herdr would refuse (`herdrAccepts`: 1 to 32 of `a-z`, `0-9`,
+  `.`, `_` and `-`, which `validName` allows more than) or that is among
   `herdr-core machine ls --json`, and the latter only once it has refused a
   name with a pending Tailscale cleanup, since the `cog rm` that finishes the
   cleanup removes the machine too. After the Tailscale enrollment it runs
@@ -995,7 +1000,8 @@ URL, the CA copy's place or the marker needs the same change there.
   fake tokens, which `cog new` must neither read nor send.
   The suite drops each `PATH` directory that holds a `herdr-core`, so that no
   case reaches the Mac's Herdr, and only its Herdr cases put the
-  `$TMPBASE/herdr` stub first.
+  `$TMPBASE/herdr` stub first. The `~/.local/bin` that cog looks in next is
+  under each case's own `HOME`, where two cases link the stub.
   `tests/test_setup_secrets.zsh` runs in temporary guest homes, and checks that
   a `CODEX_AUTH` value that is not a JSON object is refused without being
   echoed.

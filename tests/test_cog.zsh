@@ -28,7 +28,8 @@ done
 unset -m 'COG_*' || true
 
 # cog new and rm use the Herdr they find on PATH, which no case may reach;
-# the cases for Herdr put the stub's directory first.
+# the cases for Herdr put the stub's directory first. The other place cog looks,
+# ~/.local/bin, is under each case's own HOME.
 kept_path=()
 for dir in $path; do
     [[ -x $dir/herdr-core ]] || kept_path+=("$dir")
@@ -285,7 +286,7 @@ STUB
 # herdr-core keeps the names of its machines in $LIMA_STUB_STATE/herdr-machines,
 # logs its arguments to herdr.log, and fails an add when $HERDR_STUB_FAIL is
 # set, as Herdr does when ssh cannot reach the VM. Only the cases for Herdr put
-# its directory on PATH.
+# its directory on PATH or link it in their HOME's .local/bin.
 HERDR_STUBS="$TMPBASE/herdr"
 mkdir -p "$HERDR_STUBS"
 cat > "$HERDR_STUBS/herdr-core" <<'STUB'
@@ -2087,6 +2088,25 @@ assert_eq "rm with Herdr succeeds" 0 "$RC"
 assert_eq "rm removes only the VM's machine from Herdr" vps "$(<"$STATE/herdr-machines")"
 assert_eq "rm looks for the machine and removes it" $'machine ls --json\nmachine rm lima-t1' "$(<"$STATE/herdr.log")"
 assert_contains "rm shows what Herdr says" "forgot lima-t1" "$OUT"
+
+new_gateway_case test-base
+print -r -- vps > "$STATE/herdr-machines"
+mkdir -p "$HOME_DIR/.local/bin"
+ln -s "$HERDR_STUBS/herdr-core" "$HOME_DIR/.local/bin/herdr-core"
+run_cog new t1 --no-repo --no-claude --no-codex
+assert_eq "new with Herdr only in ~/.local/bin succeeds" 0 "$RC"
+assert_eq "new adds the VM to the Herdr in ~/.local/bin" $'vps\nlima-t1' "$(<"$STATE/herdr-machines")"
+run_cog rm t1
+assert_eq "rm with Herdr only in ~/.local/bin succeeds" 0 "$RC"
+assert_eq "rm removes the VM's machine from the Herdr in ~/.local/bin" vps "$(<"$STATE/herdr-machines")"
+
+new_gateway_case test-base
+print -r -- lima-t1 > "$STATE/herdr-machines"
+mkdir -p "$HOME_DIR/.local/bin"
+ln -s "$HERDR_STUBS/herdr-core" "$HOME_DIR/.local/bin/herdr-core"
+run_cog new t1 --no-repo --no-claude --no-codex
+assert_eq "new refuses a name that the Herdr in ~/.local/bin has" 1 "$RC"
+assert_contains "new names a herdr-core that PATH lacks by its path" "run: $HOME_DIR/.local/bin/herdr-core machine rm lima-t1" "$OUT"
 
 new_gateway_case test-base
 print -r -- lima-t1 > "$STATE/herdr-machines"

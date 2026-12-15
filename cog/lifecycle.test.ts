@@ -264,6 +264,7 @@ function fixture() {
     herdr: () =>
       failures.herdr
         ? {
+            command: "herdr-core",
             machines: async () => {
               mark("herdr machines");
               await Promise.resolve();
@@ -1895,6 +1896,52 @@ test("rm that cannot reach Herdr after it deletes the VM names the command that 
     ["disable", "lima:vm"],
     ["remove", "vm"],
   ]);
+});
+
+test("a herdr-core that PATH lacks is named by its path in each command to run", async () => {
+  const command = "'/Users/a b/.local/bin/herdr-core'";
+  const elsewhere = (context: ReturnType<typeof fixture>["context"]) => {
+    const herdr = context.herdr();
+    assert.ok(herdr);
+    return { ...context, herdr: () => ({ ...herdr, command }) };
+  };
+  const taken = fixture();
+  taken.failures.herdr = true;
+  taken.herdrMachines.push("lima-vm");
+  await assert.rejects(newVM(noSecrets, elsewhere(taken.context)), {
+    message: `Herdr already has a machine named lima-vm; if it is not in use, run: ${command} machine rm lima-vm`,
+  });
+  const removed = fixture();
+  removed.failures.herdr = true;
+  removed.failures.herdrListFails = true;
+  await assert.rejects(remove(["vm"], elsewhere(removed.context)), {
+    message: `vm is deleted, but Herdr may still have its machine lima-vm (herdr-core machine ls failed with status 1); run: ${command} machine rm lima-vm`,
+  });
+  const rolledBack = fixture();
+  rolledBack.failures.herdr = true;
+  rolledBack.failures.herdrAdd = "adds and fails";
+  const context = elsewhere(rolledBack.context);
+  const herdr = context.herdr();
+  const out = captureOutput();
+  await assert.rejects(
+    newVM(noSecrets, {
+      ...context,
+      herdr: () => ({
+        ...herdr,
+        add: async (name: string, via: string) => {
+          rolledBack.failures.herdrListFails = true;
+          await herdr.add(name, via);
+        },
+      }),
+    }),
+    { message: "herdr-core machine add failed with status 1" },
+  );
+  assert.ok(
+    out.err.includes(
+      `cog: could not remove lima-vm from Herdr; run: ${command} machine rm lima-vm\n`,
+    ),
+    out.err.join(""),
+  );
 });
 
 test("rm removes the Herdr machine of a VM whose registration is already disabled", async () => {

@@ -180,8 +180,9 @@ archive configured it saves the VM's sessions first (see "Session archive").
 `cog list`, also spelled `cog ls`, is `limactl list`. `ssh lima-NAME` also
 works, through `~/.lima/*/ssh.config`.
 
-When Herdr is installed (`herdr-core` is on `PATH`), `cog new` adds the VM to
-the Mac's Herdr as the machine `lima-NAME`, and `cog rm` removes it. Herdr
+When Herdr is installed (`herdr-core` is on `PATH` or in `~/.local/bin`, where
+Herdr puts it), `cog new` adds the VM to the Mac's Herdr as the machine
+`lima-NAME`, and `cog rm` removes it. Herdr
 reaches the VM with `/usr/bin/ssh -F` and the `ssh.config` that Lima writes for
 it, so it needs no `Include` in `~/.ssh/config`, and `--install` lets it copy
 the Mac's `herdr-core` into a VM whose own, from `lima/dev.yaml`, is too old for
@@ -193,7 +194,8 @@ letters, digits, `.`, `_` and `-`), and a name that Herdr already has: no VM has
 that name, so the machine is left from one that is gone, and
 `herdr-core machine rm lima-NAME` removes it. `cog rm` removes `lima-NAME` once
 the VM is deleted, whoever added it; when Herdr cannot do that, the VM stays
-deleted and the error names that command.
+deleted and the error names that command. Where `PATH` lacks `herdr-core`, cog's
+messages name it by its path in `~/.local/bin`.
 
 `cog base` takes the dotfiles checkout from `--dotfiles DIR`, or else
 `~/src/github.com/shields/dotfiles`; it never infers it from the current

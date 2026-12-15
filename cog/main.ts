@@ -103,9 +103,9 @@ holds only a placeholder login. new fails when no account is in use.
 --no-codex does not wire Codex to the gateway (no check, no mapping, no
 placeholder), for a VM that will use codex login --device-auth.
 
-When Herdr is installed (herdr-core is on PATH), new adds the VM to its
-machines as lima-NAME, reached with ssh through Lima's configuration for the VM,
-and rm removes it.
+When Herdr is installed (herdr-core is on PATH or in ~/.local/bin), new adds the
+VM to its machines as lima-NAME, reached with ssh through Lima's configuration
+for the VM, and rm removes it.
 
 When ${fireworksKeyFile} exists, new asks the gateway whether it is usable,
 wires api.fireworks.ai to the gateway and gives the VM only the placeholder

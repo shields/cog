@@ -30,12 +30,7 @@ import {
 import type { Instance } from "../../gateway/state.ts";
 import { dotfilesRepo, guestLib, guestRepo } from "../config.ts";
 import { CogError, CommandFailed, Interrupted } from "../errors.ts";
-import {
-  herdrAccepts,
-  herdrCommand,
-  herdrMachine,
-  herdrVia,
-} from "../herdr.ts";
+import { herdrAccepts, herdrMachine, herdrVia } from "../herdr.ts";
 import {
   gatewayName,
   shellWord,
@@ -429,7 +424,7 @@ export async function newVM(
   // first, since the cog rm that finishes it removes the machine too.
   if (herdr !== null && (await herdr.machines()).includes(machine)) {
     throw new CogError(
-      `Herdr already has a machine named ${machine}; if it is not in use, run: ${herdrCommand} machine rm ${machine}`,
+      `Herdr already has a machine named ${machine}; if it is not in use, run: ${herdr.command} machine rm ${machine}`,
     );
   }
   const credential = tailscaleCredential(context.config.tailscaleFile);
@@ -716,7 +711,7 @@ export async function newVM(
           await herdr.remove(machine);
         } catch {
           cleanupNote(
-            `cog: could not remove ${machine} from Herdr; run: ${herdrCommand} machine rm ${machine}`,
+            `cog: could not remove ${machine} from Herdr; run: ${herdr.command} machine rm ${machine}`,
           );
         }
       }

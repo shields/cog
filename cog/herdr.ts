@@ -22,6 +22,9 @@ import { capture, run } from "./proc.ts";
 // Herdr installs (also as hc). add and remove leave its output on the terminal,
 // where it says what it did or why it failed.
 export interface Herdr {
+  // What a shell runs herdr-core by, for a message that says what to run:
+  // herdrCommand when PATH has it, or else its path as one sh word.
+  readonly command: string;
   machines(): Promise<string[]>;
   add(name: string, via: string): Promise<void>;
   // Resolves to false when Herdr has no machine of that name.
@@ -76,7 +79,10 @@ function machineNames(text: string): string[] {
   });
 }
 
-export function createHerdr(program: string): Herdr {
+export function createHerdr(
+  program: string,
+  command: string = herdrCommand,
+): Herdr {
   const label = (subcommand: string): { label: string } => ({
     label: `${herdrCommand} machine ${subcommand}`,
   });
@@ -85,6 +91,7 @@ export function createHerdr(program: string): Herdr {
       await capture([program, "machine", "ls", "--json"], label("ls")),
     );
   return {
+    command,
     machines,
     // --install puts this Mac's herdr-core in the guest when the base's is too
     // old for it, where it would otherwise ask.
@@ -103,7 +110,23 @@ export function createHerdr(program: string): Herdr {
   };
 }
 
+// Herdr installs herdr-core in ~/.local/bin, which PATH may lack, and cog rm
+// that finds no Herdr leaves the VM's machine behind without a word. That file
+// is looked up by its own path, since a PATH of its directory would be read as
+// two directories when HOME holds a colon.
 export function findHerdr(env: Env): Herdr | null {
-  const found = Bun.which(herdrCommand, { PATH: env.PATH ?? "" });
-  return found === null ? null : createHerdr(path.resolve(found));
+  const onPath = Bun.which(herdrCommand, { PATH: env.PATH ?? "" });
+  if (onPath !== null) {
+    return createHerdr(path.resolve(onPath));
+  }
+  const home = env.HOME ?? "";
+  const installed =
+    home === ""
+      ? null
+      : Bun.which(path.resolve(home, ".local", "bin", herdrCommand), {
+          PATH: "",
+        });
+  return installed === null
+    ? null
+    : createHerdr(installed, shellWord(installed));
 }
