@@ -1108,6 +1108,7 @@ function removal(
       state: { retiredSocket: () => socket },
       disable: () => Promise.resolve(null),
     }),
+    herdr: () => null,
   };
   return {
     calls,

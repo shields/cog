@@ -26,6 +26,7 @@ import { proxyCommand } from "./commands/proxy.ts";
 import { sessionHooks, sessionsCommand } from "./commands/sessions.ts";
 import { dotfilesRepo, loadConfig, type Config, type Env } from "./config.ts";
 import { CogError, exitStatus } from "./errors.ts";
+import { findHerdr, type Herdr } from "./herdr.ts";
 import { createLima, findLimactl, type Lima } from "./lima.ts";
 import { validName } from "./names.ts";
 import { note, say } from "./output.ts";
@@ -101,6 +102,10 @@ gateway, which uses an account that cog account add codex keeps, and the VM
 holds only a placeholder login. new fails when no account is in use.
 --no-codex does not wire Codex to the gateway (no check, no mapping, no
 placeholder), for a VM that will use codex login --device-auth.
+
+When Herdr is installed (herdr-core is on PATH), new adds the VM to its
+machines as lima-NAME, reached with ssh through Lima's configuration for the VM,
+and rm removes it.
 
 When ${fireworksKeyFile} exists, new asks the gateway whether it is usable,
 wires api.fireworks.ai to the gateway and gives the VM only the placeholder
@@ -190,6 +195,7 @@ async function dispatch(
 async function main(argv: string[], env: Env): Promise<number> {
   let control: Control | undefined;
   let lima: Lima | undefined;
+  let herdr: Herdr | null | undefined;
   try {
     const config = loadConfig(env);
     const [verb, ...args] = argv;
@@ -208,6 +214,12 @@ async function main(argv: string[], env: Env): Promise<number> {
         return lima;
       },
       prompt: promptClaudeToken,
+      herdr: () => {
+        if (herdr === undefined) {
+          herdr = findHerdr(env);
+        }
+        return herdr;
+      },
       gateway: () => {
         control ??= new Control(locations(env), controlOptions(env));
         return control;

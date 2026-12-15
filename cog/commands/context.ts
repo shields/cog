@@ -14,6 +14,7 @@
 
 import type { Control } from "../../gateway/control.ts";
 import type { Config, Env } from "../config.ts";
+import type { Herdr } from "../herdr.ts";
 import type { Lima } from "../lima.ts";
 import type { promptClaudeToken } from "../secrets.ts";
 
@@ -24,6 +25,8 @@ export interface Context {
   readonly env: Env;
   readonly lima: Lima;
   readonly gateway: () => Control;
+  // Null when Herdr is not installed.
+  readonly herdr: () => Herdr | null;
   readonly prompt: typeof promptClaudeToken;
 }
 

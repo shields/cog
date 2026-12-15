@@ -180,6 +180,21 @@ archive configured it saves the VM's sessions first (see "Session archive").
 `cog list`, also spelled `cog ls`, is `limactl list`. `ssh lima-NAME` also
 works, through `~/.lima/*/ssh.config`.
 
+When Herdr is installed (`herdr-core` is on `PATH`), `cog new` adds the VM to
+the Mac's Herdr as the machine `lima-NAME`, and `cog rm` removes it. Herdr
+reaches the VM with `/usr/bin/ssh -F` and the `ssh.config` that Lima writes for
+it, so it needs no `Include` in `~/.ssh/config`, and `--install` lets it copy
+the Mac's `herdr-core` into a VM whose own, from `lima/dev.yaml`, is too old for
+it. `cog new` adds the machine once the VM is set up, just before the shell
+opens; a failure there rolls the VM back like any other setup failure, and
+removes the machine if Herdr added it. Before it clones, `cog new` refuses a VM
+name that Herdr cannot use in a machine name (it takes at most 27 lowercase
+letters, digits, `.`, `_` and `-`), and a name that Herdr already has: no VM has
+that name, so the machine is left from one that is gone, and
+`herdr-core machine rm lima-NAME` removes it. `cog rm` removes `lima-NAME` once
+the VM is deleted, whoever added it; when Herdr cannot do that, the VM stays
+deleted and the error names that command.
+
 `cog base` takes the dotfiles checkout from `--dotfiles DIR`, or else
 `~/src/github.com/shields/dotfiles`; it never infers it from the current
 directory. Options must come before the first module. The directory must be the
@@ -1272,6 +1287,9 @@ public repository. Then check:
   `cog rm t1` saves the VM first and refuses to delete it while it is stopped.
   With `jq` moved aside in the guest, `cog sessions pull` fails and prints one
   `limactl shell:` line that names it, and nothing else of the guest's.
+- With Herdr installed, `cog new t1` prints `added lima-t1`, Herdr lists
+  `lima-t1` under Settings → Machines and opens a space on it, and `cog rm t1`
+  prints `forgot lima-t1` and Herdr no longer lists it.
 - In a Cloudflare VM reached with `wrangler containers ssh`, `ls /dev/pts`
   shows the session's terminal and `/usr/local/lib/cog/cloudflare/in-use.sh`
   exits 0 right after typing. With `bunx wrangler tail cog-agent` running, a VM

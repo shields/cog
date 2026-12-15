@@ -27,6 +27,15 @@ done
 # unset -m returns 1 when nothing matches.
 unset -m 'COG_*' || true
 
+# cog new and rm use the Herdr they find on PATH, which no case may reach;
+# the cases for Herdr put the stub's directory first.
+kept_path=()
+for dir in $path; do
+    [[ -x $dir/herdr-core ]] || kept_path+=("$dir")
+done
+path=("${kept_path[@]}")
+unset kept_path dir
+
 HERE="${0:A:h}"
 PYTHON="$(uv run --project "$HERE/.." python -c 'import sys; print(sys.executable)')"
 export PATH="${PYTHON:h}:$PATH"
@@ -185,6 +194,7 @@ list)
         '{{.Protected}}') [[ -e "$state/protected-$3" ]] && echo true || echo false ;;
         '{{.Status}}') [[ -e "$state/stopped-$3" ]] && echo Stopped || echo Running ;;
         '{{len .Config.Mounts}}') cat "$state/mounts" 2>/dev/null || echo 0 ;;
+        '{{.SSHConfigFile}}') printf "%s/Lima's home/%s/ssh.config\n" "$state" "$3" ;;
         *PortForwards*) cat "$state/forwards" 2>/dev/null || true ;;
         esac
         ;;
@@ -271,6 +281,51 @@ shell)
 esac
 exit 0
 STUB
+
+# herdr-core keeps the names of its machines in $LIMA_STUB_STATE/herdr-machines,
+# logs its arguments to herdr.log, and fails an add when $HERDR_STUB_FAIL is
+# set, as Herdr does when ssh cannot reach the VM. Only the cases for Herdr put
+# its directory on PATH.
+HERDR_STUBS="$TMPBASE/herdr"
+mkdir -p "$HERDR_STUBS"
+cat > "$HERDR_STUBS/herdr-core" <<'STUB'
+#!/bin/bash
+state=$LIMA_STUB_STATE
+source "$TEST_STUBS/record"
+record herdr-core "$@"
+printf '%s\n' "$*" >> "$state/herdr.log"
+machines=$state/herdr-machines
+touch "$machines"
+case "$1 $2" in
+'machine ls') jq -cnR '{machines: [inputs | {name: .}]}' < "$machines" ;;
+'machine add')
+    while [[ $# -gt 0 ]]; do
+        [[ $1 != --name ]] || name=$2
+        shift
+    done
+    if [[ -n ${HERDR_STUB_FAIL:-} ]]; then
+        echo "error: cannot reach $name"
+        exit 1
+    fi
+    echo "$name" >> "$machines"
+    echo "added $name"
+    ;;
+'machine rm')
+    if ! grep -qx -- "$3" "$machines"; then
+        echo "error: unknown machine \"$3\""
+        exit 4
+    fi
+    grep -vx -- "$3" "$machines" > "$machines.new" || true
+    mv "$machines.new" "$machines"
+    echo "forgot $3"
+    ;;
+*)
+    echo "herdr-core stub: unexpected call: $*" >&2
+    exit 2
+    ;;
+esac
+STUB
+chmod +x "$HERDR_STUBS/herdr-core"
 
 # gh answers the one read-only call cog makes, with the id in
 # $LIMA_STUB_STATE/gh-id, and fails if $LIMA_STUB_STATE/gh-fail exists.
@@ -2000,6 +2055,59 @@ assert_eq "a failed Codex probe disables gateway access" '{"disabled":true,"gran
 assert_contains "a failed Codex probe deletes the clone" "delete --tty=false --force t1" "$(<"$STATE/limactl.log")"
 assert_eq "a failed Codex probe installs no secret" 0 "$(count_in_log setup-secrets)"
 assert_no_secret_leak "a failed Codex probe"
+
+# --- 14. Herdr ---
+new_gateway_case test-base
+stdin_marker
+run_cog new t1 --no-repo --no-claude --no-codex
+assert_eq "new without Herdr succeeds" 0 "$RC"
+assert_eq "new without Herdr on PATH calls no Herdr" 0 "$([[ -e $STATE/herdr.log ]] && echo 1 || echo 0)"
+assert_eq "new without Herdr asks Lima for no ssh configuration" 0 "$(count_in_log SSHConfigFile)"
+run_cog rm t1
+assert_eq "rm without Herdr succeeds" 0 "$RC"
+assert_eq "rm without Herdr on PATH calls no Herdr" 0 "$([[ -e $STATE/herdr.log ]] && echo 1 || echo 0)"
+
+new_gateway_case test-base
+stdin_marker
+print -r -- vps > "$STATE/herdr-machines"
+EXTRA_ENV+=(PATH="$HERDR_STUBS:$STUBS:$PATH")
+run_cog new t1 --no-repo --no-claude --no-codex
+assert_eq "new with Herdr succeeds" 0 "$RC"
+assert_eq "new adds the VM to Herdr through Lima's own ssh configuration" \
+    "machine ls --json
+machine add --via /usr/bin/ssh -F '$STATE/Lima'\\''s home/t1/ssh.config' lima-t1 --name lima-t1 --install" \
+    "$(<"$STATE/herdr.log")"
+assert_eq "Herdr keeps its other machines and gains the VM" $'vps\nlima-t1' "$(<"$STATE/herdr-machines")"
+assert_contains "new shows what Herdr says" "added lima-t1" "$OUT"
+assert_only_the_shell_reads_stdin "new with Herdr"
+assert_no_secret_leak "new with Herdr"
+: > "$STATE/herdr.log"
+run_cog rm t1
+assert_eq "rm with Herdr succeeds" 0 "$RC"
+assert_eq "rm removes only the VM's machine from Herdr" vps "$(<"$STATE/herdr-machines")"
+assert_eq "rm looks for the machine and removes it" $'machine ls --json\nmachine rm lima-t1' "$(<"$STATE/herdr.log")"
+assert_contains "rm shows what Herdr says" "forgot lima-t1" "$OUT"
+
+new_gateway_case test-base
+print -r -- lima-t1 > "$STATE/herdr-machines"
+EXTRA_ENV+=(PATH="$HERDR_STUBS:$STUBS:$PATH")
+run_cog new t1 --no-repo --no-claude --no-codex
+assert_eq "new refuses a name that Herdr already has" 1 "$RC"
+assert_contains "new says how to remove Herdr's machine" "run: herdr-core machine rm lima-t1" "$OUT"
+assert_eq "new with a name that Herdr has makes no VM" 0 "$(count_in_log clone)"
+assert_eq "new with a name that Herdr has registers no VM" 0 "$(gateway_dump | jq '.instances | length')"
+assert_eq "new with a name that Herdr has leaves the machine" lima-t1 "$(<"$STATE/herdr-machines")"
+
+new_gateway_case test-base
+EXTRA_ENV+=(PATH="$HERDR_STUBS:$STUBS:$PATH" HERDR_STUB_FAIL=1)
+run_cog new t1 --no-repo --no-claude --no-codex
+assert_eq "a failed Herdr add fails new" 1 "$RC"
+assert_contains "a failed Herdr add shows Herdr's reason" "error: cannot reach lima-t1" "$OUT"
+assert_contains "a failed Herdr add names the call" "herdr-core machine add failed with status 1" "$OUT"
+assert_eq "a failed Herdr add disables gateway access" true "$(instance_query t1 .disabled)"
+assert_contains "a failed Herdr add deletes the clone" "delete --tty=false --force t1" "$(<"$STATE/limactl.log")"
+assert_eq "a failed Herdr add leaves Herdr without the machine" "" "$(<"$STATE/herdr-machines")"
+assert_eq "a failed Herdr add does not say the VM is ready" 0 "$(grep -c 'is ready' <<<"$OUT" || true)"
 
 assert_eq "no case called security" 0 "$(cat "$TMPBASE"/s[0-9]*/security.log(N) </dev/null | wc -l | tr -d ' ')"
 

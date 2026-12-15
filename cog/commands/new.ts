@@ -30,7 +30,19 @@ import {
 import type { Instance } from "../../gateway/state.ts";
 import { dotfilesRepo, guestLib, guestRepo } from "../config.ts";
 import { CogError, CommandFailed, Interrupted } from "../errors.ts";
-import { gatewayName, sizeArgs, validName, validRepository } from "../names.ts";
+import {
+  herdrAccepts,
+  herdrCommand,
+  herdrMachine,
+  herdrVia,
+} from "../herdr.ts";
+import {
+  gatewayName,
+  shellWord,
+  sizeArgs,
+  validName,
+  validRepository,
+} from "../names.ts";
 import { note, say } from "../output.ts";
 import {
   deleteTailscale,
@@ -39,7 +51,7 @@ import {
 } from "../tailscale.ts";
 import { signals } from "../proc.ts";
 import { toBytes } from "../secrets.ts";
-import type { LifecycleContext } from "./context.ts";
+import type { Context, LifecycleContext } from "./context.ts";
 import { inferRepository } from "./lifecycle.ts";
 
 type NewContext = LifecycleContext<
@@ -52,7 +64,8 @@ type NewContext = LifecycleContext<
   | "hasGatewaySocket"
   | "remove"
   | "shell"
-  | "shellOutput",
+  | "shellOutput"
+  | "sshConfigFile",
   | "certificates"
   | "close"
   | "codex"
@@ -66,7 +79,8 @@ type NewContext = LifecycleContext<
   | "state"
   | "sync"
   | "register"
->;
+> &
+  Pick<Context, "herdr">;
 
 function defaultName(now: Date): string {
   const pair = (value: number): string => String(value).padStart(2, "0");
@@ -306,14 +320,6 @@ export function partialCloneNote(
   }
 }
 
-// A path that a user pastes into a shell must stay one word whatever HOME or
-// LIMA_HOME holds.
-function shellWord(text: string): string {
-  return /^[\w@%+=:,./-]+$/u.test(text)
-    ? text
-    : `'${text.replaceAll("'", "'\\''")}'`;
-}
-
 const probe = (seconds: string, url: string): string[] => [
   "curl",
   "--fail",
@@ -411,6 +417,21 @@ export async function newVM(
       `Tailscale cleanup is pending; run cog rm ${name} first`,
     );
   }
+  const herdr = context.herdr();
+  const machine = herdrMachine(name);
+  if (herdr !== null && !herdrAccepts(machine)) {
+    throw new CogError(
+      `Herdr cannot name a machine ${machine}; choose a VM name of at most 27 lowercase letters, digits, ".", "_" and "-"`,
+    );
+  }
+  // No VM has the name, so a machine of Herdr's that does is left from one
+  // that is gone, or is not cog's. A pending Tailscale cleanup is refused
+  // first, since the cog rm that finishes it removes the machine too.
+  if (herdr !== null && (await herdr.machines()).includes(machine)) {
+    throw new CogError(
+      `Herdr already has a machine named ${machine}; if it is not in use, run: ${herdrCommand} machine rm ${machine}`,
+    );
+  }
   const credential = tailscaleCredential(context.config.tailscaleFile);
   const fireworks = await fireworksWired(gateway, fireworksKeyFile);
   let syncing: Promise<void> | undefined;
@@ -429,6 +450,7 @@ export async function newVM(
   let ownsClone = false;
   let registeredId: string | undefined;
   let enrollment: Instance | undefined;
+  let herdrAdding = false;
   let guestDir: string | undefined;
   signals.install();
   try {
@@ -616,6 +638,11 @@ export async function newVM(
       );
       say(`cog: SSH / Herdr: ${address}`);
     }
+    if (herdr !== null) {
+      const via = herdrVia(await lima.sshConfigFile(name), name);
+      herdrAdding = true;
+      await herdr.add(machine, via);
+    }
     say(`cog: ${name} is ready.`);
     if (repository === null || guestDir === undefined) {
       say(`cog: ${name} can read public GitHub repositories anonymously.`);
@@ -683,6 +710,15 @@ export async function newVM(
         cleanupNote(
           `cog: could not delete ${name}; run: limactl delete --force ${name}`,
         );
+      }
+      if (herdr !== null && herdrAdding) {
+        try {
+          await herdr.remove(machine);
+        } catch {
+          cleanupNote(
+            `cog: could not remove ${machine} from Herdr; run: ${herdrCommand} machine rm ${machine}`,
+          );
+        }
       }
       if (registeredId !== undefined) {
         try {

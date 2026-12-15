@@ -236,6 +236,27 @@
 - The committed `cloudflare/wrangler.jsonc` is a template: `deploy.sh` rewrites
   its `dockerfile` and `build_context` in a staged copy to the context that
   `context.sh` assembles, and `jq` reads it, so it takes no comments.
+- `cog/herdr.ts` is the Mac's Herdr, through the `herdr-core` that
+  `findHerdr` finds on `PATH` (`Context.herdr`, null without it, so the tests
+  replace it). Before it clones, `cog new` refuses a name whose `lima-NAME`
+  Herdr would refuse (`herdrAccepts`: 1 to 32 of `a-z`, `0-9`, `.`, `_` and
+  `-`, which `validName` allows more than) or that is among
+  `herdr-core machine ls --json`, and the latter only once it has refused a
+  name with a pending Tailscale cleanup, since the `cog rm` that finishes the
+  cleanup removes the machine too. After the Tailscale enrollment it runs
+  `machine add` with `--via '/usr/bin/ssh -F SSHCONFIG lima-NAME'`,
+  `--name lima-NAME` and `--install`, where SSHCONFIG is
+  `lima.sshConfigFile` (the `{{.SSHConfigFile}}` of `limactl list`) as one sh
+  word. Its rollback removes
+  the machine once it has started the add, since a signal can end cog after
+  Herdr added it. `cog rm` removes the machine after the VM, and in the
+  Tailscale path after the device, since nothing but a pending device lets
+  `cog rm` run again for a deleted VM; a failure there says to run
+  `herdr-core machine rm lima-NAME`. In that path a VM that still has the name
+  (`lima.exists`) is not the registered one, which `cog rm` does not delete,
+  and the machine stays, since it reaches that VM. `add` and `rm` leave Herdr's
+  output on the terminal, as a call to `limactl` does. `--temp` is not passed:
+  Herdr gives a temporary machine no spaces.
 - `cog base` reads the dotfiles checkout from `--dotfiles DIR` or
   `~/src/github.com/shields/dotfiles`, never from the current directory.
   `cloudflare/context.sh` checks the same checkout contract independently so
@@ -972,6 +993,9 @@ URL, the CA copy's place or the marker needs the same change there.
   `tests/gateway_state.ts codex-login` apart from the time, which must be the
   clock's. Each case's `HOME` also holds a `~/.codex/auth.json` with the same
   fake tokens, which `cog new` must neither read nor send.
+  The suite drops each `PATH` directory that holds a `herdr-core`, so that no
+  case reaches the Mac's Herdr, and only its Herdr cases put the
+  `$TMPBASE/herdr` stub first.
   `tests/test_setup_secrets.zsh` runs in temporary guest homes, and checks that
   a `CODEX_AUTH` value that is not a JSON object is refused without being
   echoed.
@@ -1063,8 +1087,9 @@ URL, the CA copy's place or the marker needs the same change there.
   request to `https://api.anthropic.com/__cog__/health` and one to another
   host through it.
 - No automated test covers a live launchd install, real GitHub authorization,
-  network isolation and the relay in a VM, live Tailscale enrollment or a
-  Herdr phone connection, agent behavior under the installed
+  network isolation and the relay in a VM, live Tailscale enrollment, a
+  Herdr phone connection or a real `herdr-core machine add`, agent behavior
+  under the installed
   managed settings, a Wrangler deploy (the R2 bucket creation in `deploy.sh`
   included) or a build of the agent image. Nor does one run
   `guest/list-sessions.sh`: the session fixtures fake its output, so a change to

@@ -58,6 +58,9 @@ export interface Lima {
   setShell(name: string, shell: string): Promise<void>;
   protect(name: string): Promise<void>;
   guestHome(name: string): Promise<string>;
+  // The ssh configuration that Lima writes for the VM, with the host
+  // lima-NAME.
+  sshConfigFile(name: string): Promise<string>;
   shell(
     name: string,
     command: readonly string[],
@@ -225,6 +228,17 @@ export function createLima(limactl: string): Lima {
         throw new CogError(`cannot tell the home directory in ${name}`);
       }
       return home;
+    },
+    sshConfigFile: async (name) => {
+      const file = await output("list", [
+        "--format",
+        "{{.SSHConfigFile}}",
+        name,
+      ]);
+      if (!path.isAbsolute(file) || file.includes("\n")) {
+        throw new CogError(`limactl names no ssh configuration for ${name}`);
+      }
+      return file;
     },
     shell: async (name, command, options = {}) => {
       await call("shell", shellArgs(name, command, options), {

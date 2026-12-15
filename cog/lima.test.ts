@@ -136,12 +136,32 @@ test("the queries pass the formats and return the output without trailing newlin
   assert.equal(await lima.isProtected("b"), false);
   process.env.STUB_OUT = "0";
   assert.equal(await lima.mountCount("b"), "0");
+  process.env.STUB_OUT = "/l/t1/ssh.config";
+  assert.equal(await lima.sshConfigFile("t1"), "/l/t1/ssh.config");
   assert.deepEqual(calls(), [
     ["list", "--format", "{{.Protected}}", "b"],
     ["list", "--format", "{{.Protected}}", "b"],
     ["list", "--format", "{{len .Config.Mounts}}", "b"],
+    ["list", "--format", "{{.SSHConfigFile}}", "t1"],
   ]);
 });
+
+test.each(["", "ssh.config", "/l/t1/ssh.config\n/l/t2/ssh.config"])(
+  "sshConfigFile refuses %j",
+  async (answer) => {
+    const { limactl } = stub();
+    process.env.STUB_OUT = answer;
+    onTestFinished(() => {
+      delete process.env.STUB_OUT;
+    });
+    await assert.rejects(
+      createLima(limactl).sshConfigFile("t1"),
+      (error: unknown) =>
+        error instanceof CogError &&
+        error.message === "limactl names no ssh configuration for t1",
+    );
+  },
+);
 
 test("exists looks for the name among all instances", async () => {
   const { limactl, calls } = stub();

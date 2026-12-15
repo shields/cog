@@ -59,6 +59,14 @@ function lowercase(text: string): string {
   return text.replaceAll(/[A-Z]/g, (letter) => letter.toLowerCase());
 }
 
+// One word for sh, whatever the text holds, such as a path under HOME or
+// LIMA_HOME.
+export function shellWord(text: string): string {
+  return /^[\w@%+=:,./-]+$/u.test(text)
+    ? text
+    : `'${text.replaceAll("'", "'\\''")}'`;
+}
+
 // Plain string operations, because `new URL` would normalize the input.
 export function githubHost(webUrl: string): string {
   const scheme = webUrl.indexOf("://");

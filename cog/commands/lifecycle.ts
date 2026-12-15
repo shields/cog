@@ -21,10 +21,11 @@ import {
   validName,
   validRepository,
 } from "../names.ts";
+import { herdrCommand, herdrMachine } from "../herdr.ts";
 import { note, say } from "../output.ts";
 import { capture, run } from "../proc.ts";
 import { deleteTailscale } from "../tailscale.ts";
-import type { LifecycleContext } from "./context.ts";
+import type { Context, LifecycleContext } from "./context.ts";
 
 export async function inferRepository(webUrl: string): Promise<string | null> {
   const git = Bun.which("git");
@@ -85,9 +86,36 @@ export async function disable(
   await context.gateway().disable(gatewayName(validName(name)));
 }
 
+// Once the VM is deleted, cog rm cannot be run again for it, so a failure
+// names the command that finishes the job.
+async function forgetHerdrMachine(
+  context: Pick<Context, "herdr">,
+  name: string,
+): Promise<void> {
+  const herdr = context.herdr();
+  if (herdr === null) {
+    return;
+  }
+  const machine = herdrMachine(name);
+  try {
+    await herdr.remove(machine);
+  } catch (error) {
+    if (!(error instanceof CogError || error instanceof CommandFailed)) {
+      throw error;
+    }
+    throw new CogError(
+      `${name} is deleted, but Herdr may still have its machine ${machine} (${error.message}); run: ${herdrCommand} machine rm ${machine}`,
+    );
+  }
+}
+
 export async function remove(
   args: readonly string[],
-  context: LifecycleContext<"remove" | "hasGatewaySocket", "disable" | "state">,
+  context: LifecycleContext<
+    "remove" | "hasGatewaySocket" | "exists",
+    "disable" | "state"
+  > &
+    Pick<Context, "herdr">,
   sessions?: SessionHooks,
 ): Promise<void> {
   const usage = "usage: cog rm NAME [--discard-sessions]";
@@ -112,22 +140,32 @@ export async function remove(
   const retired = gateway.state.retiredSocket(gatewayName(name));
   if (retired !== null && (await lima.hasGatewaySocket(name, retired))) {
     await lima.remove(name);
+    await forgetHerdrMachine(context, name);
     say(`cog: ${name} is deleted; its GitHub grants were already disabled.`);
     return;
   }
   const record = await gateway.disable(gatewayName(name), { forRemoval: true });
   if (record) {
-    if (await lima.hasGatewaySocket(name, record.socket)) {
+    const registered = await lima.hasGatewaySocket(name, record.socket);
+    if (registered) {
       await lima.remove(name);
     }
+    // A VM that still has the name is not the registered one, and Herdr's
+    // machine of that name reaches it. Lima is asked while the device is
+    // still pending, so that cog rm can run again if it cannot answer.
+    const gone = registered || !(await lima.exists(name));
     await deleteTailscale(context.config.tailscaleFile, record);
     gateway.state.forgetTailscale(record.instanceId);
+    if (gone) {
+      await forgetHerdrMachine(context, name);
+    }
     say(
       `cog: removed the Tailscale device for ${name} and disabled its GitHub grants.`,
     );
     return;
   }
   await lima.remove(name);
+  await forgetHerdrMachine(context, name);
   say(`cog: ${name} is deleted and its GitHub grants are disabled.`);
 }
 

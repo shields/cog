@@ -39,6 +39,7 @@ import { newVM, partialCloneNote } from "./commands/new.ts";
 import { loadConfig } from "./config.ts";
 import { CommandFailed, Interrupted } from "./errors.ts";
 import { signals } from "./proc.ts";
+import { captureOutput } from "./sessions.fixture.ts";
 import {
   configureTailscale,
   enrollTailscale,
@@ -78,6 +79,16 @@ function fixture() {
     probeFails: "",
     guestCheck: "done" as string | Error,
     syncFails: false,
+    herdr: false,
+    herdrAdd: "adds" as "adds" | "adds and fails" | "fails",
+    herdrListFails: false,
+  };
+  const herdrMachines: string[] = [];
+  const herdrList = (): string[] => {
+    if (failures.herdrListFails) {
+      throw new CommandFailed("herdr-core machine ls", 1);
+    }
+    return [...herdrMachines];
   };
   const boundary = (stage: string): void => {
     if (failures.stopAt === stage) {
@@ -108,6 +119,10 @@ function fixture() {
       guestHome: (name) => {
         mark("guestHome", name);
         return Promise.resolve("/home/guest");
+      },
+      sshConfigFile: (name) => {
+        mark("sshConfigFile", name);
+        return Promise.resolve(`/Lima's home/${name}/ssh.config`);
       },
       remove: (name) => {
         signals.check();
@@ -246,8 +261,40 @@ function fixture() {
         mark("close");
       },
     }),
+    herdr: () =>
+      failures.herdr
+        ? {
+            machines: async () => {
+              mark("herdr machines");
+              await Promise.resolve();
+              return herdrList();
+            },
+            add: (name, via) => {
+              mark("herdr add", name, via);
+              boundary("herdr add");
+              if (failures.herdrAdd !== "fails") {
+                herdrMachines.push(name);
+              }
+              return failures.herdrAdd === "adds"
+                ? Promise.resolve()
+                : Promise.reject(
+                    new CommandFailed("herdr-core machine add", 1),
+                  );
+            },
+            remove: async (name) => {
+              mark("herdr remove", name);
+              await Promise.resolve();
+              const index = herdrList().indexOf(name);
+              if (index === -1) {
+                return false;
+              }
+              herdrMachines.splice(index, 1);
+              return true;
+            },
+          }
+        : null,
   };
-  return { calls, mark, context, id, socket, ca, failures };
+  return { calls, mark, context, id, socket, ca, failures, herdrMachines };
 }
 
 test("list only calls Lima and rm disables the gateway before deleting", async () => {
@@ -1450,7 +1497,7 @@ test.each([
 );
 
 async function tailnetVM() {
-  const { context, socket } = fixture();
+  const { context, socket, failures, herdrMachines } = fixture();
   const { config, lima } = context;
   const promptInput = path.join(config.home, "prompt");
   const clientSecret = "tskey-client-test";
@@ -1590,6 +1637,8 @@ async function tailnetVM() {
     },
     state,
     remote,
+    failures,
+    herdrMachines,
   };
 }
 
@@ -1682,4 +1731,245 @@ test("late enrollment failure cannot revoke or delete a replacement VM", async (
   await assert.rejects(newVM(noSecrets, context), /original VM disappeared/);
   assert.equal(remote.present, true);
   assert.equal(state.byName("lima:vm")?.socket, "/different/socket");
+});
+
+const herdrVia = "/usr/bin/ssh -F '/Lima'\\''s home/vm/ssh.config' lima-vm";
+
+test("new adds the VM to Herdr last, reached through Lima's ssh configuration", async () => {
+  const { calls, context, failures, herdrMachines } = fixture();
+  failures.herdr = true;
+  assert.equal(await newVM(["vm", "--no-repo", "--no-codex"], context), 17);
+  assert.deepEqual(herdrMachines, ["lima-vm"]);
+  const methods = calls.map(([method]) => method);
+  assert.equal(
+    methods.filter((method) => method === "herdr machines").length,
+    1,
+  );
+  assert.ok(methods.indexOf("herdr machines") < methods.indexOf("clone"));
+  const add = methods.indexOf("herdr add");
+  assert.deepEqual(calls[add], ["herdr add", "lima-vm", herdrVia]);
+  assert.deepEqual(calls[add - 1], ["sshConfigFile", "vm"]);
+  assert.ok(methods.indexOf("shellOutput") < add);
+  assert.deepEqual(methods.slice(add + 1), ["close", "enter"]);
+});
+
+test("new asks nothing of Herdr when it is not installed", async () => {
+  const { calls, context } = fixture();
+  await newVM(noSecrets, context);
+  assert.deepEqual(
+    calls.filter(
+      ([method]) =>
+        typeof method === "string" &&
+        (method.startsWith("herdr") || method === "sshConfigFile"),
+    ),
+    [],
+  );
+});
+
+test("new refuses a name that Herdr already has before any VM work", async () => {
+  const { calls, context, failures, herdrMachines } = fixture();
+  failures.herdr = true;
+  herdrMachines.push("lima-vm");
+  await assert.rejects(newVM(noSecrets, context), {
+    message:
+      "Herdr already has a machine named lima-vm; if it is not in use, run: herdr-core machine rm lima-vm",
+  });
+  assert.deepEqual(herdrMachines, ["lima-vm"]);
+  assert.equal(
+    calls.some(([method]) => method === "clone" || method === "register"),
+    false,
+  );
+});
+
+test("new stops before any VM work when Herdr cannot list its machines", async () => {
+  const { calls, context, failures } = fixture();
+  failures.herdr = true;
+  failures.herdrListFails = true;
+  await assert.rejects(newVM(noSecrets, context), {
+    message: "herdr-core machine ls failed with status 1",
+  });
+  assert.equal(
+    calls.some(([method]) => method === "clone"),
+    false,
+  );
+});
+
+test.each(["fails", "adds and fails"] as const)(
+  "a Herdr add that %s rolls the VM back and leaves Herdr without the machine",
+  async (outcome) => {
+    const { calls, context, failures, herdrMachines } = fixture();
+    failures.herdr = true;
+    failures.herdrAdd = outcome;
+    herdrMachines.push("lima-other");
+    await assert.rejects(newVM(noSecrets, context), {
+      message: "herdr-core machine add failed with status 1",
+    });
+    assert.deepEqual(herdrMachines, ["lima-other"]);
+    const methods = calls.map(([method]) => method);
+    assert.deepEqual(methods.slice(methods.indexOf("herdr add") + 1), [
+      "disable",
+      "remove",
+      "herdr remove",
+    ]);
+    assert.deepEqual(calls.at(-1), ["herdr remove", "lima-vm"]);
+  },
+);
+
+test("a signal while Herdr adds the machine removes it along with the VM", async () => {
+  const { calls, context, failures, herdrMachines } = fixture();
+  failures.herdr = true;
+  failures.stopAt = "herdr add";
+  await assert.rejects(newVM(noSecrets, context), { status: 143 });
+  assert.deepEqual(herdrMachines, []);
+  assert.deepEqual(calls.slice(-3), [
+    ["disable", "lima:vm"],
+    ["remove", "vm"],
+    ["herdr remove", "lima-vm"],
+  ]);
+});
+
+test("a rollback that cannot reach Herdr names the command that removes the machine", async () => {
+  const { context, failures, herdrMachines } = fixture();
+  failures.herdr = true;
+  failures.herdrAdd = "adds and fails";
+  const herdr = context.herdr();
+  assert.ok(herdr);
+  const unreachable = {
+    ...herdr,
+    add: async (name: string, via: string) => {
+      failures.herdrListFails = true;
+      await herdr.add(name, via);
+    },
+  };
+  const out = captureOutput();
+  await assert.rejects(
+    newVM(noSecrets, { ...context, herdr: () => unreachable }),
+    {
+      message: "herdr-core machine add failed with status 1",
+    },
+  );
+  assert.deepEqual(herdrMachines, ["lima-vm"]);
+  assert.ok(
+    out.err.includes(
+      "cog: could not remove lima-vm from Herdr; run: herdr-core machine rm lima-vm\n",
+    ),
+    out.err.join(""),
+  );
+});
+
+test("rm removes the VM's Herdr machine after it deletes the VM", async () => {
+  const { calls, context, failures, herdrMachines } = fixture();
+  failures.herdr = true;
+  herdrMachines.push("lima-vm", "lima-other");
+  await remove(["vm"], context);
+  assert.deepEqual(calls, [
+    ["disable", "lima:vm"],
+    ["remove", "vm"],
+    ["herdr remove", "lima-vm"],
+  ]);
+  assert.deepEqual(herdrMachines, ["lima-other"]);
+  await remove(["vm"], context);
+  assert.deepEqual(herdrMachines, ["lima-other"]);
+});
+
+test("rm leaves Herdr alone when it deletes nothing", async () => {
+  const { calls, context, failures, herdrMachines } = fixture();
+  failures.herdr = true;
+  failures.disableFails = true;
+  herdrMachines.push("lima-vm");
+  await assert.rejects(remove(["vm"], context), /cannot sync/);
+  assert.deepEqual(calls, [["disable", "lima:vm"]]);
+  assert.deepEqual(herdrMachines, ["lima-vm"]);
+});
+
+test("rm that cannot reach Herdr after it deletes the VM names the command that finishes", async () => {
+  const { calls, context, failures, herdrMachines } = fixture();
+  failures.herdr = true;
+  failures.herdrListFails = true;
+  herdrMachines.push("lima-vm");
+  await assert.rejects(remove(["vm"], context), {
+    message:
+      "vm is deleted, but Herdr may still have its machine lima-vm (herdr-core machine ls failed with status 1); run: herdr-core machine rm lima-vm",
+  });
+  assert.deepEqual(calls.slice(0, 2), [
+    ["disable", "lima:vm"],
+    ["remove", "vm"],
+  ]);
+});
+
+test("rm removes the Herdr machine of a VM whose registration is already disabled", async () => {
+  const { context, failures, herdrMachines } = fixture();
+  failures.herdr = true;
+  herdrMachines.push("lima-vm");
+  const gateway = context.gateway();
+  const socket = "/old/lima/vm/sock/github-ab-12.sock";
+  gateway.state.register("lima:vm", socket, "test");
+  gateway.state.disable("lima:vm", "test");
+  await remove(["vm"], {
+    ...context,
+    lima: {
+      ...context.lima,
+      hasGatewaySocket: (name: string, saved: string) =>
+        Promise.resolve(name === "vm" && saved === socket),
+    },
+  });
+  assert.deepEqual(herdrMachines, []);
+});
+
+test("rm removes the Herdr machine only once the Tailscale device is gone, and new asks for that rm meanwhile", async () => {
+  const { context, remote, failures, herdrMachines } = await tailnetVM();
+  failures.herdr = true;
+  await newVM(noSecrets, context);
+  assert.deepEqual(herdrMachines, ["lima-vm"]);
+  remote.unavailable = true;
+  await assert.rejects(remove(["vm"], context), /HTTP 503/);
+  assert.deepEqual(herdrMachines, ["lima-vm"]);
+  await assert.rejects(newVM(noSecrets, context), {
+    message: "Tailscale cleanup is pending; run cog rm vm first",
+  });
+  remote.unavailable = false;
+  await remove(["vm"], context);
+  assert.deepEqual(herdrMachines, []);
+});
+
+test("rm leaves the Herdr machine when another VM has the name of the one whose Tailscale device it removes", async () => {
+  const { context, state, remote, failures, herdrMachines } = await tailnetVM();
+  failures.herdr = true;
+  await newVM(noSecrets, context);
+  assert.deepEqual(herdrMachines, ["lima-vm"]);
+  context.lima.hasGatewaySocket = () => Promise.resolve(false);
+  context.lima.exists = (name) => Promise.resolve(name === "vm");
+  await remove(["vm"], context);
+  assert.equal(remote.present, true);
+  assert.deepEqual(remote.deleted, ["node-test"]);
+  assert.equal(state.tailscaleNode("lima:vm"), null);
+  assert.deepEqual(herdrMachines, ["lima-vm"]);
+});
+
+test.each(["Dev", "v".repeat(28)])(
+  "new refuses %s before any VM work when Herdr cannot name its machine",
+  async (name) => {
+    const { calls, context, failures } = fixture();
+    failures.herdr = true;
+    await assert.rejects(
+      newVM([name, "--no-repo", "--no-claude", "--no-codex"], context),
+      {
+        message: `Herdr cannot name a machine lima-${name}; choose a VM name of at most 27 lowercase letters, digits, ".", "_" and "-"`,
+      },
+    );
+    assert.equal(
+      calls.some(
+        ([method]) => method === "clone" || method === "herdr machines",
+      ),
+      false,
+    );
+  },
+);
+
+test("new takes a name that Herdr cannot hold when Herdr is not installed", async () => {
+  const { context } = fixture();
+  assert.equal(
+    await newVM(["Dev", "--no-repo", "--no-claude", "--no-codex"], context),
+    17,
+  );
 });
