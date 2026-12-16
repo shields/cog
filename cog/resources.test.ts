@@ -53,6 +53,25 @@ test("every file of guest/ is embedded", () => {
   );
 });
 
+test("Renovate's Herdr Core pattern finds both architectures in the template", () => {
+  const config = Bun.JSON5.parse(onDisk(".github", "renovate.json5")) as {
+    customManagers: { managerFilePatterns: string[]; matchStrings: string[] }[];
+  };
+  const manager = config.customManagers.find((candidate) =>
+    candidate.managerFilePatterns.includes(String.raw`/^lima/dev\.yaml$/`),
+  );
+  assert.equal(manager?.matchStrings.length, 1);
+  const pattern = new RegExp(manager.matchStrings[0] ?? "", "g");
+  const found = [...limaTemplate.matchAll(pattern)].map(
+    (match) => match.groups,
+  );
+  assert.deepEqual(
+    found.map((groups) => groups?.arch),
+    ["aarch64", "x86_64"],
+  );
+  assert.equal(found[0]?.currentValue, found[1]?.currentValue);
+});
+
 test("the embedded text is text", () => {
   assert.match(limaTemplate, /\S/);
   assert.match(stageTree, /^#!\/bin\/bash/);

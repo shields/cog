@@ -16,6 +16,30 @@
   $schema: "https://docs.renovatebot.com/renovate-schema.json",
   extends: ["github>shields/right-answers//renovate/base.json5"],
   lockFileMaintenance: { automerge: true },
+  customDatasources: {
+    // The manifest names only the latest release, with a checksum for each
+    // target, which becomes the release's digest.
+    "herdr-core": {
+      defaultRegistryUrlTemplate: "https://releases.herdr.dev/core/latest.json",
+      transformTemplates: [
+        '{"releases": [{"version": version, "digest": targets.`{{packageName}}`.sha256}], "homepage": "https://herdr.dev"}',
+      ],
+    },
+  },
+  customManagers: [
+    {
+      customType: "regex",
+      description: "Herdr Core in the Lima base image",
+      managerFilePatterns: ["/^lima/dev\\.yaml$/"],
+      matchStrings: [
+        "(?<arch>aarch64|x86_64)\\) version=(?<currentValue>[0-9.]+) sha256=(?<currentDigest>[0-9a-f]{64})",
+      ],
+      depNameTemplate: "herdr-core-linux-{{arch}}",
+      packageNameTemplate: "linux-{{arch}}",
+      datasourceTemplate: "custom.herdr-core",
+      versioningTemplate: "semver",
+    },
+  ],
   packageRules: [
     {
       description: "Automerge dev dependencies",
@@ -42,6 +66,15 @@
       matchManagers: ["github-actions"],
       matchDatasources: ["github-tags", "github-releases"],
       minimumReleaseAge: "3 days",
+    },
+    {
+      description: "Update Herdr Core for both architectures in one pull request",
+      // These merge with no cooldown: the manifest gives no release time, and
+      // Renovate withholds an update with none indefinitely under a
+      // minimumReleaseAge, so none is set.
+      matchDatasources: ["custom.herdr-core"],
+      groupName: "Herdr Core",
+      automerge: true,
     },
   ],
 }

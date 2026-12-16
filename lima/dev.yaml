@@ -82,12 +82,14 @@ provision:
         apt-get -o DPkg::Lock::Timeout=300 install -y --no-install-recommends tailscale
       fi
 
+      # Renovate updates each architecture's version and checksum together, so
+      # each must stay on one line with the shape that .github/renovate.json5
+      # matches.
       if [ ! -x /usr/local/bin/hc ]; then
-        version=0.1.21
         arch=$(uname -m)
         case "$arch" in
-          aarch64) sha256=e844a2bfab48a226097679d076bc83042fe57fccef5387ef802e5b24e78b529a ;;
-          x86_64) sha256=78424755c10a40dde38a0bdb55c20ac19706e9ae05ed68fc2acf1fcff0d941c1 ;;
+          aarch64) version=0.1.21 sha256=e844a2bfab48a226097679d076bc83042fe57fccef5387ef802e5b24e78b529a ;;
+          x86_64) version=0.1.21 sha256=78424755c10a40dde38a0bdb55c20ac19706e9ae05ed68fc2acf1fcff0d941c1 ;;
           *) echo "No Herdr Core build for $arch" >&2; exit 1 ;;
         esac
         work=$(mktemp -d)
