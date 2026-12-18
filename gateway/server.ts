@@ -32,9 +32,11 @@ import {
   isReplayable,
   modelHostFor,
   ModelNotFound,
+  ModelScanner,
   modelRefusal,
   modelRequestHeaders,
   modelResponseHeaders,
+  namesAdvisor,
   needsExplicitLength,
   type ModelHost,
 } from "./models.ts";
@@ -106,6 +108,7 @@ export interface GatewayOptions {
   codexTokenEndpoint?: string;
   codexRevokeEndpoint?: string;
   upstreamIdleTimeout?: number;
+  modelReadTimeout?: number;
   proxyFile?: string;
   proxyPort?: number;
   proxyConnect?: (host: string) => net.Socket;
@@ -219,6 +222,123 @@ function closeServer(server: http.Server): Promise<void> {
       resolve();
     });
   });
+}
+
+// A body that names no model in this much goes upstream with its model
+// unknown, which bounds what one request can make the gateway hold. Claude
+// Code sends `model` as the first member.
+const modelScanLimit = 65_536;
+
+// A body that has not named its model by then goes upstream with its model
+// unknown, so that a guest that stops sending cannot keep its request out of
+// the audit log, and what was read of it in memory, until the listener's
+// requestTimeout.
+const modelReadTimeout = 10_000;
+
+// Each write must drain within drainTimeout, which a write of many megabytes
+// does not on a slow link.
+const prefixSlice = 65_536;
+
+// What was read goes upstream first, then `pending`, a read that the deadline
+// left unfinished, then the rest. The response can stream for minutes, so each
+// slice of what was read is let go once it is sent.
+async function* resumed(
+  slices: Buffer[],
+  pending: Promise<IteratorResult<Buffer>> | null,
+  remaining: AsyncIterator<Buffer>,
+): AsyncGenerator<Buffer, undefined, undefined> {
+  for (
+    let slice = slices.shift();
+    slice !== undefined;
+    slice = slices.shift()
+  ) {
+    yield slice;
+  }
+  for (
+    let next = await (pending ?? remaining.next());
+    next.done !== true;
+    next = await remaining.next()
+  ) {
+    yield next.value;
+  }
+  return undefined;
+}
+
+// The pool's choice depends on the model, so the body is read up to its
+// `model` member before the request goes upstream with what was read. Chunks
+// are copied into one buffer, since a guest that sends a byte per chunk would
+// otherwise make the gateway hold an object for each byte.
+export async function readModel(
+  remaining: AsyncIterator<Buffer>,
+  contentEncoding: string | undefined,
+  timeout = modelReadTimeout,
+  limit = modelScanLimit,
+): Promise<{ body: RequestBody; model: string | null }> {
+  if (contentEncoding !== undefined && contentEncoding !== "identity") {
+    return { body: { buffered: Buffer.alloc(0), remaining }, model: null };
+  }
+  const scanner = new ModelScanner();
+  let storage = Buffer.alloc(0);
+  let length = 0;
+  let expire: (() => void) | null = null;
+  const timer = setTimeout(() => {
+    expire?.();
+  }, timeout);
+  const read = (
+    model: string | null,
+    pending: Promise<IteratorResult<Buffer>> | null = null,
+  ): { body: RequestBody; model: string | null } => {
+    const prefix = storage.subarray(0, length);
+    const slices: Buffer[] = [];
+    for (let offset = 0; offset < prefix.length; offset += prefixSlice) {
+      slices.push(prefix.subarray(offset, offset + prefixSlice));
+    }
+    return {
+      body: {
+        buffered: Buffer.alloc(0),
+        remaining: resumed(slices, pending, remaining),
+      },
+      model,
+    };
+  };
+  try {
+    for (;;) {
+      const pending = remaining.next();
+      // A promise for each wait, since a promise that every wait raced would
+      // hold a reaction for each chunk until the deadline.
+      const stopped = Promise.withResolvers<null>();
+      expire = () => {
+        stopped.resolve(null);
+      };
+      const next = await Promise.race([pending, stopped.promise]);
+      expire = null;
+      if (next === null) {
+        return read(null, pending);
+      }
+      if (next.done === true) {
+        return read(scanner.end());
+      }
+      const chunk = next.value;
+      if (length + chunk.length > storage.length) {
+        const grown = Buffer.allocUnsafe(
+          Math.max(length + chunk.length, storage.length * 2),
+        );
+        storage.copy(grown, 0, 0, length);
+        storage = grown;
+      }
+      chunk.copy(storage, length);
+      const room = limit - length;
+      length += chunk.length;
+      const model = scanner.push(
+        chunk.length > room ? chunk.subarray(0, room) : chunk,
+      );
+      if (model !== undefined || length >= limit) {
+        return read(model ?? null);
+      }
+    }
+  } finally {
+    clearTimeout(timer);
+  }
 }
 
 async function drained(
@@ -1041,11 +1161,32 @@ export class Gateway {
           throw new ModelNotFound(codexNotLent);
         }
         let credential: ModelCredential | null = null;
+        let body: RequestBody = { buffered: Buffer.alloc(0), remaining };
+        let requestModel: string | null = null;
         if (route.kind === "forward" && route.route === "placeholder") {
+          // A request that may consult the advisor tool can also spend the
+          // advisor's model, which is not the top-level member, so its model
+          // stays unknown.
+          if (
+            model.credential === "pool" &&
+            this.pool !== null &&
+            !namesAdvisor(request.rawHeaders)
+          ) {
+            ({ body, model: requestModel } = await readModel(
+              remaining,
+              request.headers["content-encoding"],
+              this.options.modelReadTimeout,
+            ));
+            const read = this.state.byId(instanceId);
+            if (!read || read.disabled) {
+              throw new PolicyError("VM access has been revoked");
+            }
+            revision = read.revision;
+          }
           credential =
             model.credential === "login"
               ? await this.lendCodex(request)
-              : this.credentialFor(model, instanceId);
+              : this.credentialFor(model, instanceId, requestModel);
           if (model.credential === "login") {
             const lent = this.state.byId(instanceId);
             if (!lent || lent.disabled) {
@@ -1082,8 +1223,9 @@ export class Gateway {
             credential,
             instanceId,
             target,
-            remaining,
+            body,
             requestId,
+            requestModel,
           );
         }
       } else if (host === "github.com" || host === "api.github.com") {
@@ -1353,7 +1495,11 @@ export class Gateway {
 
   // Each host's credential comes only from its own source, and a fault in one
   // source stops only that host's credentialed requests.
-  private credentialFor(model: ModelHost, instanceId: string): ModelCredential {
+  private credentialFor(
+    model: ModelHost,
+    instanceId: string,
+    requestModel: string | null,
+  ): ModelCredential {
     if (model.credential === "pool") {
       if (this.pool === null) {
         // A load failure can name an account, which a guest is not told.
@@ -1363,7 +1509,7 @@ export class Gateway {
             : "the Claude pool is not usable",
         );
       }
-      const account = this.pool.choose(instanceId, Date.now());
+      const account = this.pool.choose(instanceId, Date.now(), requestModel);
       return {
         token: account.token,
         reason: `pool account ${account.name}`,
@@ -1420,8 +1566,9 @@ export class Gateway {
     credential: ModelCredential | null,
     instanceId: string,
     target: string,
-    remaining: AsyncIterator<Buffer>,
+    body: RequestBody,
     requestId: string,
+    requestModel: string | null,
   ): Promise<Settlement> {
     const base = new URL(this.options[model.upstreamOption] ?? model.upstream);
     if (
@@ -1461,11 +1608,11 @@ export class Gateway {
       (upstreamResponse) => {
         const outgoing = modelResponseHeaders(upstreamResponse.rawHeaders);
         if (credential?.account && upstreamResponse.statusCode === 429) {
-          this.pool?.applyPoolReset(outgoing, Date.now());
+          this.pool?.applyPoolReset(outgoing, Date.now(), requestModel);
         }
         return outgoing;
       },
-      { buffered: Buffer.alloc(0), remaining },
+      body,
       isReplayable(method, incoming.rawHeaders),
       credential?.account
         ? (upstreamResponse) =>
@@ -1476,6 +1623,7 @@ export class Gateway {
               instanceId,
               requestId,
               started,
+              requestModel,
             )
         : credential?.codex === undefined
           ? undefined
@@ -1499,14 +1647,22 @@ export class Gateway {
     instanceId: string,
     requestId: string,
     started: number,
+    requestModel: string | null,
   ): Replacement | null {
     const status = upstreamResponse.statusCode ?? 0;
     const now = Date.now();
-    pool?.observe(account, status, upstreamResponse.rawHeaders, now, started);
+    pool?.observe(
+      account,
+      status,
+      upstreamResponse.rawHeaders,
+      now,
+      started,
+      requestModel,
+    );
     this.savePoolAccount(account);
     if (
       !isRejection(status, upstreamResponse.rawHeaders) ||
-      this.pool?.movesOn(instanceId, account, now) !== true
+      this.pool?.movesOn(instanceId, account, now, requestModel) !== true
     ) {
       return null;
     }

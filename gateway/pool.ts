@@ -179,6 +179,15 @@ const decimal = /^[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:e[+-]?\d+)?$/iu;
 const epochSeconds = /^[0-9]{1,15}$/u;
 const unifiedReset = "anthropic-ratelimit-unified-reset";
 const unifiedStatus = "anthropic-ratelimit-unified-status";
+// Buckets that count the requests for one model family only, by the model IDs
+// they count. Every other bucket counts every request.
+const modelBuckets = new Map([["7d_oi", /fable/iu]]);
+
+// A request whose model is unknown may be one that the bucket counts.
+function counts(bucket: string, model: string | null): boolean {
+  const pattern = modelBuckets.get(bucket);
+  return pattern === undefined || model === null || pattern.test(model);
+}
 
 interface Bucket {
   utilization: number;
@@ -262,6 +271,32 @@ function rollWeekly(buckets: Map<string, Bucket>, now: number): void {
       });
     }
   }
+}
+
+// A bucket that counts only some models holds no account (`steeredAway`), so
+// its readings alone keep the requests that it counts away from the account,
+// until the latest of their resets: 0 when none does, and null when a reset is
+// a stand-in.
+function steeredUntil(
+  state: Runtime,
+  now: number,
+  model: string | null,
+): number | null {
+  let until = 0;
+  for (const [bucket, { utilization, expires, estimated }] of state.buckets) {
+    if (
+      modelBuckets.has(bucket) &&
+      counts(bucket, model) &&
+      expires > now &&
+      utilization >= spentAt
+    ) {
+      if (estimated) {
+        return null;
+      }
+      until = Math.max(until, expires);
+    }
+  }
+  return until;
 }
 
 function unexpired(state: Runtime, now: number): AccountSnapshot["buckets"] {
@@ -406,20 +441,32 @@ export class AccountPool {
     return this.state(name).heldUntil > now;
   }
 
-  private spent(name: string, now: number): boolean {
+  private spent(name: string, now: number, model: string | null): boolean {
     return this.state(name)
-      .buckets.values()
-      .some((bucket) => bucket.expires > now && bucket.utilization >= spentAt);
+      .buckets.entries()
+      .some(
+        ([bucket, { expires, utilization }]) =>
+          expires > now && utilization >= spentAt && counts(bucket, model),
+      );
   }
 
-  // The latest reset that the provider gave for a weekly window still open,
-  // whose capacity is lost if unused by then.
-  private resets(name: string, now: number): number | null {
+  // The latest reset that the provider gave for a weekly window still open
+  // that counts the model, whose capacity is lost if unused by then.
+  private resets(
+    name: string,
+    now: number,
+    model: string | null,
+  ): number | null {
     let latest: number | null = null;
     const { buckets } = this.state(name);
     rollWeekly(buckets, now);
     for (const [bucket, { estimated, expires }] of buckets) {
-      if (weeklyBucket.test(bucket) && !estimated && expires > now) {
+      if (
+        weeklyBucket.test(bucket) &&
+        counts(bucket, model) &&
+        !estimated &&
+        expires > now
+      ) {
         latest = Math.max(latest ?? 0, expires);
       }
     }
@@ -431,9 +478,13 @@ export class AccountPool {
   // reset is known, one whose reset is unknown goes before them so that a
   // request learns it, but once it has answered without one (a 403, say) it
   // goes after them, or it would take every request.
-  choose(instanceId: string, now: number): Account {
+  choose(
+    instanceId: string,
+    now: number,
+    model: string | null = null,
+  ): Account {
     const resets = new Map(
-      this.accounts.map(({ name }) => [name, this.resets(name, now)]),
+      this.accounts.map(({ name }) => [name, this.resets(name, now, model)]),
     );
     const anyKnown = resets.values().some((reset) => reset !== null);
     const order = this.accounts
@@ -462,7 +513,7 @@ export class AccountPool {
       .map(({ account }) => account);
     const chosen =
       order.find(
-        ({ name }) => !this.held(name, now) && !this.spent(name, now),
+        ({ name }) => !this.held(name, now) && !this.spent(name, now, model),
       ) ??
       order.find(({ name }) => !this.held(name, now)) ??
       order[0];
@@ -472,8 +523,13 @@ export class AccountPool {
     return chosen;
   }
 
-  movesOn(instanceId: string, name: string, now: number): boolean {
-    const next = this.choose(instanceId, now);
+  movesOn(
+    instanceId: string,
+    name: string,
+    now: number,
+    model: string | null = null,
+  ): boolean {
+    const next = this.choose(instanceId, now, model);
     return next.name !== name && !this.held(next.name, now);
   }
 
@@ -483,6 +539,7 @@ export class AccountPool {
     headers: readonly string[],
     now: number,
     startedAt = now,
+    model: string | null = null,
   ): void {
     const state = this.runtime.get(name);
     if (state === undefined) {
@@ -493,6 +550,7 @@ export class AccountPool {
       return;
     }
     rollWeekly(state.buckets, now);
+    const atLimit: string[] = [];
     for (let index = 0; index + 1 < headers.length; index += 2) {
       const bucket = unifiedBucket.exec(
         headers[index]?.toLowerCase() ?? "",
@@ -503,6 +561,9 @@ export class AccountPool {
       }
       const utilization = Number(value);
       if (Number.isFinite(utilization)) {
+        if (utilization >= spentAt) {
+          atLimit.push(bucket);
+        }
         const resetHeader = headerValue(
           headers,
           `anthropic-ratelimit-unified-${bucket}-reset`,
@@ -543,9 +604,23 @@ export class AccountPool {
       if (startedAt >= state.heldAt) {
         state.heldUntil = 0;
       }
-    } else if (isRejection(status, headers)) {
+    } else if (
+      isRejection(status, headers) &&
+      !this.steeredAway(state, atLimit, model, now)
+    ) {
       state.heldAt = now;
-      const reset = resetTime(headerValue(headers, unifiedReset), now);
+      // The guest writes the body that names the model, and the provider may
+      // read another model from it than the gateway did, so a rejection by
+      // buckets that do not count the model the gateway read holds only for
+      // the stand-in, or one request could hold the account for days.
+      const misread =
+        atLimit.length > 0 &&
+        atLimit.every(
+          (bucket) => modelBuckets.has(bucket) && !counts(bucket, model),
+        );
+      const reset = misread
+        ? null
+        : resetTime(headerValue(headers, unifiedReset), now);
       const until = reset ?? Math.max(state.heldUntil, now + 300_000);
       if (until !== state.heldUntil) {
         state.cause = "limit";
@@ -572,17 +647,54 @@ export class AccountPool {
     }
   }
 
-  applyPoolReset(headers: string[], now: number): void {
+  // A rejection by a bucket that counts only some models holds nothing while
+  // the readings keep those models' requests away, so the account still takes
+  // the others.
+  private steeredAway(
+    state: Runtime,
+    atLimit: readonly string[],
+    model: string | null,
+    now: number,
+  ): boolean {
+    return (
+      atLimit.length > 0 &&
+      atLimit.every((bucket) => {
+        const reading = state.buckets.get(bucket);
+        return (
+          modelBuckets.has(bucket) &&
+          counts(bucket, model) &&
+          reading !== undefined &&
+          reading.expires > now &&
+          reading.utilization >= spentAt
+        );
+      })
+    );
+  }
+
+  applyPoolReset(
+    headers: string[],
+    now: number,
+    model: string | null = null,
+  ): void {
     const reset = resetTime(headerValue(headers, unifiedReset), now);
     if (reset === null || headerValue(headers, unifiedStatus) !== "rejected") {
       return;
     }
     let earliest = Infinity;
-    for (const { cause, heldUntil, holdEstimated } of this.runtime.values()) {
-      if (heldUntil <= now || cause !== "limit" || holdEstimated) {
+    for (const state of this.runtime.values()) {
+      const steered = steeredUntil(state, now, model);
+      const held = state.heldUntil > now;
+      if (
+        steered === null ||
+        (held && (state.cause !== "limit" || state.holdEstimated)) ||
+        (!held && steered === 0)
+      ) {
         return;
       }
-      earliest = Math.min(earliest, heldUntil);
+      earliest = Math.min(
+        earliest,
+        Math.max(held ? state.heldUntil : 0, steered),
+      );
     }
     if (!Number.isFinite(earliest) || earliest === reset) {
       return;

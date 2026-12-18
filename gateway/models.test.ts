@@ -29,6 +29,8 @@ import {
   modelHosts,
   modelRequestHeaders,
   modelResponseHeaders,
+  ModelScanner,
+  namesAdvisor,
   needsExplicitLength,
 } from "./models.ts";
 import { Secret } from "./secret.ts";
@@ -1056,4 +1058,111 @@ test("a Codex refusal has the provider's error shape, with a message and a type 
   assert.deepEqual(JSON.parse(codexError("m")), {
     error: { message: "m", type: "cog_gateway" },
   });
+});
+
+function scanWhole(body: string): string | null | undefined {
+  return new ModelScanner().push(Buffer.from(body));
+}
+
+function scanBytes(body: string): string | null {
+  const scanner = new ModelScanner();
+  for (const byte of Buffer.from(body)) {
+    const found = scanner.push(Uint8Array.of(byte));
+    if (found !== undefined) {
+      return found;
+    }
+  }
+  return scanner.end();
+}
+
+test("the scanner finds the top-level model wherever it is among the members, and stops reading there", () => {
+  for (const [body, model] of [
+    ['{"model":"claude-fable-5-2","messages":[]}', "claude-fable-5-2"],
+    [' \r\n\t{ "model" : "m" }', "m"],
+    [
+      '{"max_tokens":1024,"stream":true,"temperature":0.5,"metadata":null,"model":"m"}',
+      "m",
+    ],
+    [
+      '{"messages":[{"role":"user","content":"say \\"model\\": \\"x\\" {[}]"}],"system":"}","model":"m"}',
+      "m",
+    ],
+    [
+      '{"nested":{"model":"inner","a":[{"model":"x"}]},"model":"outer"}',
+      "outer",
+    ],
+    ['{"mod\\u0065l":"m"}', "m"],
+    ['{"\\u006d\\u006f\\u0064\\u0065\\u006c":"m"}', "m"],
+    ['{"model":"claude-\\u0066able"}', "claude-fable"],
+    ['{"model":"one","model":"two"}', "one"],
+    ['{"model":"é"}', "é"],
+    [`{"model":"${"x".repeat(256)}"}`, "x".repeat(256)],
+  ] as const) {
+    assert.equal(scanWhole(body), model, body);
+    assert.equal(scanBytes(body), model, body);
+    assert.equal(scanWhole(`${body}garbage that is never read`), model, body);
+  }
+});
+
+test("a body that names no model in a string, or is not a JSON object, has none", () => {
+  for (const body of [
+    "",
+    "{}",
+    " { } ",
+    "[]",
+    '"model"',
+    '\u{FEFF}{"model":"m"}',
+    '{"messages":[]}',
+    '{"model":null}',
+    '{"model":7}',
+    '{"model":["m"]}',
+    '{"model":{"id":"m"}}',
+    '{"Model":"m"}',
+    '{"model ":"m"}',
+    `{"model":"${"x".repeat(257)}"}`,
+    '{"model":"a\u{1}b"}',
+    '{"a" "model":"m"}',
+    '{"a":1 "model":"m"}',
+    '{,"model":"m"}',
+  ]) {
+    assert.equal(scanBytes(body), null, body);
+  }
+  assert.equal(scanBytes(`{"${"k".repeat(100)}":1,"model":"m"}`), "m");
+});
+
+test("the scanner waits for more of a body that has not yet reached the model", () => {
+  const scanner = new ModelScanner();
+  assert.equal(
+    scanner.push(Buffer.from('{"messages":[{"content":"')),
+    undefined,
+  );
+  assert.equal(scanner.push(Buffer.from('x"}],"model":"cla')), undefined);
+  assert.equal(scanner.push(Buffer.from('ude"')), "claude");
+  assert.equal(scanner.push(Buffer.from("anything")), "claude");
+  assert.equal(scanner.end(), "claude");
+  const cut = new ModelScanner();
+  assert.equal(cut.push(Buffer.from('{"model":"cla')), undefined);
+  assert.equal(cut.end(), null);
+});
+
+test("a request names the advisor tool when an anthropic-beta header lists one of its betas, in any spelling of the header's name", () => {
+  for (const [headers, names] of [
+    [["anthropic-beta", "advisor-tool-2026-03-01"], true],
+    [["Anthropic-Beta", "fast-mode-2026-02-01, Advisor-Tool-2026-03-01"], true],
+    [
+      [
+        "anthropic-beta",
+        "fast-mode-2026-02-01",
+        "anthropic-beta",
+        "advisor-tool-2026-09-01",
+      ],
+      true,
+    ],
+    [["anthropic-beta", "fast-mode-2026-02-01"], false],
+    [["anthropic-beta", "no-advisor-tool-2026-03-01"], false],
+    [["x-anthropic-beta", "advisor-tool-2026-03-01"], false],
+    [[], false],
+  ] as const) {
+    assert.equal(namesAdvisor(headers), names, headers.join(" "));
+  }
 });

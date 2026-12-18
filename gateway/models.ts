@@ -318,6 +318,14 @@ export function needsExplicitLength(
   );
 }
 
+export function namesAdvisor(incoming: RawHeaders): boolean {
+  return valuesOf(entries(incoming), "anthropic-beta").some((value) =>
+    value
+      .split(",")
+      .some((beta) => beta.trim().toLowerCase().startsWith("advisor-tool-")),
+  );
+}
+
 // A request that the provider may already have acted on is sent again only
 // when doing so changes nothing.
 const safeMethods = new Set(["GET", "HEAD", "OPTIONS"]);
@@ -396,4 +404,230 @@ export function codexRefusal(reason: string): {
 
 export function codexError(message: string): string {
   return JSON.stringify({ error: { message, type: "cog_gateway" } });
+}
+
+type ScanState =
+  | "start"
+  | "first key"
+  | "key"
+  | "key string"
+  | "colon"
+  | "value"
+  | "model string"
+  | "string"
+  | "nested"
+  | "scalar"
+  | "after value";
+
+// The longest spelling of `model`, every letter escaped as `\uXXXX`.
+const keyLimit = 30;
+const modelLimit = 256;
+const modelKey = [0x6d, 0x6f, 0x64, 0x65, 0x6c];
+
+function isSpace(byte: number): boolean {
+  return byte === 0x20 || byte === 0x09 || byte === 0x0a || byte === 0x0d;
+}
+
+function decodeString(raw: number[]): string | null {
+  try {
+    const value: unknown = JSON.parse(`"${Buffer.from(raw).toString("utf8")}"`);
+    return typeof value === "string" ? value : null;
+  } catch {
+    return null;
+  }
+}
+
+// A guest chooses the keys, so only one with an escape, which its bytes alone
+// cannot compare, is parsed.
+function isModelKey(raw: number[]): boolean {
+  return raw.includes(0x5c)
+    ? decodeString(raw) === "model"
+    : raw.length === modelKey.length &&
+        raw.every((byte, index) => byte === modelKey[index]);
+}
+
+// Reads the string value of the top-level `model` member of a JSON request
+// body as its bytes arrive, so that the gateway reads no further than that
+// member. `push` answers undefined while the answer is still to come; `push`
+// and `end` answer null for a body that names no model in a string of at most
+// `modelLimit` bytes. Of two `model` members the first is taken. The provider
+// may take the other, and the pool then counts the request under the wrong
+// model: when the other model's bucket rejects it, the account is held for
+// every VM for the five-minute stand-in.
+export class ModelScanner {
+  private state: ScanState = "start";
+  private escaped = false;
+  private depth = 0;
+  private inString = false;
+  private raw: number[] = [];
+  private overflow = false;
+  private model = false;
+  private result: string | null | undefined = undefined;
+
+  push(chunk: Uint8Array): string | null | undefined {
+    for (
+      let index = 0;
+      index < chunk.length && this.result === undefined;
+      index += 1
+    ) {
+      this.step(chunk[index] ?? 0);
+    }
+    return this.result;
+  }
+
+  end(): string | null {
+    return this.result ?? null;
+  }
+
+  private finish(result: string | null): void {
+    this.result = result;
+  }
+
+  private closesString(byte: number): boolean {
+    if (this.escaped) {
+      this.escaped = false;
+      return false;
+    }
+    this.escaped = byte === 0x5c;
+    return byte === 0x22;
+  }
+
+  private collect(byte: number, limit: number): boolean {
+    if (this.closesString(byte)) {
+      return true;
+    }
+    if (this.raw.length < limit) {
+      this.raw.push(byte);
+    } else {
+      this.overflow = true;
+    }
+    return false;
+  }
+
+  private startString(): void {
+    this.raw = [];
+    this.overflow = false;
+    this.escaped = false;
+  }
+
+  private step(byte: number): void {
+    switch (this.state) {
+      case "start": {
+        if (byte === 0x7b) {
+          this.state = "first key";
+        } else if (!isSpace(byte)) {
+          this.finish(null);
+        }
+        return;
+      }
+      case "first key":
+      case "key": {
+        if (byte === 0x22) {
+          this.startString();
+          this.state = "key string";
+        } else if (byte === 0x7d && this.state === "first key") {
+          this.finish(null);
+        } else if (!isSpace(byte)) {
+          this.finish(null);
+        }
+        return;
+      }
+      case "key string": {
+        if (this.collect(byte, keyLimit)) {
+          this.model = !this.overflow && isModelKey(this.raw);
+          this.state = "colon";
+        }
+        return;
+      }
+      case "colon": {
+        if (byte === 0x3a) {
+          this.state = "value";
+        } else if (!isSpace(byte)) {
+          this.finish(null);
+        }
+        return;
+      }
+      case "value": {
+        if (isSpace(byte)) {
+          return;
+        }
+        if (this.model) {
+          if (byte === 0x22) {
+            this.startString();
+            this.state = "model string";
+          } else {
+            this.finish(null);
+          }
+        } else if (byte === 0x22) {
+          this.escaped = false;
+          this.state = "string";
+        } else if (byte === 0x7b || byte === 0x5b) {
+          this.depth = 1;
+          this.inString = false;
+          this.escaped = false;
+          this.state = "nested";
+        } else {
+          this.state = "scalar";
+        }
+        return;
+      }
+      case "model string": {
+        if (this.collect(byte, modelLimit)) {
+          this.finish(this.overflow ? null : decodeString(this.raw));
+        }
+        return;
+      }
+      case "string": {
+        if (this.closesString(byte)) {
+          this.state = "after value";
+        }
+        return;
+      }
+      case "nested": {
+        if (this.inString) {
+          this.inString = !this.closesString(byte);
+          return;
+        }
+        switch (byte) {
+          case 0x22: {
+            this.escaped = false;
+            this.inString = true;
+            break;
+          }
+          case 0x5b:
+          case 0x7b: {
+            this.depth += 1;
+            break;
+          }
+          case 0x5d:
+          case 0x7d: {
+            this.depth -= 1;
+            if (this.depth === 0) {
+              this.state = "after value";
+            }
+            break;
+          }
+          default: {
+            break;
+          }
+        }
+        return;
+      }
+      case "scalar": {
+        if (byte === 0x2c || byte === 0x7d || isSpace(byte)) {
+          this.state = "after value";
+          this.step(byte);
+        }
+        return;
+      }
+      case "after value": {
+        if (byte === 0x2c) {
+          this.state = "key";
+        } else if (byte === 0x7d || !isSpace(byte)) {
+          this.finish(null);
+        }
+        return;
+      }
+    }
+  }
 }

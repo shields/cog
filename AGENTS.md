@@ -403,7 +403,22 @@
   with a token. For these two hosts it adds no header except `Content-Length: 0`
   on a body-less request that would otherwise go out chunked, and the runtime's
   client adds `Connection: keep-alive`. The target is sent as written and bodies
-  are streamed unparsed. An upload that the upstream stops reading for 60
+  are streamed unparsed, except that a pooled (`Bearer cog`) request to the
+  Claude host is first read up to the top-level `model` member of its JSON
+  body (`readModel` in `gateway/server.ts`, with `ModelScanner` in
+  `gateway/models.ts`), and the account is chosen for that model. The read
+  copies the guest's chunks into one buffer, scans at most 64 KiB of it
+  (Claude Code sends `model` first) and
+  waits at most 10 seconds (`modelReadTimeout`, a test seam); what was read
+  goes upstream first, in slices of 64 KiB, each of which must drain within the
+  60 seconds below, and is let go once sent. A body with a `Content-Encoding`
+  other than `identity`, with no `model` string of at most 256 bytes in that
+  much, or that names none in time has an unknown model, and so does a request
+  whose `anthropic-beta` names the advisor tool (`namesAdvisor`), since it can
+  spend the advisor's model too. Of two `model` members the first is taken; a
+  provider that takes the other counts the request under another model, whose
+  bucket's rejection then holds the account. The revoked check runs again after
+  the read. An upload that the upstream stops reading for 60
   seconds fails, since Bun reports neither that stall nor a guest that leaves
   during it. `gateway/pool.ts` reads `claude-pool/` in the secrets
   directory, one file per account, at start and on `/sync`, which `register`,
@@ -420,10 +435,30 @@
   hash order. It passes over an account that is held or that a reading shows at
   0.98 or more (`spentAt`), so that a VM moves on before the limit rejects its
   requests, which also keeps an account with extra usage from paying for
-  overage while another has quota. A rejected 429 would end Claude Code's turn,
+  overage while another has quota. `modelBuckets` names the buckets that count
+  one model family's requests only (`7d_oi`, Fable: model IDs that contain
+  `fable` in any case); such a bucket neither orders nor passes over an account
+  for a request of another model, and counts for one whose model is unknown,
+  as every other bucket counts for every request. `/__cog__/pool`'s `current`
+  is the choice for an unknown model. A rejected 429 with at least one reading
+  at 0.98 or more, all of them of such buckets, each counting the request's
+  model and each stored at 0.98 or more after the reading, holds nothing
+  (`steeredAway`): the reading keeps that family's requests away and the
+  account takes the others. One whose readings at 0.98 or more are all of
+  such buckets that do not count the request's model holds as if it gave no
+  reset, since the guest may name a second model that the provider reads
+  instead, and a hold to the reset would let one request take the account
+  from every VM for days. Any other rejection holds the account until the
+  provider's reset, or, when it gives none, for five minutes or the rest of a
+  longer hold. A rejected 429 would end Claude Code's turn,
   so when `movesOn` says the VM's next request would go to another account
   that is not held, the guest gets a 503 with `Retry-After: 1` (`poolAnswer`),
-  and the audit row keeps 429; otherwise the 429 goes through. A 401 holds the
+  and the audit row keeps 429; otherwise the 429 goes through. When every
+  account is held for a limit until the provider's reset, or kept from the
+  request's model by such a bucket's reading with the provider's reset
+  (`steeredUntil`), `applyPoolReset` gives the 429 the earliest time that an
+  account takes that model again, the later of the two for an account that
+  both keep away. A 401 holds the
   account for ten minutes; a guest picks the path and headers of the request
   that draws one, so a hold only steers VMs, never refuses one. A 2xx clears it,
   but a held account is chosen only when every account is held, so otherwise

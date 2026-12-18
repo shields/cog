@@ -735,6 +735,207 @@ test("the threshold is 0.98 inclusive, on any bucket, and every bucket is tracke
   assert.notEqual(pool.choose("vm-7", start).name, first);
 });
 
+function rejected(reset: number): string[] {
+  return [
+    "anthropic-ratelimit-unified-status",
+    "rejected",
+    "anthropic-ratelimit-unified-reset",
+    epoch(reset),
+  ];
+}
+
+const fable = "claude-fable-5-2";
+const sonnet = "claude-sonnet-5-5";
+
+test("a bucket that counts only Fable passes over an account for Fable requests and for those of an unknown model, and no others", () => {
+  const vm = "vm-7";
+  const [first] = order(vm, trio);
+  assert.ok(first);
+  const pool = trioPool();
+  readAll(pool, start + day, start);
+  pool.observe(
+    first,
+    200,
+    utilization("0.98", epoch(start + day), "7d_oi"),
+    start,
+  );
+  assert.notEqual(pool.choose(vm, start, fable).name, first);
+  assert.notEqual(pool.choose(vm, start, "CLAUDE-FABLE-9").name, first);
+  assert.notEqual(pool.choose(vm, start, null).name, first);
+  assert.notEqual(pool.choose(vm, start).name, first);
+  assert.equal(pool.choose(vm, start, sonnet).name, first);
+  assert.equal(pool.movesOn(vm, first, start, sonnet), false);
+  assert.equal(pool.movesOn(vm, first, start, fable), true);
+
+  const other = trioPool();
+  readAll(other, start + day, start);
+  other.observe(
+    first,
+    200,
+    utilization("0.98", epoch(start + day), "7d_x"),
+    start,
+  );
+  assert.notEqual(other.choose(vm, start, sonnet).name, first);
+});
+
+test("only the weekly windows that count the request's model order the accounts", () => {
+  const pool = trioPool();
+  pool.observe(
+    "alpha",
+    200,
+    [
+      ...utilization("0.1", epoch(start + day), "7d"),
+      ...utilization("0.1", epoch(start + 3 * day), "7d_oi"),
+    ],
+    start,
+  );
+  pool.observe(
+    "bravo",
+    200,
+    utilization("0.1", epoch(start + 2 * day), "7d"),
+    start,
+  );
+  pool.observe(
+    "charlie",
+    200,
+    utilization("0.1", epoch(start + 4 * day), "7d"),
+    start,
+  );
+  for (const vm of vms) {
+    assert.equal(pool.choose(vm, start, sonnet).name, "alpha", vm);
+    assert.equal(pool.choose(vm, start, fable).name, "bravo", vm);
+    assert.equal(pool.choose(vm, start).name, "bravo", vm);
+  }
+});
+
+test("a rejection by a bucket that counts only Fable holds nothing while its reading keeps Fable away, and holds a request of another model for five minutes", () => {
+  const vm = "vm-7";
+  const [first, next] = order(vm, trio);
+  assert.ok(first && next);
+  const limit = start + 2 * day;
+  const rejection = (bucket = "7d_oi", value = "1"): string[] => [
+    ...rejected(limit),
+    ...utilization(value, epoch(limit), bucket),
+    ...utilization("0.5", epoch(start + day), "7d"),
+  ];
+  const heldAfter = (
+    headers: string[],
+    model: string | null,
+    before?: (pool: AccountPool) => void,
+  ): { pool: AccountPool; held: boolean } => {
+    const pool = trioPool();
+    readAll(pool, start + day, start);
+    before?.(pool);
+    pool.observe(first, 429, headers, start, start, model);
+    return {
+      pool,
+      held:
+        pool.snapshot(start).find(({ name }) => name === first)?.held ?? false,
+    };
+  };
+
+  for (const model of [fable, null]) {
+    const { pool, held } = heldAfter(rejection(), model);
+    assert.equal(held, false, String(model));
+    assert.equal(pool.choose(vm, start, model).name, next);
+    assert.equal(pool.choose(vm, start, sonnet).name, first);
+    assert.equal(pool.movesOn(vm, first, start, model), true);
+  }
+
+  const misread = heldAfter(rejection(), sonnet).pool;
+  const misreadHold = misread
+    .snapshot(start)
+    .find(({ name }) => name === first);
+  assert.equal(misreadHold?.heldUntil, start + 5 * 60_000);
+  assert.equal(misreadHold.holdEstimated, true);
+  assert.equal(misreadHold.hold, "limit");
+  assert.equal(
+    heldAfter([...rejection(), ...utilization("0.99")], sonnet)
+      .pool.snapshot(start)
+      .find(({ name }) => name === first)?.heldUntil,
+    limit,
+  );
+  assert.equal(
+    heldAfter([...rejection(), ...utilization("0.99")], fable).held,
+    true,
+  );
+  assert.equal(heldAfter(rejection("7d_x"), fable).held, true);
+  assert.equal(heldAfter(rejection("7d_oi", "0.97"), fable).held, true);
+  assert.equal(heldAfter(rejected(limit), fable).held, true);
+  assert.equal(
+    heldAfter(rejection(), fable, (pool) => {
+      pool.observe(
+        first,
+        200,
+        utilization("0.5", epoch(limit), "7d_oi"),
+        start,
+        start + second,
+      );
+    }).held,
+    true,
+  );
+});
+
+test("a pool reset counts an account that a Fable bucket keeps away as free, for the requests that the bucket counts, at its reset", () => {
+  const fableSpent = (
+    pool: AccountPool,
+    name: string,
+    reset: number | null,
+  ): void => {
+    pool.observe(
+      name,
+      429,
+      [
+        ...rejected(start + 2 * day),
+        ...utilization("1", reset === null ? undefined : epoch(reset), "7d_oi"),
+      ],
+      start,
+      start,
+      fable,
+    );
+  };
+  const relayed = (
+    pool: AccountPool,
+    model: string | null,
+    now = start,
+  ): string[] => {
+    const headers = rejected(start + 2 * day);
+    pool.applyPoolReset(headers, now, model);
+    return headers;
+  };
+  const pool = trioPool();
+  fableSpent(pool, "alpha", start + 3 * day);
+  fableSpent(pool, "bravo", start + day);
+  fableSpent(pool, "charlie", start + 2 * day);
+  assert.deepEqual(
+    pool.snapshot(start).map(({ held }) => held),
+    [false, false, false],
+  );
+  assert.deepEqual(relayed(pool, fable), rejected(start + day));
+  assert.deepEqual(relayed(pool, null), rejected(start + day));
+  assert.deepEqual(relayed(pool, sonnet), rejected(start + 2 * day));
+  assert.deepEqual(
+    relayed(pool, fable, start + day),
+    rejected(start + 2 * day),
+  );
+
+  pool.observe(
+    "bravo",
+    429,
+    [...rejected(start + hour), ...utilization("1", epoch(start + hour))],
+    start,
+  );
+  assert.equal(pool.snapshot(start)[1]?.heldUntil, start + hour);
+  assert.deepEqual(relayed(pool, fable), rejected(start + day));
+  assert.deepEqual(relayed(pool, sonnet), rejected(start + 2 * day));
+
+  const estimated = trioPool();
+  fableSpent(estimated, "alpha", start + 3 * day);
+  fableSpent(estimated, "bravo", start + day);
+  fableSpent(estimated, "charlie", null);
+  assert.deepEqual(relayed(estimated, fable), rejected(start + 2 * day));
+});
+
 test("a later report replaces an earlier one for the same bucket, and an account can come back sooner than it left", () => {
   const pool = trioPool();
   const first = order("vm-7", trio)[0] ?? "";

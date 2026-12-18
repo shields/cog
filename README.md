@@ -585,24 +585,38 @@ its own clock whether or not the account is used, and what is left in it is lost
 at its reset, so the gateway sends each request to the account whose latest
 known weekly reset comes soonest. An account whose weekly reset is unknown goes
 first, so that one request learns it, unless it has already answered without
-one, as an account whose token gets a 403 does; then it goes last. An account
-is passed over while a reading shows it at 98% or more, so that VMs move to the
-next account before the limit rejects a request, and an account with extra
-usage does not pay for overage while another has quota left. If the provider
-still rejects a request for an account's limit and another account is free, the
-client gets a 503 with `Retry-After: 1` instead of the 429, which would end
-Claude Code's turn, and its retry goes to that account; the audit row still
-records the 429. A 401 from the provider holds that account for ten minutes, and
-a request that a VM sends can draw one, so `cog account status` may show a hold
-on a working account. A held account gets no request while another is free, so
-the hold lasts its ten minutes unless every account is held and a request then
-succeeds on it. Use only the inference-only token that `claude setup-token`
-makes, because the gateway forwards any path with it.
+one, as an account whose token gets a 403 does; then it goes last. An account is
+passed over while a reading shows it at 98% or more, so that VMs move to the
+next account before the limit rejects a request, and an account with extra usage
+does not pay for overage while another has quota left. Some windows count one
+model family only (`7d_oi` counts Fable), so the gateway reads the model from
+the request's body before it picks the account: such a window neither orders nor
+passes over an account for a request of another model. A request whose model the
+gateway does not read counts every window: one with a compressed body, one that
+has not named its model in the first 64 KiB or 10 seconds of its body, and one
+that may consult the advisor tool, which can spend another model. When such a
+window alone rejects a request that it counts, the account is not held, since
+the reading already keeps that family's requests away, and the account goes on
+serving the others. When it alone rejects a request of another model, the
+account is held for five minutes: the guest writes the body, and may name a
+second model that the provider reads instead. If the provider still rejects a
+request for an account's limit and another account is free, the client gets a
+503 with `Retry-After: 1` instead of the 429, which would end Claude Code's
+turn, and its retry goes to that account; the audit row still records the 429. A
+401 from the provider holds that account for ten minutes, and a request that a
+VM sends can draw one, so `cog account status` may show a hold on a working
+account. A held account gets no request while another is free, so the hold lasts
+its ten minutes unless every account is held and a request then succeeds on it.
+Use only the inference-only token that `claude setup-token` makes, because the
+gateway forwards any path with it.
 
 When every Claude account has hit its limit and Anthropic has supplied a reset
 time for each, Claude Code shows the earliest reset among the accounts still in
-the pool. If a pooled 429 gives a different time, the gateway updates
-`anthropic-ratelimit-unified-reset` and adjusts `Retry-After` if present.
+the pool. For a request that a window of one model family counts, an account
+that the window keeps away is free at the window's reset, or at the end of its
+hold if that is later. If a pooled 429 gives a different time, the gateway
+updates `anthropic-ratelimit-unified-reset` and adjusts `Retry-After` if
+present.
 
 The gateway saves each account's hold and readings in its state database after
 every pooled response, so a restarted gateway knows which accounts are spent.
@@ -1485,7 +1499,9 @@ one object, with every time in milliseconds since the epoch:
 - `now`: the gateway's clock, so that a reader whose own clock has drifted
   still computes the right durations.
 - `current`: the name of the account that this VM's next pooled request would
-  use.
+  use, counting every window, as for a request whose model is unknown (see "The
+  Claude pool"); a request for a model that a window does not count may go to
+  another account.
 - `accounts`: for each account its `name`, `held`, `heldUntil` (or null),
   `hold` (`limit` for a request that the rate limit rejected, `refused` for a
   401, or null), `holdEstimated` and `buckets`. `heldUntil` is the provider's

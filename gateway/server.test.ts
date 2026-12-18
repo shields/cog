@@ -69,7 +69,7 @@ import { Control } from "./control.ts";
 import { compareCodeUnits } from "./policy.ts";
 import { proxyUrl } from "./proxy.ts";
 import { Secret } from "./secret.ts";
-import { Gateway, sendBody } from "./server.ts";
+import { Gateway, readModel, sendBody } from "./server.ts";
 import { macInstance, State, type Instance } from "./state.ts";
 
 afterEach(() => {
@@ -266,6 +266,7 @@ async function startGateway(
       codexTokenEndpoint?: string;
       codexRevokeEndpoint?: string;
       upstreamIdleTimeout?: number;
+      modelReadTimeout?: number;
     };
   } | null = null,
 ): Promise<{
@@ -407,6 +408,9 @@ async function startGateway(
     ...(models?.upstreamIdleTimeout === undefined
       ? {}
       : { upstreamIdleTimeout: models.upstreamIdleTimeout }),
+    ...(models?.modelReadTimeout === undefined
+      ? {}
+      : { modelReadTimeout: models.modelReadTimeout }),
   });
   const created = spyOn(https, "createServer");
   const earlier = created.mock.results.length;
@@ -3751,16 +3755,54 @@ for (const route of ["pool", "direct"] as const) {
   });
 }
 
-test("the request body is streamed to the provider while the client is still sending it", async () => {
+for (const route of ["pool", "direct"] as const) {
+  test(`the request body on the ${route} route is streamed to the provider while the client is still sending it, ${route === "pool" ? "once it has named its model" : "with no model named"}`, async () => {
+    const stub = await startModelStub();
+    const { socket } = await startGateway({
+      models: { anthropic: stub.origin },
+    });
+    const first = Buffer.from(
+      route === "pool"
+        ? '{"model":"claude-sonnet-5-5","messages":['
+        : '{"messages":[',
+    );
+    const rest = Buffer.alloc(2 * 1_048_576, 0x61);
+    const { request, response } = modelClient(
+      socket,
+      "POST",
+      "/v1/messages",
+      {
+        ...(route === "pool" ? poolHeaders : {}),
+        "content-type": "application/json",
+      },
+      first,
+      false,
+    );
+    await within("the first chunk at the provider", stub.firstChunk);
+    const [seen] = stub.requests;
+    assert.ok(seen);
+    assert.equal(seen.done, false);
+    request.write(rest);
+    request.end("]}");
+    const reply = await within("the response", response);
+    assert.equal(reply.status, 200);
+    const sent = Buffer.concat([first, rest, Buffer.from("]}")]);
+    assert.equal(digest(seen.body), digest(sent));
+    assert.equal(seen.headers["transfer-encoding"], "chunked");
+  });
+}
+
+test("a pooled body that has not named its model by the deadline goes upstream with what was read, and the rest follows", async () => {
   const stub = await startModelStub();
-  const { socket } = await startGateway({ models: { anthropic: stub.origin } });
+  const { socket } = await startGateway({
+    models: { anthropic: stub.origin, modelReadTimeout: 50 },
+  });
   const first = Buffer.from('{"messages":[');
-  const rest = Buffer.alloc(2 * 1_048_576, 0x61);
   const { request, response } = modelClient(
     socket,
     "POST",
     "/v1/messages",
-    { ...poolHeaders, "content-type": "application/json" },
+    poolHeaders,
     first,
     false,
   );
@@ -3768,13 +3810,66 @@ test("the request body is streamed to the provider while the client is still sen
   const [seen] = stub.requests;
   assert.ok(seen);
   assert.equal(seen.done, false);
-  request.write(rest);
-  request.end("]}");
-  const reply = await within("the response", response);
-  assert.equal(reply.status, 200);
-  const sent = Buffer.concat([first, rest, Buffer.from("]}")]);
-  assert.equal(digest(seen.body), digest(sent));
-  assert.equal(seen.headers["transfer-encoding"], "chunked");
+  const rest = '],"model":"claude-sonnet-5-5"}';
+  request.end(rest);
+  assert.equal((await within("the response", response)).status, 200);
+  assert.equal(seen.body.toString(), `${first.toString()}${rest}`);
+});
+
+test("a VM that is disabled while its pooled request's body is read is refused, and no token is sent", async () => {
+  const stub = await startModelStub();
+  const { socket, instance, state, listener } = await startGateway({
+    models: { anthropic: stub.origin },
+  });
+  const arrived = signal();
+  listener.once("request", arrived.resolve);
+  const { request, response } = modelClient(
+    socket,
+    "POST",
+    "/v1/messages",
+    poolHeaders,
+    '{"messages":[],',
+    false,
+  );
+  await within("the request at the gateway", arrived.promise);
+  state.disable("lima:work", "tester");
+  request.end('"model":"claude-sonnet-5-5"}');
+  const reply = await within("the refusal", response);
+  assert.equal(reply.status, 403);
+  assert.equal(
+    claudeError(reply).message,
+    "cog gateway: VM access has been revoked",
+  );
+  assert.equal(stub.requests.length, 0);
+  const [row, ...others] = state.logs(instance.id);
+  assert.deepEqual(others, []);
+  assert.equal(row?.allowed, false);
+  assert.equal(row.reason, "VM access has been revoked");
+});
+
+test("a pooled request goes upstream only once its body has named its model or ended", async () => {
+  const stub = await startModelStub();
+  const { socket } = await startGateway({ models: { anthropic: stub.origin } });
+  for (const tail of ['"model":"claude-sonnet-5-5"}', "}"]) {
+    const first = Buffer.from('{"messages":[],');
+    const { request, response } = modelClient(
+      socket,
+      "POST",
+      "/v1/messages",
+      poolHeaders,
+      first,
+      false,
+    );
+    const before = stub.requests.length;
+    await new Promise((resolve) => setTimeout(resolve, 200));
+    assert.equal(stub.requests.length, before);
+    request.end(tail);
+    assert.equal((await within("the response", response)).status, 200);
+    assert.equal(
+      lastRequest(stub).body.toString(),
+      `${first.toString()}${tail}`,
+    );
+  }
 });
 
 test("a request with no body is not given chunked framing, and a POST with none gets Content-Length: 0", async () => {
@@ -4620,6 +4715,116 @@ test("a pooled 429 reports the first account to reset and saves each account's o
     String(late),
   );
   assert.equal(direct.headers["retry-after"], "90000");
+});
+
+function weekly(bucket: string, value: string, reset: number): string[] {
+  return [
+    `anthropic-ratelimit-unified-${bucket}-utilization`,
+    value,
+    `anthropic-ratelimit-unified-${bucket}-reset`,
+    String(reset),
+  ];
+}
+
+test("a pooled request goes to an account by the model that its body names, and the body reaches the provider whole", async () => {
+  const reset = Math.floor(Date.now() / 1000) + 86_400;
+  const stub = await startModelStub((_request, response, entry) => {
+    const first = stub.requests.length === 1;
+    void entry.ended.then(() => {
+      response
+        .writeHead(200, [
+          "content-type",
+          "application/json",
+          ...weekly("7d", "0.1", reset),
+          ...(first ? weekly("7d_oi", "0.98", reset) : []),
+        ])
+        .end("{}");
+    });
+  });
+  const { socket, instance } = await startGateway({
+    models: { anthropic: stub.origin, pool: bothAccounts },
+  });
+  const preferred = firstAccount(instance.id);
+  const other = Object.keys(bothAccounts).find((name) => name !== preferred);
+  const nested = JSON.stringify({
+    messages: [{ role: "user", content: '"model":"x" '.repeat(2000) }],
+    model: "claude-sonnet-5-5",
+  });
+  const late = JSON.stringify({
+    messages: [{ role: "user", content: '"model":"x" '.repeat(100_000) }],
+    model: "claude-sonnet-5-5",
+  });
+  for (const [body, headers, account] of [
+    ['{"model":"claude-fable-5-2","messages":[]}', poolHeaders, preferred],
+    ['{"model":"claude-sonnet-5-5"}', poolHeaders, other],
+    ['{"model":"claude-fable-5-2","messages":[]}', poolHeaders, other],
+    [nested, poolHeaders, preferred],
+    [late, poolHeaders, other],
+    ["{}", poolHeaders, other],
+    [
+      '{"model":"claude-sonnet-5-5"}',
+      { ...poolHeaders, "content-encoding": "gzip" },
+      other,
+    ],
+    [
+      '{"model":"claude-sonnet-5-5"}',
+      { ...poolHeaders, "anthropic-beta": "advisor-tool-2026-03-01" },
+      other,
+    ],
+  ] as const) {
+    const reply = await claude(socket, "POST", "/v1/messages", headers, body);
+    assert.equal(reply.status, 200, body.slice(0, 40));
+    const seen = lastRequest(stub);
+    assert.equal(tokenSeen(seen), account, body.slice(0, 40));
+    assert.equal(digest(seen.body), digest(Buffer.from(body)));
+  }
+  assert.equal(stub.requests.length, 8);
+});
+
+test("a pooled 429 by the Fable bucket holds no account, sends the Fable retry to another, and leaves the account to other models", async () => {
+  const reset = Math.floor(Date.now() / 1000) + 86_400;
+  const stub = await startModelStub((_request, response, entry) => {
+    const first = stub.requests.length === 1;
+    void entry.ended.then(() => {
+      response
+        .writeHead(
+          first ? 429 : 200,
+          first
+            ? [
+                ...rejected(reset),
+                ...weekly("7d_oi", "1", reset),
+                ...weekly("7d", "0.5", reset),
+              ]
+            : weekly("7d", "0.1", reset),
+        )
+        .end("{}");
+    });
+  });
+  const { socket, instance, state } = await startGateway({
+    models: { anthropic: stub.origin, pool: bothAccounts },
+  });
+  const preferred = firstAccount(instance.id);
+  const other = Object.keys(bothAccounts).find((name) => name !== preferred);
+  const post = (model: string): Promise<ModelReply> =>
+    claude(
+      socket,
+      "POST",
+      "/v1/messages",
+      poolHeaders,
+      JSON.stringify({ model }),
+    );
+  const retried = await post("claude-fable-5-2");
+  assert.equal(retried.status, 503);
+  assert.equal(retried.headers["retry-after"], "1");
+  assert.equal(tokenSeen(lastRequest(stub)), preferred);
+  assert.equal((await post("claude-fable-5-2")).status, 200);
+  assert.equal(tokenSeen(lastRequest(stub)), other);
+  assert.equal((await post("claude-sonnet-5-5")).status, 200);
+  assert.equal(tokenSeen(lastRequest(stub)), preferred);
+  assert.deepEqual(
+    state.poolAccounts().map(({ heldUntil }) => heldUntil),
+    [0, 0],
+  );
 });
 
 test("a pooled 429 that the provider does not call rejected reaches the client as sent and holds no account, though another is free", async () => {
@@ -6040,7 +6245,7 @@ test("uploads whose upstream request cannot be created each close their connecti
         });
       });
     });
-    request.write("{");
+    request.write('{"model":"m"');
     await within("the gateway to answer the failed upload", failed.promise);
     request.end("}");
     assert.equal(await within("the response to end", answered), 503);
@@ -7377,6 +7582,102 @@ test("an upstream that is done between two writes cuts off the next write that d
   assert.equal(unread(), 0);
   assert.equal(upstream.listenerCount("drain"), 0);
   assert.equal(upstream.listenerCount("error"), 0);
+});
+
+function chunksOf(chunks: string[]): AsyncIterator<Buffer> {
+  const pending = [...chunks];
+  return {
+    next: () =>
+      Promise.resolve(
+        pending.length === 0
+          ? { done: true, value: undefined }
+          : { done: false, value: Buffer.from(pending.shift() ?? "") },
+      ),
+  };
+}
+
+async function readAll(remaining: AsyncIterator<Buffer>): Promise<Buffer[]> {
+  const parts: Buffer[] = [];
+  for (
+    let next = await remaining.next();
+    next.done !== true;
+    next = await remaining.next()
+  ) {
+    parts.push(next.value);
+  }
+  return parts;
+}
+
+test("what is read for the model goes on as one copy of the guest's chunks in slices of 64 KiB, and the rest of the body follows", async () => {
+  const head = '{"messages":"';
+  const chunks = [
+    ...Array.from({ length: head.length }, (_, index) => head.charAt(index)),
+    "a".repeat(150_000),
+    '","model":"m"',
+    "}",
+  ];
+  const { body, model } = await readModel(
+    chunksOf(chunks),
+    undefined,
+    undefined,
+    1_048_576,
+  );
+  assert.equal(model, "m");
+  assert.equal(body.buffered.length, 0);
+  const parts = await readAll(body.remaining);
+  assert.deepEqual(
+    parts.map(({ length }) => length),
+    [65_536, 65_536, 18_954, 1],
+  );
+  assert.equal(Buffer.concat(parts).toString(), chunks.join(""));
+});
+
+test("the read for the model ends at its deadline, and the chunk that it was waiting for still reaches the body", async () => {
+  const held = signal();
+  let reads = 0;
+  const remaining: AsyncIterator<Buffer> = {
+    next: async () => {
+      reads += 1;
+      if (reads === 1) {
+        return { done: false, value: Buffer.from('{"messages":[') };
+      }
+      if (reads === 2) {
+        await held.promise;
+        return { done: false, value: Buffer.from('],"model":"m"}') };
+      }
+      return { done: true, value: undefined };
+    },
+  };
+  const { body, model } = await within(
+    "the deadline",
+    readModel(remaining, undefined, 20),
+  );
+  assert.equal(model, null);
+  assert.equal(reads, 2);
+  held.resolve();
+  const parts = await readAll(body.remaining);
+  assert.deepEqual(parts.map(String), ['{"messages":[', '],"model":"m"}']);
+  assert.equal(reads, 3);
+});
+
+test("the read for the model scans no further than its limit, and the chunk that passes the limit goes on whole", async () => {
+  const text = '{"a":1,"model":"m"}';
+  for (const [limit, expected] of [
+    [17, null],
+    [18, "m"],
+  ] as const) {
+    const { body, model } = await readModel(
+      chunksOf([text, "!"]),
+      undefined,
+      undefined,
+      limit,
+    );
+    assert.equal(model, expected, String(limit));
+    assert.equal(
+      Buffer.concat(await readAll(body.remaining)).toString(),
+      `${text}!`,
+    );
+  }
 });
 
 test("a GitHub refusal that leaves the upload unread closes the guest's connection", async () => {
