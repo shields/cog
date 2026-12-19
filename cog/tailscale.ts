@@ -237,6 +237,8 @@ export async function enrollTailscale(
         devices: {
           create: {
             reusable: false,
+            // Tailscale removes an ephemeral node after 30-60 minutes offline,
+            // and the VM must keep its identity while stopped.
             ephemeral: false,
             preauthorized: false,
             tags: [tag],

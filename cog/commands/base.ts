@@ -419,6 +419,8 @@ export async function baseVM(
       ],
       tarOptions,
     );
+    // The chown and chmod set the final ownership and modes, so they do not
+    // depend on the checkout's modes or on sudo tar's umask.
     await lima.shell(base, ["sudo", "chown", "-R", "root:root", guestLib]);
     await lima.shell(base, ["sudo", "chmod", "-R", "u=rwX,go=rX", guestLib]);
 

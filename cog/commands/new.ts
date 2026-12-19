@@ -331,11 +331,14 @@ const probe = (seconds: string, url: string): string[] => [
 
 // Claude Code in a guest needs the CA bundle and, for Claude, the placeholder
 // token that the dotfiles' .zshenv and .zshrc export, so a variable that is
-// only set in the shell does not count. Only fixed words leave the guest, since
-// the token variable could hold a real credential. zsh's startup noise ("can't
-// change option: zle" without a terminal) goes to /dev/null. The startup files
-// may leave a partial line on stdout, which the first print ends so that no
-// word is glued to it.
+// only set in the shell does not count. With only Codex wired the CA check is
+// the only one, though Codex does not read NODE_EXTRA_CA_CERTS: it trusts the
+// system's roots and the file that CODEX_CA_CERTIFICATE, or else
+// SSL_CERT_FILE, names. Only fixed words leave the guest, since the token
+// variable could hold a real credential. zsh's startup noise ("can't change
+// option: zle" without a terminal) goes to /dev/null. The startup files may
+// leave a partial line on stdout, which the first print ends so that no word is
+// glued to it.
 const guestExportsCheck = (claude: boolean): string[] => [
   "sh",
   "-c",
@@ -635,6 +638,8 @@ export async function newVM(
     }
     if (herdr !== null) {
       const via = herdrVia(await lima.sshConfigFile(name), name);
+      // A signal can end cog after Herdr registered the machine, so the
+      // rollback removes it from here on.
       herdrAdding = true;
       await herdr.add(machine, via);
     }

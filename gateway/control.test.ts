@@ -1395,7 +1395,8 @@ test("the profile admits the authorization records, temporaries and locks that t
 });
 
 // mock.module reaches the named imports of node:fs that gateway/codex.ts
-// holds, which spyOn on the default export does not.
+// holds, which spyOn on the default export does not. A watcher on the
+// directory would miss a name that exists only for a moment.
 function recordFileNames(names: Set<string>): void {
   const real = { ...fs };
   const note = (...files: fs.PathLike[]): void => {

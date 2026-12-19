@@ -34,6 +34,8 @@ SESSIONS_LABEL = "dev.msrl.cog.sessions"
 SESSIONS_SERVICE = f"{DOMAIN}/{SESSIONS_LABEL}"
 
 STUB = r"""#!/bin/bash
+# Bash 3.2 on a Mac ignores a failing [[ ]] under set -e, so each guard ends in
+# || exit 1.
 set -euo pipefail
 signal_at() {
     local when=${TEST_SIGNAL_AT:-} count=0

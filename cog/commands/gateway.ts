@@ -36,6 +36,9 @@ async function serve(args: string[], context: Context): Promise<void> {
     // sets a umask, since limactl, git and tar run under the caller's.
     process.umask(0o077);
     const control = context.gateway();
+    // A check, not a lock: a second run whose check comes before the first
+    // has bound the admin socket, which Gateway.start does last, passes it.
+    // launchd never starts two.
     if (await control.daemonListening()) {
       throw new CogError(
         `a gateway is already running: ${control.location.admin} accepts connections`,

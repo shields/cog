@@ -22,6 +22,8 @@ import { Secret } from "./secret.ts";
 // nothing there forwards to ::1, so the listener must never move to 127.0.0.1
 // or to a name that resolves to it.
 export const proxyAddress = "::1";
+// gateway.sb names the same port as a literal, and a test pins the two
+// together.
 export const proxyPort = 17_443;
 export const proxyUser = "cog";
 export const interceptedHost = "api.anthropic.com";
@@ -237,7 +239,9 @@ const established = "HTTP/1.1 200 Connection Established\r\n\r\n";
 
 export interface ProxyOptions {
   key: Secret;
-  // The Unix socket of the instance that serves the intercepted host.
+  // The Unix socket of the instance that serves the intercepted host. The
+  // tunnel is piped there because Bun's node:https server cannot be handed an
+  // accepted socket.
   socket: string;
   port?: number;
   // Called once if the listener fails after it began to listen.

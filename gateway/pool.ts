@@ -167,7 +167,9 @@ export function loadPool(directory: string): PoolLoad {
     : { usable: true, accounts };
 }
 
-// Short of 1 so that a VM moves on before the limit rejects its requests.
+// Short of 1 so that a VM moves on before the limit rejects its requests, and
+// an account with extra usage does not pay for overage while another has quota
+// left.
 const spentAt = 0.98;
 const hour = 3_600_000;
 const week = 7 * 86_400_000;
@@ -671,6 +673,9 @@ export class AccountPool {
     );
   }
 
+  // Claude Code shows the guest the reset time of the response that it got,
+  // which is one account's. When every account is out until a known time, the
+  // time to show is the earliest of them.
   applyPoolReset(
     headers: string[],
     now: number,

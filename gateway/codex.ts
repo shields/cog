@@ -671,6 +671,8 @@ export class CodexStore {
       return;
     }
     const now = this.clock();
+    // A 401 never marks the account unusable, since a guest that can provoke
+    // one could disable the account for every VM.
     if (response.status === 401) {
       if (!sameToken(response.token, account.accessToken)) {
         return;

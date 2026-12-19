@@ -51,6 +51,7 @@ chmod 644 "$managed"
 mv -f "$managed" "$settings"
 
 rm -f "$guest_home/.codex/rules/no-push.rules"
+# chezmoi manages ~/.gitconfig, so the helper goes in the XDG config file.
 sudo -H -u "$user" mkdir -p "$guest_home/.config/git"
 sudo -H -u "$user" git config --file "$guest_home/.config/git/config" --replace-all credential.https://github.com.helper "!$helper"
 printf '%s\n' "$marker" >/etc/cog-gateway

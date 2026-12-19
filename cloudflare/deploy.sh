@@ -98,6 +98,7 @@ public_key=$(cat "$HOME/.ssh/id_ed25519.pub")
     printf '%s\n' 'Cloudflare SSH requires ~/.ssh/id_ed25519.pub' >&2
     exit 1
 }
+# jq reads wrangler.jsonc, so it can hold no comments.
 jq --arg key "$public_key" --arg dockerfile "$stage/tree/cloudflare/Dockerfile" --arg context "$context" \
     '.containers[0].authorized_keys = [{name: "owner", public_key: $key}]
     | .containers[0].images.base.dockerfile = $dockerfile

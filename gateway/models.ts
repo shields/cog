@@ -53,6 +53,10 @@ export interface ModelHost {
 
 // Dispatch is on the Host header, and each host's credential is resolved from
 // its own entry, so one host's credential cannot reach another's upstream.
+// The Claude and Fireworks hosts have no list of allowed or denied paths: the
+// relay lends the credential for any path, which a guest holding a token of
+// its own could use anyway, and a list would break when a provider adds an
+// endpoint.
 export const modelHosts: readonly ModelHost[] = [
   {
     host: claudeHost,

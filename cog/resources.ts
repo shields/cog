@@ -35,7 +35,9 @@ export interface ResourceFile {
   readonly text: string;
 }
 
-// guest/ as installed in the guest's /usr/local/lib/cog.
+// A new file in guest/ needs an import above, and an extensionless one a
+// declaration in embedded.d.ts. The files are installed in the guest's
+// /usr/local/lib/cog.
 export const guestFiles: readonly ResourceFile[] = [
   { name: "configure-github-access.sh", text: configureGithubAccess },
   { name: "github-gateway-credential", text: githubGatewayCredential },

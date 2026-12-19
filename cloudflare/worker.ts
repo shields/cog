@@ -183,6 +183,7 @@ export class Outbound extends WorkerEntrypoint<Env, { instanceId: string }> {
 // alarm decides.
 const idleLimit = 3_600_000;
 const checkInterval = 300_000;
+// The platform's longest inactivity timeout, which each alarm sets again.
 const backstop = 21_600_000;
 const lastUseKey = "lastUse";
 // Anything in the container can look like use, so a runaway agent would keep
@@ -313,6 +314,9 @@ export class AgentContainer extends DurableObject<Env> {
     if (!image) {
       throw new Error("container image is missing");
     }
+    // The largest size Cloudflare offers by default. CPU is billed only as it is
+    // used, so the extra cores speed up builds at little cost; memory and disk
+    // are billed while the container runs, which the idle limit bounds.
     container.start({
       image,
       instance: { vcpu: 4, memoryMib: 12_288, diskMb: 20_000 },
@@ -406,6 +410,7 @@ function sessionKey(encoded: string): string {
   return key;
 }
 
+// cog/session-store.ts validObjectPrefix accepts the same prefixes.
 function sessionPrefix(prefix: string): string {
   const segments = prefix.split("/");
   if (

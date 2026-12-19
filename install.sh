@@ -216,6 +216,8 @@ esac
 command -v launchctl >/dev/null || die "macOS launchctl is required"
 
 label=dev.msrl.cog.gateway
+# A model response can stream for minutes, and the gateway finishes its requests
+# in flight on SIGTERM.
 exit_timeout=60
 domain=gui/$UID
 service=$domain/$label
@@ -279,6 +281,7 @@ bun install --frozen-lockfile </dev/null
 mkdir -p "$share" "${link%/*}" "${plist%/*}" "$logs"
 private_dir "$HOME/.local/state/cog"
 private_dir "$HOME/.config/secrets/cog"
+# Seatbelt matches resolved paths, and the gateway cannot create parents.
 real_share=$(real_dir "$share")
 real_state=$(real_dir "$HOME/.local/state/cog")
 real_secrets=$(real_dir "$HOME/.config/secrets/cog")
@@ -313,6 +316,8 @@ for parameter in "${parameters[@]}"; do
 "
     validate_arguments+=(-D "$parameter")
 done
+# The plist's PATH makes openssl /usr/bin/openssl, the only other program the
+# profile lets the daemon run.
 cat >"$plist_dir/$label.plist" <<EOF
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -351,7 +356,9 @@ ${xml_arguments}        <string>$(xml "$real_share/cog")</string>
 EOF
 plutil -lint "$plist_dir/$label.plist" >/dev/null || die "the generated LaunchAgent plist is invalid"
 
-# The pull runs the CLI, which is not sandboxed, so this agent has no profile.
+# The pull runs the CLI, which is not sandboxed, so this agent has no profile;
+# the gateway's profile needs no rule for STATE/sessions/ because the daemon
+# never touches it.
 # launchd gives agents a bare PATH, which lacks the directory of limactl.
 sessions_path=/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin
 lima_path=$(command -v limactl)

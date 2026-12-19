@@ -85,6 +85,8 @@ const readLimits = { maxBytes: maxObjectBytes, timeout: 300_000 };
 // one transcript, and the rest waits for the next.
 const vmBudget = 600_000;
 
+// An upload overwrites, so progress lost in a crash costs only sending the
+// file again.
 const saveInterval = 5000;
 
 const stamp = (date: Date): string =>
@@ -228,6 +230,8 @@ async function pullVm(
       }
       started++;
       const content = await deps.lima.readHomeFile(name, relative, readLimits);
+      // The file is gone: an agent deletes sessions and Codex compresses
+      // rollouts. Any other failed read throws and ends the VM's pull.
       if (content === null) {
         continue;
       }
@@ -243,6 +247,9 @@ async function pullVm(
         dirty = true;
         continue;
       }
+      // R2 keeps no versions and the Worker has no delete route, so content
+      // that is shorter than what was uploaded goes to a key of its own
+      // instead of overwriting the longer object.
       let versioned = record?.key;
       if (record !== undefined && part.length < record.uploaded) {
         versioned = objectKey(

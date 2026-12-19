@@ -103,7 +103,9 @@ provision:
       fi
 
       # Only the rootless daemon runs, and the packages start the system
-      # services as they are installed unless those are masked first.
+      # services as they are installed unless those are masked first. The mask
+      # must come from systemctl, since the packages' deb-systemd-helper leaves
+      # such a mask alone.
       if [ ! -x /usr/bin/dockerd-rootless-setuptool.sh ]; then
         systemctl mask docker.service docker.socket containerd.service
         curl -fsSLo /usr/share/keyrings/docker.asc https://download.docker.com/linux/debian/gpg
@@ -166,10 +168,12 @@ provision:
   # some later package installs one, so the driver is named. Docker's own
   # resolver, which serves every network but the default bridge, otherwise
   # asks systemd-resolved, which answers from /etc/hosts: a name that the
-  # gateway setup maps to 127.0.0.1 would be the container itself. Lima's own
-  # boot script enables lingering, which keeps the daemon and its containers
-  # running with no session open, and lets every user bind a port below 1024;
-  # the probe checks both.
+  # gateway setup maps to 127.0.0.1 would be the container itself. This
+  # ExecStart must follow the one dockerd-rootless-setuptool.sh writes. Lima's
+  # own boot script (20-rootless-base.sh) delegates the cgroup controllers,
+  # gives the user subuid and subgid ranges, enables lingering, which keeps the
+  # daemon and its containers running with no session open, and lets every user
+  # bind a port below 1024; the probe checks the last two.
   - mode: system
     script: |
       #!/bin/bash
@@ -181,9 +185,14 @@ provision:
       ExecStart=
       ExecStart=/usr/bin/dockerd-rootless.sh --dns 192.168.5.2
       EOF
+      # SSH reads /etc/environment when a connection opens, and Lima's first
+      # connection opens before this runs, so DOCKER_HOST applies from the next
+      # boot; the probe relies on the CLI's rootless context instead.
       docker_host='DOCKER_HOST=unix:///run/user/{{.UID}}/docker.sock'
       grep -qxF "$docker_host" /etc/environment 2>/dev/null || echo "$docker_host" >>/etc/environment
 
+  # Runs on every boot of every clone, so it sets up only while the unit is not
+  # enabled.
   - mode: user
     script: |
       #!/bin/bash

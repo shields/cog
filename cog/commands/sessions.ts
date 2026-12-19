@@ -68,6 +68,8 @@ export type SessionsContext = Pick<Context, "config" | "env" | "lima"> & {
 
 export const staleAfter = 45 * 60_000;
 
+// Reads the gateway database directly, since State has no accessor that
+// includes disabled rows.
 function latest(
   context: SessionsContext,
 ): (name: string) => RegisteredInstance | null {
@@ -158,6 +160,8 @@ async function keyCommand(
       }
       const identity = await generateIdentity();
       const recipient = await recipientOf(identity);
+      // The identity goes first: a kill between the two steps must not leave
+      // an archive that is on with a key that nobody holds.
       await keychain.store(identity);
       writeRecipient(config, recipient);
       say(recipient);

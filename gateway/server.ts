@@ -1057,6 +1057,7 @@ export class Gateway {
     this.listeners.clear();
     this.admin = null;
     await this.awaitHandlers();
+    // Refreshes and revokes in flight finish within launchd's 60 seconds.
     await this.codex?.settled();
     for (const agent of this.agents.values()) {
       agent.destroy();
@@ -1188,6 +1189,8 @@ export class Gateway {
               ? await this.lendCodex(request)
               : this.credentialFor(model, instanceId, requestModel);
           if (model.credential === "login") {
+            // A lend can wait up to 45 seconds for a refresh, long enough for
+            // the VM to be revoked meanwhile.
             const lent = this.state.byId(instanceId);
             if (!lent || lent.disabled) {
               throw new PolicyError("VM access has been revoked");
@@ -1699,6 +1702,7 @@ export class Gateway {
         ? {}
         : { userAgent: incoming.headers["user-agent"] }),
     });
+    // Codex retries a 503, which a 401 reaching the guest would not get.
     return status === 401
       ? {
           status: 503,

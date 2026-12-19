@@ -53,7 +53,10 @@ export interface Locations {
   proxyCa: string;
 }
 
-// HOME comes from the environment, not from the passwd entry.
+// HOME comes from the environment, not from the passwd entry. The sockets are
+// on the internal disk, not in the Lima directory, which may be on an external
+// volume: macOS asks for consent to access a removable volume for each newly
+// built gateway, and the gateway cannot listen until it is answered.
 export function locations(env: Env): Locations {
   const root = env.COG_ROOT;
   if (root) {
@@ -209,6 +212,8 @@ async function adminRequest(
           }
         });
         response.on("end", () => {
+          // Only a 200 keeps its body, so a Codex removal or rename that fails
+          // still answers 200, with a JSON result.
           if (response.statusCode === 200) {
             resolve(Buffer.concat(chunks).toString("utf8"));
           } else if (response.statusCode === 404) {
