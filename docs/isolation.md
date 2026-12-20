@@ -94,11 +94,11 @@ such file and keep their sandboxed, prompting behavior.
 - Claude Code gets `/etc/claude-code/managed-settings.json`, which no other
   settings file overrides. It starts in `bypassPermissions` mode and disables
   the sandbox. Managed settings are the only source of permission rules and
-  hooks, since ask rules still prompt in that mode. The ask rules (package
-  installs) and `dependency_guard.py` therefore do not apply, and neither do
-  hooks from a project's own `.claude/settings.json`. In dotfiles' `c`, the
-  usual `--permission-mode=auto` and sandbox settings are left out, because they
-  would override managed settings.
+  hooks, since ask rules still prompt in that mode. The ask rules of dotfiles'
+  `.claude/settings.json` (installs that change the machine) therefore do not
+  apply, and neither do hooks from a project's own `.claude/settings.json`. In
+  dotfiles' `c`, the usual `--permission-mode=auto` and sandbox settings are
+  left out, because they would override managed settings.
 - Codex gets `/etc/codex/config.toml` with `approval_policy = "never"` and
   `default_permissions = ":danger-full-access"`, and a rules file that forbids
   `gh api` write methods. `~/.codex/config.toml` overrides any key it sets, so
