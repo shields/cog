@@ -256,6 +256,15 @@ build` type-checks and compiles `build/cog`. Both it and `install.sh` compile
   - A lend can wait for a refresh of up to 45 seconds, and a revoke can take 10.
     The revoked check runs again after a lend, and `shutdown()` waits for
     `codex.settled()`, all inside the LaunchAgent's `ExitTimeOut` of 60 seconds.
+    `shutdown()` cuts every connection of the VM and admin servers and the Mac
+    proxy's tunnels `stopDeadline` (10 seconds) after it begins, so that a
+    request that never finishes cannot hold it past `ExitTimeOut` and lose its
+    audit row. A refresh that a request starts just before the cut ends by
+    10 + 45 seconds, which `settled()` also waits for, so `stopDeadline` plus 45
+    seconds must stay well under 60. A request cut by it is audited as
+    `interrupted`. A refresh queued behind another one is not covered: a revoke
+    behind a refresh that began just before the cut ends by 10 + 45 + 10
+    seconds.
   - The admin socket serves `GET /codex` (`Control.codex`, with no token or
     account ID) and `POST /codex/remove/NAME` and `POST /codex/rename/OLD/NEW`.
     A route that an older daemon lacks is a 404, which `adminRequest` turns

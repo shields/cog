@@ -113,6 +113,7 @@ export interface GatewayOptions {
   proxyPort?: number;
   proxyConnect?: (host: string) => net.Socket;
   proxyGrace?: number;
+  stopDeadline?: number;
 }
 
 interface ModelCredential {
@@ -147,7 +148,19 @@ const upstreamIdleTimeout = 30_000;
 
 const drainTimeout = 60_000;
 
+class ConnectionClosed extends Error {
+  constructor() {
+    super("the connection closed");
+  }
+}
+
 const proxyGrace = 2000;
+
+// Every connection still open this long after stop() begins is cut, the Mac
+// proxy's tunnels too. A lend that began just before the cut can wait 45 s for
+// a refresh, which codex.settled() then also waits for, so the deadline plus
+// 45 s must leave room inside the LaunchAgent's 60 s ExitTimeOut.
+const stopDeadline = 10_000;
 
 const forwardedHeaders = [
   "accept",
@@ -518,6 +531,14 @@ export class Gateway {
   private proxy: ConnectProxy | null = null;
   private proxyReason: string | null = null;
   private stopped = false;
+  // Connections still in their TLS handshake, and connections with no request
+  // dispatched to a handler (so that bytes of a head may still be coming).
+  private handshaking = new Set<net.Socket>();
+  private quiet = new Set<net.Socket>();
+  private dispatched = new WeakMap<net.Socket, number>();
+  private cuttingQuiet = false;
+  private readonly tokenWaits = new Set<() => void>();
+  private deadlinePassed = false;
   private starting: Promise<void> | null = null;
   private stopping: Promise<void> | null = null;
 
@@ -710,6 +731,8 @@ export class Gateway {
           // pushes up to 2 GiB: about an hour at 5 Mbit/s.
           requestTimeout: 3_600_000,
           headersTimeout: 60_000,
+          // The handshake of a relay on a local socket takes milliseconds.
+          handshakeTimeout: 10_000,
         },
         (request, response) => {
           // A connection that Bun hands over after the close has not been
@@ -717,9 +740,11 @@ export class Gateway {
           if (this.stopped) {
             response.setHeader("connection", "close");
           }
+          this.dispatch(request, response);
           this.track(this.handle(instance.id, request, response));
         },
       );
+      this.watch(server, true);
       await new Promise<void>((resolve, reject) => {
         server.once("error", reject);
         server.listen(instance.socket, () => {
@@ -814,6 +839,7 @@ export class Gateway {
       rmSync(this.options.adminSocket);
     }
     this.admin = http.createServer((request, response) => {
+      this.dispatch(request, response);
       if (request.method === "POST" && request.url === "/sync") {
         this.track(this.sync(response));
       } else if (request.method === "GET" && request.url === "/health") {
@@ -845,6 +871,7 @@ export class Gateway {
         response.writeHead(404).end();
       }
     });
+    this.watch(this.admin, false);
     await new Promise<void>((resolve, reject) => {
       this.admin?.once("error", reject);
       this.admin?.listen(this.options.adminSocket, () => {
@@ -1003,6 +1030,44 @@ export class Gateway {
     }
   }
 
+  private watch(server: net.Server, tls: boolean): void {
+    server.on("connection", (socket: net.Socket) => {
+      (tls ? this.handshaking : this.quiet).add(socket);
+      socket.once("close", () => {
+        this.handshaking.delete(socket);
+        this.quiet.delete(socket);
+      });
+    });
+    if (tls) {
+      server.on("secureConnection", (socket: net.Socket) => {
+        this.handshaking.delete(socket);
+        this.quiet.add(socket);
+      });
+    }
+  }
+
+  // A connection leaves quiet when a request is dispatched and returns when
+  // the last response on it ends.
+  private dispatch(
+    request: http.IncomingMessage,
+    response: http.ServerResponse,
+  ): void {
+    const socket = request.socket;
+    this.quiet.delete(socket);
+    this.dispatched.set(socket, (this.dispatched.get(socket) ?? 0) + 1);
+    response.once("close", () => {
+      const left = (this.dispatched.get(socket) ?? 1) - 1;
+      this.dispatched.set(socket, left);
+      if (left === 0 && !socket.destroyed) {
+        if (this.cuttingQuiet) {
+          socket.destroySoon();
+        } else {
+          this.quiet.add(socket);
+        }
+      }
+    });
+  }
+
   stop(): Promise<void> {
     this.stopped = true;
     this.stopping ??= this.shutdown();
@@ -1026,6 +1091,35 @@ export class Gateway {
       ...serving.map((server) => closeServer(server)),
       ...this.retired.values(),
     ];
+    // A connection that has not finished its handshake carries no request, and
+    // would hold the close back until its handshake timeout.
+    for (const socket of this.handshaking) {
+      socket.destroy();
+    }
+    // A connection that holds half of a request head is not idle, so close()
+    // does not sweep it and never enforces headersTimeout once it has begun. A
+    // head that completes within the grace is dispatched and served, and a
+    // connection that is busy at the end of it is cut once its response ends.
+    const grace = this.options.proxyGrace ?? proxyGrace;
+    const cutQuiet = setTimeout(() => {
+      this.cuttingQuiet = true;
+      for (const socket of this.quiet) {
+        socket.destroy();
+      }
+    }, grace);
+    // A request that has its head and never finishes its body or its response
+    // would otherwise hold the close until launchd kills the daemon, before
+    // the audit rows of the requests in flight are written.
+    const deadline = setTimeout(() => {
+      this.deadlinePassed = true;
+      for (const release of this.tokenWaits) {
+        release();
+      }
+      for (const server of [...serving, ...this.retired.keys()]) {
+        server.closeAllConnections();
+      }
+      void this.proxy?.close();
+    }, this.options.stopDeadline ?? stopDeadline);
     // A close completes only when every connection has ended. Connections
     // that were busy are idle once their handlers finish, and would otherwise
     // stay open until the keep-alive timeout. When nothing was busy, close()
@@ -1052,11 +1146,15 @@ export class Gateway {
     }, this.options.proxyGrace ?? proxyGrace);
     await Promise.all(closes);
     clearTimeout(cut);
+    clearTimeout(cutQuiet);
     await this.proxy?.close(this.options.proxyGrace ?? proxyGrace);
     this.proxy = null;
     this.listeners.clear();
     this.admin = null;
+    // A handler that waits for a token outlives its connection, so the
+    // deadline stays armed until the handlers have finished.
     await this.awaitHandlers();
+    clearTimeout(deadline);
     // Refreshes and revokes in flight finish within launchd's 60 seconds.
     await this.codex?.settled();
     for (const agent of this.agents.values()) {
@@ -1090,6 +1188,27 @@ export class Gateway {
       this.agents.set(key, agent);
     }
     return agent;
+  }
+
+  // A token request can wait up to two minutes for a lock and is tied to no
+  // connection, so the stop deadline must end the wait itself. Each wait has
+  // its own promise, since one that every wait raced would hold a reaction,
+  // and the token it settled with, for each request until the gateway stops.
+  private async untilCut<T>(work: Promise<T>): Promise<T> {
+    const cut = Promise.withResolvers<never>();
+    const release = (): void => {
+      cut.reject(new ConnectionClosed());
+    };
+    this.tokenWaits.add(release);
+    const first = Promise.race([work, cut.promise]);
+    if (this.deadlinePassed) {
+      release();
+    }
+    try {
+      return await first;
+    } finally {
+      this.tokenWaits.delete(release);
+    }
   }
 
   private async awaitHandlers(): Promise<void> {
@@ -1278,7 +1397,7 @@ export class Gateway {
         );
         const token =
           access === "authenticated" && classification.repository !== null
-            ? await this.auth.token(classification.repository)
+            ? await this.untilCut(this.auth.token(classification.repository))
             : null;
         const current = this.state.byId(instanceId);
         if (!current || current.disabled) {
@@ -1330,7 +1449,8 @@ export class Gateway {
     } catch (error) {
       // Reading the body fails with the request's own error when the
       // connection closes before the body ends.
-      const aborted = error === request.errored;
+      const aborted =
+        error === request.errored || error instanceof ConnectionClosed;
       const refusal =
         error instanceof PolicyError || error instanceof ModelUnavailable
           ? error
