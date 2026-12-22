@@ -13,6 +13,7 @@
 # limitations under the License.
 
 import itertools
+import json
 import os
 import plistlib
 import re
@@ -30,6 +31,7 @@ REPO = Path(__file__).resolve().parents[1]
 LABEL = "dev.msrl.cog.gateway"
 DOMAIN = f"gui/{os.getuid()}"
 SERVICE = f"{DOMAIN}/{LABEL}"
+BUN_PACKAGE = "bun-darwin-aarch64"
 SESSIONS_LABEL = "dev.msrl.cog.sessions"
 SESSIONS_SERVICE = f"{DOMAIN}/{SESSIONS_LABEL}"
 
@@ -46,7 +48,13 @@ signal_at() {
     kill -s "${TEST_SIGNAL:-INT}" "$PPID"
 }
 case ${0##*/} in
-    uname) printf '%s\n' "${TEST_OS:-Darwin}" ;;
+    uname)
+        if [[ ${1-} == -sm ]]; then
+            printf '%s arm64\n' "${TEST_OS:-Darwin}"
+        else
+            printf '%s\n' "${TEST_OS:-Darwin}"
+        fi
+        ;;
     sleep)
         printf 'sleep %s\n' "$*" >> "$TEST_STATE/calls"
         signal_at sleep
@@ -68,8 +76,8 @@ case ${0##*/} in
         ;;
     bun)
         [[ $(pwd -P) == "$TEST_REPO" ]] || exit 1
-        if [[ $1 == install ]]; then
-            [[ $# == 2 && $2 == --frozen-lockfile ]] || exit 1
+        if [[ $0 != */node_modules/@oven/*/bin/bun ]]; then
+            [[ $# == 2 && $1 == install && $2 == --frozen-lockfile ]] || exit 1
             printf 'install deps\n' >> "$TEST_STATE/calls"
         else
             [[ $# == 7 && $1 == build && $2 == --compile &&
@@ -206,6 +214,18 @@ class Installation:
         return self.root / "bin"
 
     @property
+    def checkout(self) -> Path:
+        return self.root / "checkout"
+
+    @property
+    def pinned_bun(self) -> Path:
+        return self.pinned_bun_manifest.parent / "bin/bun"
+
+    @property
+    def pinned_bun_manifest(self) -> Path:
+        return self.checkout / "node_modules/@oven" / BUN_PACKAGE / "package.json"
+
+    @property
     def binary(self) -> Path:
         return self.home / ".local/share/cog/cog"
 
@@ -255,7 +275,7 @@ class Installation:
 
     def run(self, *args: str, **overrides: str) -> subprocess.CompletedProcess[str]:
         return subprocess.run(
-            [str(REPO / "install.sh"), *args],
+            [str(self.checkout / "install.sh"), *args],
             cwd=self.root,
             env={
                 "HOME": str(self.home),
@@ -264,7 +284,7 @@ class Installation:
                 "COG_ROOT": str(self.root / "not-the-agent-root"),
                 "COG_BASE": "not a valid base name",
                 "TEST_STATE": str(self.root),
-                "TEST_REPO": str(REPO),
+                "TEST_REPO": str(self.checkout),
                 "TEST_DOMAIN": DOMAIN,
                 "TEST_SERVICE": SERVICE,
                 "TEST_SESSIONS_SERVICE": SESSIONS_SERVICE,
@@ -301,6 +321,7 @@ def installation(tmp_path: Path) -> Installation:
         "cat",
         "chmod",
         "dirname",
+        "jq",
         "ln",
         "mkdir",
         "mktemp",
@@ -310,12 +331,25 @@ def installation(tmp_path: Path) -> Installation:
         "rmdir",
         "sed",
         "tar",
+        "tr",
     ):
         tool = shutil.which(name)
         assert tool is not None
         (result.tools / name).symlink_to(tool)
     (result.tools / "python3").symlink_to(sys.executable)
-    for name in ("limactl", "gitleaks", "git", "gh", "jq", "socat", "openssl"):
+    (result.checkout / "gateway").mkdir(parents=True)
+    _ = shutil.copy(REPO / "install.sh", result.checkout)
+    _ = shutil.copy(REPO / "gateway/gateway.sb", result.checkout / "gateway")
+    result.pinned_bun.parent.mkdir(parents=True)
+    _ = result.pinned_bun.write_text(STUB)
+    result.pinned_bun.chmod(0o755)
+    _ = result.pinned_bun_manifest.write_text(
+        json.dumps({"name": f"@oven/{BUN_PACKAGE}", "version": "1.2.3"})
+    )
+    _ = (result.checkout / "package.json").write_text(
+        json.dumps({"optionalDependencies": {f"@oven/{BUN_PACKAGE}": "1.2.3"}})
+    )
+    for name in ("limactl", "gitleaks", "git", "gh", "socat", "openssl"):
         (result.tools / name).symlink_to(result.tools / "health")
     return result
 
@@ -381,7 +415,7 @@ def test_first_install(installation: Installation) -> None:
             "StandardOutPath": str(installation.logs / f"{LABEL}.out"),
             "StandardErrorPath": str(installation.logs / f"{LABEL}.err"),
         }
-    assert str(REPO) not in installation.plist.read_text()
+    assert str(installation.checkout) not in installation.plist.read_text()
 
 
 def test_reinstall_replaces_the_binary_after_the_label_is_released(
@@ -923,6 +957,26 @@ def test_missing_sandbox_exec_fails_before_installing(
     assert not installation.calls
 
 
+def test_missing_pinned_bun_fails_before_building(installation: Installation) -> None:
+    installation.pinned_bun.unlink()
+    result = installation.run()
+    assert result.returncode == 1
+    assert "bun install did not install the pinned Bun" in result.stderr
+    assert installation.calls == ["install deps"]
+
+
+def test_pinned_bun_of_another_version_fails_before_building(
+    installation: Installation,
+) -> None:
+    _ = installation.pinned_bun_manifest.write_text(
+        json.dumps({"name": f"@oven/{BUN_PACKAGE}", "version": "1.2.2"})
+    )
+    result = installation.run()
+    assert result.returncode == 1
+    assert "bun install did not install the pinned Bun" in result.stderr
+    assert installation.calls == ["install deps"]
+
+
 def test_uninstall_keeps_data_and_does_not_need_bun(installation: Installation) -> None:
     first = installation.run()
     assert first.returncode == 0, first.stderr
@@ -1340,7 +1394,7 @@ def test_sessions_agent_runs_the_pull_on_a_timer_without_the_sandbox(
     }
     assert (installation.root / "loaded-sessions").is_file()
     assert (installation.root / "loaded").is_file()
-    assert str(REPO) not in installation.sessions_plist.read_text()
+    assert str(installation.checkout) not in installation.sessions_plist.read_text()
 
 
 def test_sessions_agent_gets_the_resolved_lima_home(

@@ -46,14 +46,16 @@ DOTFILES_CHECKOUT = {
     "tools/configure_codex.py": "",
 }
 
-BUNX_STUB = """\
+PINNED_BUN_STUB = """\
 #!/bin/bash
 set -euo pipefail
+[[ $1 == x ]] || exit 1
+shift
 if [[ $1 == wrangler && $2 == r2 ]]; then
     printf '%s\\n' "$*" >>"$STUB_LOG/r2-calls"
     exit 0
 fi
-printf '%s\\n' "$@" >"$STUB_LOG/bunx-args"
+printf '%s\\n' "$@" >"$STUB_LOG/pinned-bun-args"
 config=
 secrets=
 while (($#)); do
@@ -85,6 +87,13 @@ BUN_STUB = """\
 #!/bin/bash
 set -euo pipefail
 printf '%s\\n' "$@" >>"$STUB_LOG/bun-args"
+if [[ ${1:-} == install ]]; then
+    build=$(uname -sm | LC_ALL=C tr 'A-Z ' 'a-z-' |
+        sed 's/arm64/aarch64/; s/x86_64/x64/')
+    dir=node_modules/@oven/bun-$build/bin
+    mkdir -p "$dir"
+    cp "$(dirname "$0")/pinned-bun" "$dir/bun"
+fi
 """
 
 
@@ -167,7 +176,7 @@ def world(tmp_path: Path) -> World:
     _ = (home / ".ssh/id_ed25519.pub").write_text("ssh-ed25519 AAAAtest owner\n")
     stubs = base / "stubs"
     stubs.mkdir()
-    for name, text in (("bun", BUN_STUB), ("bunx", BUNX_STUB)):
+    for name, text in (("bun", BUN_STUB), ("pinned-bun", PINNED_BUN_STUB)):
         _ = (stubs / name).write_text(text)
         (stubs / name).chmod(0o755)
     log = base / "log"
@@ -584,7 +593,7 @@ def test_deploy_stages_the_context_and_points_wrangler_at_it(world: World) -> No
     assert "./guest/configure-github-access.sh" in listing
     assert "./guest/throwaway.sh" in listing
     assert "./cloudflare/Dockerfile" not in listing
-    args = (world.log / "bunx-args").read_text().split()
+    args = (world.log / "pinned-bun-args").read_text().split()
     assert args[:5] == [
         "wrangler",
         "deploy",
@@ -603,7 +612,7 @@ def test_deploy_worker_only_stages_no_dotfiles_tree(world: World) -> None:
     result = world.deploy("--worker-only")
     assert result.returncode == 0, result.stderr
     assert not (world.log / "has-dotfiles").exists()
-    args = (world.log / "bunx-args").read_text().split()
+    args = (world.log / "pinned-bun-args").read_text().split()
     assert "--containers-rollout=none" in args
     assert "using the dotfiles checkout" not in result.stdout + result.stderr
 
@@ -611,7 +620,7 @@ def test_deploy_worker_only_stages_no_dotfiles_tree(world: World) -> None:
 def test_deploy_worker_only_takes_no_dotfiles_option(world: World) -> None:
     result = world.deploy("--worker-only", "--dotfiles", str(world.dotfiles))
     assert result.returncode == 2
-    assert not (world.log / "bunx-args").exists()
+    assert not (world.log / "pinned-bun-args").exists()
 
 
 @pytest.mark.parametrize("tree", ["cog", "dotfiles"])
@@ -625,5 +634,5 @@ def test_a_planted_secret_in_either_tree_stops_deploy_before_wrangler(
     result = world.deploy("--dotfiles", str(world.dotfiles))
     assert result.returncode != 0
     assert secret not in result.stdout + result.stderr
-    assert not (world.log / "bunx-args").exists()
+    assert not (world.log / "pinned-bun-args").exists()
     assert not (world.log / "bun-args").exists()

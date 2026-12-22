@@ -43,7 +43,7 @@ jobs:
           enable-cache: false
       - uses: oven-sh/setup-bun@v2.2.0
         with:
-          bun-version: "1.4.5"
+          bun-version-file: package.json
           no-cache: true
       - run: make ci-tools
       - id: setup
