@@ -277,6 +277,16 @@ checkout=$(
 )
 cd -- "$checkout"
 bun install --frozen-lockfile </dev/null
+# The same path as the Makefile's BUN.
+pinned_bun_dir=$checkout/node_modules/@oven/bun-$(uname -sm | LC_ALL=C tr 'A-Z ' 'a-z-' | sed 's/arm64/aarch64/; s/x86_64/x64/')
+pinned_bun=$pinned_bun_dir/bin/bun
+# bun install exits 0 when it cannot fetch an optional dependency, and leaves
+# the package of an earlier pin in place.
+if [[ ! -x $pinned_bun ]] ||
+    ! jq -e --slurpfile installed "$pinned_bun_dir/package.json" \
+        '.optionalDependencies[$installed[0].name] == $installed[0].version' package.json >/dev/null; then
+    die "bun install did not install the pinned Bun"
+fi
 
 mkdir -p "$share" "${link%/*}" "${plist%/*}" "$logs"
 private_dir "$HOME/.local/state/cog"
@@ -297,7 +307,7 @@ trap on_exit EXIT
 trap 'swap_failure="the install was interrupted"; exit 1' HUP INT TERM
 build_dir=$(mktemp -d "$share/.build.XXXXXX")
 plist_dir=$(mktemp -d "${plist%/*}/.cog.XXXXXX")
-bun build --compile --no-compile-autoload-dotenv --no-compile-autoload-bunfig \
+"$pinned_bun" build --compile --no-compile-autoload-dotenv --no-compile-autoload-bunfig \
     cog/main.ts --outfile "$build_dir/cog" </dev/null
 [[ -f $build_dir/cog && -x $build_dir/cog ]] || die "Bun did not produce an executable"
 

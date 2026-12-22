@@ -106,24 +106,30 @@ jq --arg key "$public_key" --arg dockerfile "$stage/tree/cloudflare/Dockerfile" 
     cloudflare/wrangler.jsonc >"$stage/wrangler.jsonc"
 mv "$stage/wrangler.jsonc" cloudflare/wrangler.jsonc
 bun install --frozen-lockfile
+# The same path as install.sh's pinned_bun, in the staged tree.
+pinned_bun=$PWD/node_modules/@oven/bun-$(uname -sm | LC_ALL=C tr 'A-Z ' 'a-z-' | sed 's/arm64/aarch64/; s/x86_64/x64/')/bin/bun
+[[ -x $pinned_bun ]] || {
+    printf '%s\n' 'bun install did not install the pinned Bun' >&2
+    exit 1
+}
 umask 077
 sessions_bucket=$(jq -r '.r2_buckets[] | select(.binding == "SESSIONS") | .bucket_name' cloudflare/wrangler.jsonc)
 [[ -n $sessions_bucket ]] || {
     printf '%s\n' 'wrangler.jsonc has no SESSIONS bucket' >&2
     exit 1
 }
-if ! bucket_info=$(bunx wrangler r2 bucket info "$sessions_bucket" --json 2>&1); then
+if ! bucket_info=$("$pinned_bun" x wrangler r2 bucket info "$sessions_bucket" --json 2>&1); then
     # R2 error 10006: the bucket does not exist.
     if [[ $bucket_info != *10006* ]]; then
         printf '%s\n' "$bucket_info" >&2
         exit 1
     fi
-    bunx wrangler r2 bucket create "$sessions_bucket" --no-update-config
+    "$pinned_bun" x wrangler r2 bucket create "$sessions_bucket" --no-update-config
 fi
 set -- --config cloudflare/wrangler.jsonc --secrets-file "$stage/admin.env"
 if [[ $worker_only == 1 ]]; then
     set -- "$@" --containers-rollout=none
 fi
-bunx wrangler deploy "$@"
+"$pinned_bun" x wrangler deploy "$@"
 printf '%s\n' 'Save the HTTPS URL from Wrangler with cog cloud config HTTPS-WORKER-URL.'
 printf '%s\n' 'Run cog cloud authorize OWNER/REPO for each repository the Worker should serve.'

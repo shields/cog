@@ -26,7 +26,9 @@ limitations under the License.
   rollback, the `.previous` files and the sessions agent are described in
   docs/installing.md ("Rollback", "The sessions agent"); read them before
   changing `install.sh`.
-- **Setup**: `make setup` installs the locked Bun and uv dependencies.
+- **Setup**: `make setup` installs the locked Bun and uv dependencies,
+  including the pinned Bun; any target that runs Bun installs first, so a fresh
+  checkout needs no separate step.
 - **Checks**: `make lint build test`. `COG_FAIL_ON_SKIP=1` makes any skipped
   pytest test fail the run, so a test that needs a tool needs it added to
   `tools/install_ci_tools.sh`, not a skip. Bun and zsh tests have no skip
@@ -40,6 +42,31 @@ limitations under the License.
   after `make ci-tools` (`tools/install_ci_tools.sh`) installs the tools the
   tests need. The script pins Lima with a checksum; bump it by hand.
   `zizmor.yml` audits the workflows.
+- **Bun**: `package.json` pins Bun as the exact optional dependencies
+  `@oven/bun-darwin-aarch64`, `@oven/bun-linux-aarch64` and
+  `@oven/bun-linux-x64`, and `bun install` installs the one for the machine. The
+  Makefile runs it as `$(BUN)` and puts it first on `PATH` for the scripts it
+  runs, and a target that needs Bun depends on `bun-install`, a phony target
+  that runs `bun install` on every make and changes nothing when the install is
+  current. It first checks that `packageManager` equals this machine's
+  `@oven/bun-*` pin in `package.json`, and fails before installing anything
+  otherwise; the frozen lockfile rejects another platform's pin that disagrees
+  with `bun.lock`. It runs `bun install` with the pinned build when that is
+  current and otherwise with a Bun from outside `node_modules`, so that the
+  install never runs a build that may be broken or too old, and it sends the
+  install's report to stderr. It then checks the installed build's version
+  against this platform's pin, so that a download that failed is caught. It does
+  not repair a build whose binary does not run: the check fails with a message
+  to remove `node_modules/@oven/BUILD/package.json` and run make again, then
+  `bun pm cache rm` if that fails. It deletes nothing. `install.sh` computes the
+  same path with `uname`, checks the installed version and compiles with it;
+  `cloudflare/deploy.sh` computes it in its staged tree and runs Wrangler as
+  `"$pinned_bun" x wrangler`. Never add the `bun` package: its binary comes from
+  a postinstall script, which an ignore-scripts setting skips, and the stub it
+  leaves in `node_modules/.bin` shadows Bun. `packageManager` in `package.json`
+  equals the three packages' version and is what CI's `setup-bun` installs to
+  run the first `bun install`. Renovate updates the three packages,
+  `packageManager` and `@types/bun` together.
 
 ## Layout
 
