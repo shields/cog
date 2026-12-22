@@ -80,7 +80,7 @@ case ${0##*/} in
             [[ $# == 2 && $1 == install && $2 == --frozen-lockfile ]] || exit 1
             printf 'install deps\n' >> "$TEST_STATE/calls"
         else
-            [[ $# == 7 && $1 == build && $2 == --compile &&
+            [[ $# == 7 && $1 == compile && $2 == --no-script &&
                 $3 == --no-compile-autoload-dotenv &&
                 $4 == --no-compile-autoload-bunfig &&
                 $5 == cog/main.ts && $6 == --outfile ]] || exit 1

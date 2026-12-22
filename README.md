@@ -275,9 +275,10 @@ follows a file across the move.
 ## Development
 
 `make setup lint build test` is what CI runs, after `make ci-tools`. `make
-build` checks the TypeScript and compiles `build/cog`. To use that binary
-without installing it, run `./build/cog gateway serve` in a separate terminal
-before running `./build/cog new`, and stop it before running `./install.sh`,
-which refuses to install while it answers. `make test-zsh` builds its own test
-executable and tests it with a real gateway daemon and stub Lima commands. See
-AGENTS.md for the layout and the rules for changing the code.
+build` checks the TypeScript and compiles `build/cog` ahead of time. To use
+that binary without installing it, run `./build/cog gateway serve` in a
+separate terminal before running `./build/cog new`, and stop it before running
+`./install.sh`, which refuses to install while it answers. `make test-zsh`
+builds its own test executable and tests it with a real gateway daemon and
+stub Lima commands. See AGENTS.md for the layout and the rules for changing
+the code.

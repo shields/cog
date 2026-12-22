@@ -307,7 +307,8 @@ trap on_exit EXIT
 trap 'swap_failure="the install was interrupted"; exit 1' HUP INT TERM
 build_dir=$(mktemp -d "$share/.build.XXXXXX")
 plist_dir=$(mktemp -d "${plist%/*}/.cog.XXXXXX")
-"$pinned_bun" build --compile --no-compile-autoload-dotenv --no-compile-autoload-bunfig \
+"$pinned_bun" compile --no-script \
+    --no-compile-autoload-dotenv --no-compile-autoload-bunfig \
     cog/main.ts --outfile "$build_dir/cog" </dev/null
 [[ -f $build_dir/cog && -x $build_dir/cog ]] || die "Bun did not produce an executable"
 

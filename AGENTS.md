@@ -72,9 +72,13 @@ limitations under the License.
 
 - `cog/main.ts` dispatches the Lima lifecycle and gateway commands through
   `cog/commands/`; `cog/proc.ts` runs children and handles signals. `make
-build` type-checks and compiles `build/cog`. It and `install.sh` compile with
-  Bun's dotenv and bunfig autoloaders disabled, so that the executable loads no
-  `.env` or `bunfig.toml` from the directory it runs in; keep both flags.
+build` type-checks and compiles `build/cog`. Both it and `install.sh` compile
+  ahead of time with `bun compile`, which type-checks only what `cog/main.ts`
+  imports, so `make build` keeps `bun check` for the tests and `cloudflare/`.
+  Both disable Bun's dotenv and bunfig autoloaders, so that the executable loads
+  no `.env` or `bunfig.toml` from the directory it runs in; keep both flags.
+  Both pass `--no-script`, without which Bun runs a script, a file or a
+  dependency's executable named `compile` in place of its compiler.
   `cog disable NAME` cuts the VM off from the gateway for good: there is no
   enable, and `cog rm NAME` then deletes it. `cog gateway` has only `serve` and
   `health`. The gateway commands use `gateway/control.ts` in-process; the daemon
