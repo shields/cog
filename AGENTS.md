@@ -339,8 +339,11 @@ codex`. `add` runs `codex login` in a `SECRETS/.codex-login-XXXXXXXX`
   system log, since macOS 27 records no sandbox denials. Find the rule a
   failure needs by removing candidates from a copy of the profile and running a
   scratch daemon under `/usr/bin/sandbox-exec` with `COG_ROOT` in a short
-  `/tmp` directory. The Bash tool's own sandbox forbids `sandbox-exec`, Unix
-  sockets and process inspection.
+  `/tmp` directory. Pass the four parameters as resolved paths and start it
+  from `/`, the plist's `WorkingDirectory`: started from the checkout, the
+  daemon dies at startup with only "An unknown error occurred (Unexpected)".
+  The Bash tool's own sandbox forbids `sandbox-exec`, Unix sockets and
+  process inspection.
 - The profile cannot name a remote host, so port 443 anywhere and any DNS name
   stay open, and it cannot hide the daemon's own database, CA key and tokens
   from the daemon. It admits `localhost:17443` for the Mac proxy, which also
