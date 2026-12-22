@@ -91,8 +91,8 @@ public repository. Then check:
   `cog proxy logs` shows `model.claude` rows that name a pool account, and
   `curl -x 'http://[::1]:17443' https://example.com/` (no key) gets a 407. From
   a VM whose nftables table is deleted, `curl -m3 host.lima.internal:17443`
-  still fails. After `cog proxy disable`, `c` on the Mac uses its own login
-  again and nothing listens on the port.
+  still fails. After `cog proxy disable`, `c` and `claude` on the Mac use their
+  own login again and nothing listens on the port.
 - With the Worker deployed and `cog cloud config` run, `cog sessions key new`
   prints a recipient. After `claude -p hi` in a running VM, `cog sessions pull`
   saves its transcript (which runs `guest/list-sessions.sh` in a real guest),

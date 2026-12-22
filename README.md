@@ -65,7 +65,7 @@ install again.
 binary, the profile and the link. It keeps logs, `~/.local/state/cog`,
 `~/.config/secrets/cog`, `~/.config/cog` and the VMs. If `cog proxy enable` has
 run, run `cog proxy disable` first: the kept `proxy-url` makes dotfiles' `c`
-fail, with `cog` gone, until you delete that file.
+and `claude` fail, with `cog` gone, until you delete that file.
 
 A VM made before the gateway's sockets moved to `~/.local/state/cog/sock` loses
 gateway access. When the gateway starts, it disables each such registration and
@@ -235,8 +235,9 @@ See [What is isolated](docs/isolation.md).
 The [contract with dotfiles](docs/dotfiles-contract.md) lists what cog needs
 from a dotfiles checkout, the marker files `/etc/cog-throwaway` and
 `/etc/cog-gateway` that cog writes in a guest and dotfiles reads, what dotfiles
-must do for model access in a guest, what its `c` reads on the Mac from `cog
-proxy enable`, and the `/__cog__/pool` endpoint behind its status line.
+must do for model access in a guest, what its `c` and `claude` read on the Mac
+from `cog proxy enable`, and the `/__cog__/pool` endpoint behind its status
+line.
 
 ## More documentation
 

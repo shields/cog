@@ -67,14 +67,14 @@ writes, so dotfiles cannot turn those two features on there, and
 `setup-model-gateway codex` fails when the file already has another `[features]`
 table.
 
-On the Mac, dotfiles' `c` reads what `cog proxy enable` writes. Where
-`~/.config/secrets/cog/proxy-url` exists, it runs `cog proxy status`, starts
-nothing unless the output begins with `listening `, and then exports
-`HTTPS_PROXY` (the file's content), `NODE_EXTRA_CA_CERTS`
-(`~/.local/state/cog/ca.pem`), `CLAUDE_CODE_OAUTH_TOKEN` (`cog`) and a
-`NO_PROXY` for the loopback names to that `claude` alone. A change to either
-path, to that word of `cog proxy status` or to the placeholder needs the same
-change in dotfiles.
+On the Mac, dotfiles' `c`, and the `claude` function of its shell, read what
+`cog proxy enable` writes. Where `~/.config/secrets/cog/proxy-url` exists, each
+runs `cog proxy status`, starts nothing unless the output begins with
+`listening `, and then exports `HTTPS_PROXY` (the file's content),
+`NODE_EXTRA_CA_CERTS` (`~/.local/state/cog/ca.pem`), `CLAUDE_CODE_OAUTH_TOKEN`
+(`cog`) and a `NO_PROXY` for the loopback names to the `claude` it starts alone.
+A change to either path, to that word of `cog proxy status` or to the
+placeholder needs the same change in dotfiles.
 
 In a pooled session (a Lima guest, or Claude Code on the Mac behind
 `cog proxy`), dotfiles' status line shows the pool instead of asking Anthropic's

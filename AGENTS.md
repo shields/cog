@@ -270,9 +270,10 @@ codex`. `add` runs `codex login` in a `SECRETS/.codex-login-XXXXXXXX`
     sync, which every VM depends on.
   - `cog proxy disable` removes `proxy-url` and `STATE/ca.pem` before it tells
     the daemon, so a daemon that cannot be told leaves nothing usable.
-  - dotfiles' `c` reads the first word of `cog proxy status` (`off` or
-    `listening`) and the `proxy-url` file; a change to either changes the
-    contract in docs/dotfiles-contract.md and dotfiles needs the same change.
+  - dotfiles' `c` and its shell's `claude` read the first word of
+    `cog proxy status` (`off` or `listening`) and the `proxy-url` file; a
+    change to either changes the contract in docs/dotfiles-contract.md and
+    dotfiles needs the same change.
 - Names: the push namespace is `cog/VM-ID/*`; the markers are
   `/etc/cog-throwaway` and `/etc/cog-gateway`; the base is `cog-base`
   (`COG_BASE`); the guest socket is `/tmp/cog-github.sock` and the host sockets
@@ -358,11 +359,11 @@ codex` never passes them in an argument or an environment (the login's
 - The staged dotfiles tree, its history and `guest/` are scanned with gitleaks
   before anything enters a guest.
 - The proxy URL holds a key. cog writes it with `writeSecretFile` and never
-  prints it, passes it or puts it in an environment. dotfiles' `c` exports it as
-  `HTTPS_PROXY` to the Mac's Claude Code, whose children outside its sandbox
-  inherit it: that is the one cog secret in an environment, because a client
-  takes a proxy credential in no other way. The key keeps other users of the Mac
-  out and nothing more; the bind to `::1` is what keeps guests out.
+  prints it, passes it or puts it in an environment. dotfiles' `c` and `claude`
+  export it as `HTTPS_PROXY` to the Mac's Claude Code, whose children outside
+  its sandbox inherit it: that is the one cog secret in an environment, because
+  a client takes a proxy credential in no other way. The key keeps other users
+  of the Mac out and nothing more; the bind to `::1` is what keeps guests out.
 - The end-of-`cog new` check of the guest's shell (`guestExportsCheck` in
   `cog/commands/new.ts`) lets only the fixed words `ca`, `token` and `done`
   leave the guest, never a value, since the token variable could hold a real
@@ -418,8 +419,9 @@ the following here needs the same change in dotfiles, and the reverse:
   cannot turn `apps` and `plugins` on in a gateway guest, and
   `setup-model-gateway codex` refuses a file that already has another
   `[features]` table.
-- On the Mac, what dotfiles' `c` reads: `SECRETS/proxy-url`, `STATE/ca.pem`, the
-  first word of `cog proxy status` (`listening`) and the placeholder `cog`.
+- On the Mac, what dotfiles' `c` and its shell's `claude` read:
+  `SECRETS/proxy-url`, `STATE/ca.pem`, the first word of `cog proxy status`
+  (`listening`) and the placeholder `cog`.
 - The `GET /__cog__/pool` path, the shape of its answer
   (docs/dotfiles-contract.md), the shape of the proxy URL
   (`http://cog:KEY@[::1]:PORT`), the CA copy's place and the marker, which

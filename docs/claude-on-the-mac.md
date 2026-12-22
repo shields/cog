@@ -45,7 +45,8 @@ CLAUDE_CODE_OAUTH_TOKEN      cog
 ```
 
 dotfiles' `c` sets them on a Mac where the file exists, after `cog proxy status`
-has confirmed that the proxy listens. `cog proxy status` prints `listening on
+has confirmed that the proxy listens, and so does a `claude` typed at its shell
+(`command claude` bypasses it). `cog proxy status` prints `listening on
 [::1]:17443 as VM-ID` or `off`, and fails with the reason in any other state:
 the file without the registration or the reverse, a file that cog did not write,
 a port that another program holds, or a CA copy that is not the gateway's CA.
@@ -71,22 +72,26 @@ What this does not do, and what it costs:
   as `mac` and open a tunnel to any host on port 443 that the Mac can reach.
 - Every HTTPS connection of such a session goes through the gateway. Running
   `./install.sh` or stopping the gateway cuts them, and while no gateway runs
-  the session has no HTTPS at all; `c` refuses to start then.
+  the session has no HTTPS at all; `c` and `claude` refuse to start then.
 - Only port 443 is tunnelled. HTTPS on another port fails with 403, and the
   Mac's own addresses with 502 (the installed gateway's profile denies them; a
-  gateway run by hand has no profile), so `c` lists `localhost`, `127.0.0.1` and
-  `::1` in `NO_PROXY`. Claude Code's sandbox sends the connections of the
-  commands it runs on through the proxy as well, whatever their port, so git
-  over ssh from a sandboxed command fails unless `NO_PROXY` names the host,
-  which the sandbox then reaches directly; `c` names `github.com`.
+  gateway run by hand has no profile), so `c` and `claude` list `localhost`,
+  `127.0.0.1` and `::1` in `NO_PROXY`. Claude Code's sandbox sends the
+  connections of the commands it runs on through the proxy as well, whatever
+  their port, so git over ssh from a sandboxed command fails unless `NO_PROXY`
+  names the host, which the sandbox then reaches directly; `c` and `claude` name
+  `github.com`.
 - Another Anthropic client in the session reaches the gateway too, so it works
   only with the placeholder and only if it trusts the gateway's CA, which
   `NODE_EXTRA_CA_CERTS` gives to Node and Bun programs alone. A program with
   its own API key needs `HTTPS_PROXY` unset.
 - A pool token is inference-only, as in a VM, so what Claude Code offers only
   to a claude.ai login, such as Remote Control and Claude in Chrome, is refused
-  in such a session. A `claude` started without the three variables still has
-  the Mac's own login.
+  in such a session. The `claude` of dotfiles' shell takes the proxy with its
+  subcommands too, so those features, `/ultrareview`, `claude attach` and
+  `claude auth` need `command claude`, which starts without the three variables
+  and has the Mac's own login. So does a `claude` that no interactive zsh of
+  dotfiles starts, such as one in a script or an editor.
 - The registration `mac` gets `api.anthropic.com` and nothing else: a request
   for `api.fireworks.ai` or GitHub inside its tunnel is refused, so the proxy's
   key never lends the Mac's Fireworks key or a GitHub token. The Mac's own
