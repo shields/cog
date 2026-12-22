@@ -34,7 +34,7 @@ limitations under the License.
   or `jq` fail when it is missing, so a Mac needs all three on `PATH` too.
   `make lint` also needs the `gh actions-lock` extension, which
   `make actions-lock-install` installs.
-- **Formatting**: `make fmt` runs Prettier, Ruff and shfmt; `make lint` checks
+- **Formatting**: `make fmt` runs `bun fmt`, Ruff and shfmt; `make lint` checks
   them. Markdown wraps at 80 columns.
 - **CI**: `.github/workflows/ci.yml` runs `make lint build test` on ubuntu-26.04
   after `make ci-tools` (`tools/install_ci_tools.sh`) installs the tools the

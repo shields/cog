@@ -14,8 +14,6 @@
 
 .PHONY: setup ci-tools build install test test-bun test-zsh test-python lint lint-ts lint-python lint-shell fmt fmt-check
 
-PRETTIER_SOURCES = .
-
 # Shell scripts to lint and format with shellcheck and shfmt. zsh files
 # (tests/*.zsh) are excluded because neither tool supports zsh.
 SHELL_SOURCES = \
@@ -37,8 +35,8 @@ SHELL_SOURCES = \
 	tools/stage_tree.sh
 
 build:
-	bun run tsc --noEmit
-	bun run tsc --noEmit -p cloudflare/tsconfig.json
+	bun check
+	bun check -p cloudflare/tsconfig.json
 	bun build --compile --no-compile-autoload-dotenv --no-compile-autoload-bunfig cog/main.ts --outfile build/cog
 
 install:
@@ -77,12 +75,12 @@ lint-shell:
 	shellcheck --exclude=SC1091 $(SHELL_SOURCES)
 
 fmt-check:
-	bun run prettier --check $(PRETTIER_SOURCES)
+	bun fmt --check
 	uv run ruff format --check
 	shfmt -i 4 -d $(SHELL_SOURCES)
 
 fmt:
-	bun run prettier --write $(PRETTIER_SOURCES)
+	bun fmt
 	uv run ruff format
 	shfmt -i 4 -w $(SHELL_SOURCES)
 

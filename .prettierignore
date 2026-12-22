@@ -26,3 +26,7 @@ cloudflare/wrangler.jsonc
 .claude/worktrees/
 .worktrees/
 .playwright-mcp/
+
+# Formatted by Ruff.
+.ruff.toml
+pyproject.toml
