@@ -1,6 +1,6 @@
 {
   "type": "module",
-  "packageManager": "bun@1.4.5",
+  "packageManager": "bun@1.5.0",
   "dependencies": {
     "age-encryption": "0.3.1",
     "graphql": "17.1.0",
@@ -9,7 +9,7 @@
   "devDependencies": {
     "@cloudflare/workers-types": "5.20261217.1",
     "@eslint/js": "10.0.1",
-    "@types/bun": "1.4.5",
+    "@types/bun": "1.5.0",
     "eslint": "10.17.0",
     "eslint-config-prettier": "10.2.0",
     "eslint-plugin-unicorn": "81.0.2",
@@ -19,8 +19,8 @@
     "wrangler": "4.176.0"
   },
   "optionalDependencies": {
-    "@oven/bun-darwin-aarch64": "1.4.5",
-    "@oven/bun-linux-aarch64": "1.4.5",
-    "@oven/bun-linux-x64": "1.4.5"
+    "@oven/bun-darwin-aarch64": "1.5.0",
+    "@oven/bun-linux-aarch64": "1.5.0",
+    "@oven/bun-linux-x64": "1.5.0"
   }
 }
