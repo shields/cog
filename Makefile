@@ -65,7 +65,7 @@ SHELL_SOURCES = \
 build: bun-install
 	$(BUN) check
 	$(BUN) check -p cloudflare/tsconfig.json
-	$(BUN) build --compile --no-compile-autoload-dotenv --no-compile-autoload-bunfig cog/main.ts --outfile build/cog
+	$(BUN) compile --no-script --no-compile-autoload-dotenv --no-compile-autoload-bunfig cog/main.ts --outfile build/cog
 
 install:
 	./install.sh

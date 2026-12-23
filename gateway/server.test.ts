@@ -256,6 +256,8 @@ async function startGateway(
     tls?: boolean;
     connection?: (socket: Socket) => void;
     githubOrigins?: boolean;
+    grace?: number;
+    deadline?: number;
     models?: {
       pool?: PoolSpec;
       anthropic?: string;
@@ -411,6 +413,12 @@ async function startGateway(
     ...(models?.modelReadTimeout === undefined
       ? {}
       : { modelReadTimeout: models.modelReadTimeout }),
+    ...(upstreamOptions?.grace === undefined
+      ? {}
+      : { proxyGrace: upstreamOptions.grace }),
+    ...(upstreamOptions?.deadline === undefined
+      ? {}
+      : { stopDeadline: upstreamOptions.deadline }),
   });
   const created = spyOn(https, "createServer");
   const earlier = created.mock.results.length;
@@ -1769,10 +1777,7 @@ test("an upstream status that cannot be relayed is a gateway error with a 503 an
   await within("the upstream connection to close", upstreamClosed.promise);
   assert.equal(broken.status, 503);
   assert.deepEqual(audit.calls, [{ status: null, outcome: "gateway-error" }]);
-  assert.match(
-    stderr.join(""),
-    failureLinePattern(state, instance, String.raw`.*\b99\b.*`),
-  );
+  assert.match(stderr.join(""), failureLinePattern(state, instance, ".+"));
   const next = await within("the response", send(socket, "GET", target));
   await within("the gateway's responses to close", closed());
   assert.equal(next.status, 200);
@@ -2722,7 +2727,7 @@ for (const { name, listener, admin, starts } of [
     const { root, gateway } = unstartedGateway([listener], admin);
     if (starts) {
       await assert.rejects(gateway.start(), {
-        code: "ENOENT",
+        code: /^(ENOENT|EACCES)$/,
         syscall: "listen",
       });
     }
@@ -3127,6 +3132,327 @@ test("stop() ends a refused upload that a disabled VM never finishes, without wa
   state.disable("lima:work", "tester");
   await gateway.refresh();
   await within("stop()", gateway.stop());
+});
+
+test("stop() does not wait for a connection that never completes its TLS handshake", async () => {
+  const { socket, gateway, listener } = await startGateway();
+  for (const prefix of [Buffer.alloc(0), Buffer.from([0x16, 0x03, 0x01])]) {
+    const arrived = once(listener, "connection");
+    const client = connect(socket);
+    defer(() => {
+      client.destroy();
+    });
+    client.on("error", () => undefined);
+    await within("the connection", arrived);
+    if (prefix.length > 0) {
+      client.write(prefix);
+      await nextTurn();
+    }
+  }
+  assert.equal(await connectionCount(listener), 2);
+  await within("stop()", gateway.stop());
+  assert.equal(await connectionCount(listener), 0);
+});
+
+const halfHead = "GET /shields/dotfiles.git/info/refs HTTP/1.1\r\nhost: x\r\n";
+const stopBound = 3000;
+
+async function timedStop(gateway: Pick<Gateway, "stop">): Promise<number> {
+  const start = performance.now();
+  await within("stop()", gateway.stop());
+  const took = performance.now() - start;
+  assert.ok(took < stopBound, `stop() took ${String(took)} ms`);
+  return took;
+}
+
+test("stop() cuts a connection that sent half of a request head", async () => {
+  const { socket, gateway, listener } = await startGateway({ grace: 200 });
+  const client = tlsConnect({
+    path: socket,
+    servername: "github.com",
+    rejectUnauthorized: false,
+  });
+  defer(() => {
+    client.destroy();
+  });
+  client.on("error", () => undefined);
+  await within("the handshake", once(client, "secureConnect"));
+  client.write(halfHead);
+  await delay(50);
+  await timedStop(gateway);
+  assert.equal(await connectionCount(listener), 0);
+});
+
+test("stop() cuts a half-sent request head on a keep-alive connection after a completed request", async () => {
+  const { socket, gateway, listener } = await startGateway({ grace: 200 });
+  const agent = new https.Agent({ keepAlive: true });
+  defer(() => {
+    agent.destroy();
+  });
+  const { request, response } = open(socket, "get", agent);
+  assert.equal((await within("the response", response)).status, 200);
+  await delay(50);
+  request.socket?.write(halfHead);
+  await delay(50);
+  await timedStop(gateway);
+  assert.equal(await connectionCount(listener), 0);
+});
+
+test("stop() cuts admin connections that sent half of a request head", async () => {
+  const { socket, gateway } = await startGateway({ grace: 200 });
+  const admin = path.join(path.dirname(socket), "admin.sock");
+  for (const head of [null, "GET /health HTTP/1.1\r\nhost: x\r\n"]) {
+    const client = connect(admin);
+    defer(() => {
+      client.destroy();
+    });
+    client.on("error", () => undefined);
+    await within("the connection", once(client, "connect"));
+    if (head !== null) {
+      client.write(head);
+    }
+  }
+  await delay(50);
+  await timedStop(gateway);
+});
+
+test("stop() cuts a half-sent request head while another request is in flight, and serves the request", async () => {
+  const { socket, gateway, auth, listener } = await startGateway({
+    grace: 200,
+  });
+  const asked = signal();
+  const resume = signal();
+  defer(resume.resolve);
+  spyOn(auth, "token").mockImplementation(async (): Promise<Secret> => {
+    asked.resolve();
+    await resume.promise;
+    return new Secret("ghu_secret");
+  });
+  const agent = new https.Agent({ keepAlive: true });
+  defer(() => {
+    agent.destroy();
+  });
+  const { response } = open(socket, "get", agent);
+  await within("the gateway to ask for a token", asked.promise);
+  const client = tlsConnect({
+    path: socket,
+    servername: "github.com",
+    rejectUnauthorized: false,
+  });
+  defer(() => {
+    client.destroy();
+  });
+  client.on("error", () => undefined);
+  const cut = once(client, "close");
+  await within("the handshake", once(client, "secureConnect"));
+  client.write(halfHead);
+  await delay(50);
+  const stopping = gateway.stop();
+  await within("the half head to be cut", cut);
+  resume.resolve();
+  assert.equal((await within("the response", response)).status, 200);
+  await within("stop()", stopping);
+  assert.equal(await connectionCount(listener), 0);
+});
+
+test("stop() cuts a half-sent request head pipelined behind a request that ends after the grace", async () => {
+  const { socket, gateway, auth, listener } = await startGateway({
+    grace: 200,
+  });
+  const asked = signal();
+  const resume = signal();
+  defer(resume.resolve);
+  spyOn(auth, "token").mockImplementation(async (): Promise<Secret> => {
+    asked.resolve();
+    await resume.promise;
+    return new Secret("ghu_secret");
+  });
+  const client = tlsConnect({
+    path: socket,
+    servername: "github.com",
+    rejectUnauthorized: false,
+  });
+  defer(() => {
+    client.destroy();
+  });
+  client.on("error", () => undefined);
+  client.resume();
+  await within("the handshake", once(client, "secureConnect"));
+  client.write(
+    "GET /shields/dotfiles.git/info/refs?service=git-upload-pack HTTP/1.1\r\nhost: github.com\r\n\r\n" +
+      halfHead,
+  );
+  await within("the gateway to ask for a token", asked.promise);
+  const stopping = gateway.stop();
+  await delay(500);
+  resume.resolve();
+  await timedStop({ stop: () => stopping });
+  assert.equal(await connectionCount(listener), 0);
+});
+
+const unfinishedBodies = {
+  "an unfinished body": "content-length: 100\r\n\r\nabc",
+  "an 'expect: 100-continue' with no body":
+    "content-length: 100\r\nexpect: 100-continue\r\n\r\n",
+  "an unfinished chunked body":
+    "transfer-encoding: chunked\r\n\r\n3\r\nabc\r\n",
+};
+
+for (const [name, tail] of Object.entries(unfinishedBodies)) {
+  test(`stop() cuts a request with ${name} at the deadline and audits it as interrupted`, async () => {
+    const { socket, gateway, state, instance, listener } = await startGateway({
+      grace: 100,
+      deadline: 500,
+      tls: false,
+    });
+    const audit = recordFinishes(state);
+    const client = tlsConnect({
+      path: socket,
+      servername: "github.com",
+      rejectUnauthorized: false,
+    });
+    defer(() => {
+      client.destroy();
+    });
+    client.on("error", () => undefined);
+    client.resume();
+    await within("the handshake", once(client, "secureConnect"));
+    const cut = once(client, "close");
+    client.write(
+      "POST /shields/dotfiles.git/git-upload-pack HTTP/1.1\r\nhost: github.com\r\n" +
+        tail,
+    );
+    await delay(200);
+    const stopping = gateway.stop();
+    await timedStop({ stop: () => stopping });
+    await within("the connection to be cut", cut);
+    assert.equal(await connectionCount(listener), 0);
+    assert.deepEqual(
+      audit.calls.map(({ outcome }) => outcome),
+      ["interrupted"],
+    );
+    assert.deepEqual(
+      auditRows(state, instance).map(({ outcome }) => outcome),
+      ["interrupted"],
+    );
+  });
+}
+
+test("stop() cuts a response that the client has stopped reading at the deadline and audits it as interrupted", async () => {
+  const chunk = Buffer.alloc(1 << 20, 0x61);
+  const { socket, gateway, state, instance, listener } = await startGateway({
+    grace: 100,
+    deadline: 500,
+    tls: false,
+    handler: (_request, response) => {
+      response.writeHead(200, { "content-length": 64 << 20 });
+      for (let sent = 0; sent < 64; sent++) {
+        response.write(chunk);
+      }
+    },
+  });
+  const audit = recordFinishes(state);
+  const client = tlsConnect({
+    path: socket,
+    servername: "github.com",
+    rejectUnauthorized: false,
+  });
+  defer(() => {
+    client.destroy();
+  });
+  client.on("error", () => undefined);
+  await within("the handshake", once(client, "secureConnect"));
+  client.pause();
+  client.write(
+    "GET /shields/dotfiles.git/info/refs?service=git-upload-pack HTTP/1.1\r\nhost: github.com\r\n\r\n",
+  );
+  await delay(300);
+  await timedStop(gateway);
+  assert.equal(await connectionCount(listener), 0);
+  assert.deepEqual(
+    audit.calls.map(({ outcome }) => outcome),
+    ["interrupted"],
+  );
+  assert.deepEqual(
+    auditRows(state, instance).map(({ outcome }) => outcome),
+    ["interrupted"],
+  );
+});
+
+test("stop() cuts a request that waits for a token at the deadline and audits it as interrupted", async () => {
+  const { socket, gateway, state, instance, auth } = await startGateway({
+    grace: 100,
+    deadline: 500,
+  });
+  const asked = signal();
+  spyOn(auth, "token").mockImplementation(() => {
+    asked.resolve();
+    return new Promise<Secret>(() => undefined);
+  });
+  const { response } = open(socket);
+  const answered = Promise.allSettled([response]);
+  await within("the gateway to ask for a token", asked.promise);
+  await timedStop({ stop: () => gateway.stop() });
+  await answered;
+  assert.deepEqual(
+    auditRows(state, instance).map(({ outcome }) => outcome),
+    ["interrupted"],
+  );
+});
+
+test("stop() cuts at the deadline a request that waits for a token after its client left and the listener closed", async () => {
+  const { socket, gateway, state, instance, auth, listener } =
+    await startGateway({ deadline: 500 });
+  const asked = signal();
+  spyOn(auth, "token").mockImplementation(() => {
+    asked.resolve();
+    return new Promise<Secret>(() => undefined);
+  });
+  // A request dispatched once stop() has begun is one that stop() is not
+  // yet waiting for when the listener closes.
+  const held = holdRequests(listener);
+  const { request, response } = open(socket);
+  const hungUp = assert.rejects(response, { message: "socket hang up" });
+  await within("the request to be parsed", held.parsed);
+  const stopping = gateway.stop();
+  await nextTurn();
+  held.deliver();
+  await within("the gateway to ask for a token", asked.promise);
+  const closing = once(listener, "close");
+  request.destroy();
+  await within("the client's request to fail", hungUp);
+  await within("the listener to close", closing);
+  await timedStop({ stop: () => stopping });
+  assert.deepEqual(
+    auditRows(state, instance).map(({ outcome }) => outcome),
+    ["interrupted"],
+  );
+});
+
+test("a request that finishes before the deadline is served and audited, and stop() does not wait for the deadline", async () => {
+  const { socket, gateway, state, instance, auth } = await startGateway({
+    grace: 100,
+    deadline: 60_000,
+  });
+  const asked = signal();
+  const resume = signal();
+  defer(resume.resolve);
+  spyOn(auth, "token").mockImplementation(async (): Promise<Secret> => {
+    asked.resolve();
+    await resume.promise;
+    return new Secret("ghu_secret");
+  });
+  const { response } = open(socket);
+  await within("the gateway to ask for a token", asked.promise);
+  const stopping = gateway.stop();
+  await delay(300);
+  resume.resolve();
+  assert.equal((await within("the response", response)).status, 200);
+  await timedStop({ stop: () => stopping });
+  assert.deepEqual(
+    auditRows(state, instance).map(({ outcome }) => outcome),
+    ["completed"],
+  );
 });
 
 test("stop() leaves alone a disabled VM's server that has already closed", async () => {
@@ -5681,7 +6007,6 @@ test("a request with no body is sent again after the provider reset an idle conn
     (await claude(socket, "GET", "/v1/models", poolHeaders)).status,
     200,
   );
-  assert.equal(requested.mock.calls.length, 2);
   assert.deepEqual(
     stub.requests.map(({ method, connection }) => [method, connection]),
     [

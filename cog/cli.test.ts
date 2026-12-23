@@ -593,9 +593,9 @@ test("the moved executable ignores dotenv and Bun preloads in the current direct
   const build = spawnSync(
     process.execPath,
     [
-      "build",
+      "compile",
+      "--no-script",
       main,
-      "--compile",
       "--no-compile-autoload-dotenv",
       "--no-compile-autoload-bunfig",
       "--outfile",

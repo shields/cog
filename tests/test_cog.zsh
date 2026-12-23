@@ -457,7 +457,7 @@ ln -s "$HERE/../node_modules" "$BUILD/node_modules"
 
 # The shipping binary must not expose the test's staging fault injection.
 { print -r -- "$(<"$TMPBASE/stage_tree.sh")"; tail -n +2 "$HERE/../tools/stage_tree.sh"; } > "$BUILD/tools/stage_tree.sh"
-bun build --compile --no-compile-autoload-dotenv --no-compile-autoload-bunfig "$BUILD/cog/main.ts" --outfile "$COGBIN"
+bun compile --no-script --no-compile-autoload-dotenv --no-compile-autoload-bunfig "$BUILD/cog/main.ts" --outfile "$COGBIN"
 rm -rf "$BUILD"
 
 DOTFILES="$TMPBASE/dotfiles"

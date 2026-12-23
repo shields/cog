@@ -854,8 +854,15 @@ test("a client that keeps its end open after the upstream has ended and reset is
   const client = await tunnel(proxy, "example.com:443", true);
   await client.until(() => client.body().includes("bye"), "the last bytes");
   await new Promise((resolve) => setTimeout(resolve, 400));
-  client.socket.write("late");
-  await client.gone();
+  // The first write after the peer's close may succeed; a later one fails.
+  const writing = setInterval(() => {
+    client.socket.write("late");
+  }, 50);
+  try {
+    await client.gone();
+  } finally {
+    clearInterval(writing);
+  }
 });
 
 test("a client that half-closes after sending still receives the answer", async () => {
