@@ -172,12 +172,14 @@ build` type-checks and compiles `build/cog`. Both it and `install.sh` compile
     install: any command of a build adds its columns when it opens the
     database, so `build/cog` run against the installed gateway's state leaves
     the installed daemon writing to the newer schema.
-  - An audit row's `method` and `path` are the guest's own text, and `cog logs`
-    prints them on a terminal. `State.logDecision` cuts the target at its query
-    or fragment, bounds it and the method, and replaces every character outside
-    visible ASCII in both. Never record a query or a header, which can hold a
-    credential, or a URL that the gateway built for an upstream, which can hold
-    what the guest does not know.
+  - An audit row's `method`, `path` and `refs` are the guest's own text, and
+    `cog logs` prints them on a terminal. `State.logDecision` cuts the target at
+    its query or fragment, bounds it and the method, and replaces every
+    character outside visible ASCII in both. It stores `refs` as they came, and
+    `asciiJson` in `cog/commands/policy.ts` escapes them when they are printed.
+    Never record a query or a header, which can hold a credential, or a URL that
+    the gateway built for an upstream, which can hold what the guest does not
+    know.
   - `gateway/gateway.sb` must keep its `network-outbound` rule for the literal
     `admin.sock`: `Control.daemonListening`, which `cog gateway serve` uses to
     refuse a second daemon, connects there, and Bun reports a connect that the
