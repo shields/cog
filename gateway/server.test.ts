@@ -4470,6 +4470,57 @@ test("a compressed answer reaches the client as the provider's bytes with its co
   assert.equal(stub.requests[0]?.headers["accept-encoding"], "gzip");
 });
 
+test("an audit row holds the method and the path of its request, allowed or denied, and never the query", async () => {
+  const stub = await startModelStub();
+  const { socket, instance, state } = await startGateway({
+    models: { anthropic: stub.origin },
+  });
+  const reply = await claude(
+    socket,
+    "POST",
+    "/v1/messages?beta=made-up",
+    poolHeaders,
+    "{}",
+  );
+  assert.equal(reply.status, 200);
+  const fetched = await send(
+    socket,
+    "GET",
+    "/shields/dotfiles.git/info/refs?service=git-upload-pack",
+  );
+  assert.equal(fetched.status, 200);
+  const denied = await exchange(
+    socket,
+    "api.github.com",
+    rawRequest(
+      "DELETE",
+      "/repos/octocat/Hello-World/git/refs/heads/main?key=made-up#made-up",
+      "api.github.com",
+    ),
+  );
+  assert.equal(Number(denied.split(" ", 2)[1]), 403);
+  const rows = state.logs(instance.id);
+  assert.deepEqual(
+    rows
+      .map(({ allowed, method, path }) => ({ allowed, method, path }))
+      .toSorted((a, b) => compareCodeUnits(a.method ?? "", b.method ?? "")),
+    [
+      {
+        allowed: false,
+        method: "DELETE",
+        path: "/repos/octocat/Hello-World/git/refs/heads/main",
+      },
+      {
+        allowed: true,
+        method: "GET",
+        path: "/shields/dotfiles.git/info/refs",
+      },
+      { allowed: true, method: "POST", path: "/v1/messages" },
+    ],
+  );
+  noSecrets(rows);
+});
+
 test("a client that leaves mid-stream is audited as interrupted and the upstream connection is closed, not reused", async () => {
   const stub = await startModelStub((_request, response, entry) => {
     void entry.ended.then(() => {
@@ -8576,6 +8627,10 @@ test.each([
         .logs(p.mac.id)
         .filter((row) => row.operation === "model.fireworks"),
       [],
+    );
+    assert.deepEqual(
+      p.state.logs(p.mac.id).map((row) => [row.method, row.path]),
+      [[method, target.split("?", 1)[0]]],
     );
     noProxyKeys(reply, p.stderr);
     noKeys(reply, p.stderr);

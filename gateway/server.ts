@@ -1230,6 +1230,8 @@ export class Gateway {
     let logged = false;
     let settlement: Settlement;
     const remaining = bodyIterator(request);
+    const target = request.url ?? "";
+    const method = request.method ?? "";
     try {
       const registered = this.state.byId(instanceId);
       revision = registered?.revision ?? 0;
@@ -1240,8 +1242,6 @@ export class Gateway {
       if (host !== interceptedHost && registered?.name === macInstance) {
         throw new PolicyError(`the Mac's proxy serves only ${interceptedHost}`);
       }
-      const target = request.url ?? "";
-      const method = request.method ?? "";
       const model = modelHostFor(host);
       // Codex falls back to HTTP for a thread whose WebSocket attempt is
       // refused with 426.
@@ -1332,6 +1332,8 @@ export class Gateway {
               ? "anonymous read"
               : (credential?.reason ?? "no credential"),
           revision,
+          method,
+          target,
         });
         logged = true;
         if (route.kind === "health") {
@@ -1422,6 +1424,8 @@ export class Gateway {
           allowed: true,
           reason: access === "anonymous" ? "anonymous read" : "granted",
           revision,
+          method,
+          target,
         });
         logged = true;
         if (isHealthCheck(classification)) {
@@ -1510,6 +1514,8 @@ export class Gateway {
             allowed: false,
             reason: aborted ? "request aborted" : reason,
             revision,
+            method,
+            target,
           });
           this.state.finish(
             requestId,

@@ -134,14 +134,22 @@ the app authorization at GitHub invalidates all its tokens. The gateway keeps
 the rotating refresh tokens on the Mac and never sends them to a VM.
 
 Every request decision is logged with VM ID, repository, operation, permitted
-refs, policy revision, result, upstream status and duration. Headers, bodies and
-raw queries are not logged. Policy changes are separately audited with the actor
-and old/new revision. Request logs are kept for 30 days and policy events for
-one year; requests fail closed if the audit database cannot be written. The
-instance server answers two requests with no row: `GET /__cog__/pool` (see
-[The contract with dotfiles](dotfiles-contract.md)), which a status line asks
-for every half minute, and an `Upgrade` request to `chatgpt.com`, which gets
-a 426.
+refs, policy revision, result, upstream status and duration, and with the
+request's method and path. The path is the request target as the guest wrote it,
+cut at the first `?` or `#` and at 1024 characters, with `?` in place of any
+character outside visible ASCII; a row that an earlier build wrote has `null`
+for both. The path alone can mislead: its `..` segments are not resolved, the
+cut can drop the part that names the endpoint, and a request refused for its
+query shows the path of one that is allowed. The repository and operation are
+the gateway's own reading of the request. Headers, bodies and query strings are
+not logged. Policy changes are separately audited with the actor and old/new
+revision. Request logs are kept for 30 days and policy events for one year;
+requests fail closed if the audit database cannot be written. A request that the
+HTTP server refuses for its request line or headers, such as a malformed one,
+has no row. The instance server answers two others with no row:
+`GET /__cog__/pool` (see [The contract with dotfiles](dotfiles-contract.md)),
+which a status line asks for every half minute, and an `Upgrade` request to
+`chatgpt.com`, which gets a 426.
 
 `cog logs NAME --follow` streams recent entries, and `--all` prints the
 retained history. With `--follow`, a request still in flight is printed with

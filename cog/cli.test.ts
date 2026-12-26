@@ -240,6 +240,8 @@ test("CLI grants and edits apply live and disabled VM logs stay addressable by I
           allowed: true,
           reason: "granted",
           revision: 2,
+          method: "GET",
+          target: "/",
         });
       }
     } finally {
@@ -249,10 +251,23 @@ test("CLI grants and edits apply live and disabled VM logs stay addressable by I
     const history = call(["logs", instance.id, "--all"])
       .trim()
       .split("\n")
-      .map((line) => JSON.parse(line) as { kind: string; vm: string });
+      .map(
+        (line) =>
+          JSON.parse(line) as {
+            kind: string;
+            vm: string;
+            method?: string;
+            path?: string;
+          },
+      );
     assert.equal(history.length, 106);
     assert.ok(history.every((entry) => entry.vm === "lima:trial"));
     assert.equal(history.filter((entry) => entry.kind === "policy").length, 5);
+    assert.ok(
+      history
+        .filter((entry) => entry.kind === "request")
+        .every((entry) => entry.method === "GET" && entry.path === "/"),
+    );
   } finally {
     control.close();
     if (service.exitCode === null && service.signalCode === null) {
