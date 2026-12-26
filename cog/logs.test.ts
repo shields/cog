@@ -63,6 +63,8 @@ function setup() {
       allowed: true,
       reason: "granted",
       revision: 0,
+      method: "GET",
+      target: "/",
     });
   };
   const context = { gateway: () => control } as unknown as Context;

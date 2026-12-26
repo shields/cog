@@ -142,8 +142,10 @@ ten minutes.
 - The gateway keeps the rate-limit readings from the `x-codex-*` response
   headers in memory only, so a restart forgets them.
 
-No token, account ID or text from the provider's error bodies reaches a log, an
-audit row, an admin answer or a message.
+The gateway puts no token, account ID or text from the provider's error bodies
+in a log, an audit row, an admin answer or a message. An audit row also holds
+the path that a guest asked for, where the guest can write anything it knows,
+such as the account's identifiers from `GET /backend-api/wham/usage`.
 
 ## Codex in a VM
 

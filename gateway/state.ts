@@ -52,6 +52,14 @@ export interface AccessLog {
   upstreamStatus: number | null;
   durationMs: number | null;
   outcome: string;
+  // Null in a row that an earlier build wrote.
+  method: string | null;
+  path: string | null;
+}
+
+// A guest writes the text, and `cog logs` prints it on a terminal.
+function bounded(text: string, limit: number): string {
+  return text.slice(0, limit).replaceAll(/[^!-~]/gu, "?");
 }
 
 export interface PolicyEvent {
@@ -140,7 +148,9 @@ export class State {
         revision INTEGER NOT NULL,
         upstream_status INTEGER,
         duration_ms INTEGER,
-        outcome TEXT NOT NULL
+        outcome TEXT NOT NULL,
+        method TEXT,
+        path TEXT
       );
       CREATE INDEX IF NOT EXISTS access_logs_instance_time ON access_logs(instance_id, created_at);
       CREATE INDEX IF NOT EXISTS access_logs_created ON access_logs(created_at);
@@ -159,6 +169,26 @@ export class State {
         estimated INTEGER NOT NULL
       );
     `);
+    // A database that an earlier build made lacks these columns. The first
+    // read takes no write lock, which opening an up-to-date database must not
+    // wait for; the read under the lock sees what another process has added
+    // since.
+    const missing = (): string[] => {
+      const present = new Set(
+        this.db
+          .prepare("SELECT name FROM pragma_table_info('access_logs')")
+          .all()
+          .map((column) => String(column.name)),
+      );
+      return ["method", "path"].filter((column) => !present.has(column));
+    };
+    if (missing().length > 0) {
+      this.transaction(() => {
+        for (const column of missing()) {
+          this.db.exec(`ALTER TABLE access_logs ADD COLUMN ${column} TEXT`);
+        }
+      });
+    }
   }
 
   close(): void {
@@ -449,10 +479,13 @@ export class State {
     allowed: boolean;
     reason: string;
     revision: number;
+    method: string;
+    // Stored without its query or fragment, which can hold a credential.
+    target: string;
   }): void {
     this.db
       .prepare(
-        "INSERT INTO access_logs(id, created_at, instance_id, repository, operation, refs, allowed, reason, revision, outcome) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        "INSERT INTO access_logs(id, created_at, instance_id, repository, operation, refs, allowed, reason, revision, outcome, method, path) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
       )
       .run(
         input.id,
@@ -465,6 +498,8 @@ export class State {
         input.reason,
         input.revision,
         input.allowed ? "unknown" : "denied",
+        bounded(input.method, 32),
+        bounded(input.target.split(/[?#]/u, 1)[0] ?? "", 1024),
       );
   }
 
@@ -505,7 +540,7 @@ export class State {
   ): AccessLog[] {
     const rows = this.db
       .prepare(
-        `SELECT id, created_at, instance_id, repository, operation, refs, allowed, reason, revision, upstream_status, duration_ms, outcome FROM access_logs ${clause}`,
+        `SELECT id, created_at, instance_id, repository, operation, refs, allowed, reason, revision, upstream_status, duration_ms, outcome, method, path FROM access_logs ${clause}`,
       )
       .all(...parameters) as unknown as Record<string, unknown>[];
     return rows.map((row) => ({
@@ -522,6 +557,8 @@ export class State {
         row.upstream_status === null ? null : Number(row.upstream_status),
       durationMs: row.duration_ms === null ? null : Number(row.duration_ms),
       outcome: String(row.outcome),
+      method: row.method === null ? null : (row.method as string),
+      path: row.path === null ? null : (row.path as string),
     }));
   }
 

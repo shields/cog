@@ -229,6 +229,8 @@ test("audit record precedes a request and an interrupted request retains an unkn
       allowed: true,
       reason: "granted",
       revision: 0,
+      method: "GET",
+      target: "/",
     });
     assert.equal(state.logs(instance.id)[0]?.outcome, "unknown");
     state.finish("request-1", 200, 15, "completed");
@@ -297,6 +299,8 @@ test("model requests are audited with no repository, and rows from before the mo
       allowed: true,
       reason: "pool account work",
       revision: 0,
+      method: "GET",
+      target: "/",
     });
     state.finish("model.claude", 429, 12, "completed");
     insertLog(state, "older", Date.now() - day);
@@ -350,6 +354,8 @@ test("a Fireworks model request is audited with its own operation", () => {
       allowed: true,
       reason: "fireworks key",
       revision: 0,
+      method: "GET",
+      target: "/",
     });
     state.finish("model.fireworks", 200, 3, "completed");
     const [row, ...others] = state.logs(instance.id);
@@ -443,6 +449,8 @@ test("rows fetched by ID are the asking VM's, once each, and unknown IDs are ign
         allowed: true,
         reason: "granted",
         revision: 0,
+        method: "GET",
+        target: "/",
       });
     }
     state.finish("c", 200, 4, "completed");
@@ -516,6 +524,136 @@ test("opening a database that lacks the time index adds it and keeps its rows", 
     }
     const again = new State(directory);
     again.close();
+  } finally {
+    rmSync(directory, { recursive: true, force: true });
+  }
+});
+
+test("a row holds the request's method and the path before its query or fragment, bounded and in visible ASCII", () => {
+  withState((state) => {
+    const instance = state.register(
+      "lima:work",
+      path.join(tmpdir(), "work.sock"),
+      "tester",
+    );
+    const stored = (method: string, target: string): unknown[] => {
+      const id = `request-${String(state.logs(instance.id, -1).length)}`;
+      state.logDecision({
+        id,
+        instanceId: instance.id,
+        repository: null,
+        operation: "unknown",
+        refs: [],
+        allowed: false,
+        reason: "denied",
+        revision: 0,
+        method,
+        target,
+      });
+      const [row] = state.logsById(instance.id, [id]);
+      return [row?.method, row?.path];
+    };
+    assert.deepEqual(stored("POST", "/v1/messages?beta=true"), [
+      "POST",
+      "/v1/messages",
+    ]);
+    assert.deepEqual(stored("GET", "/a/b#part?key=made-up"), ["GET", "/a/b"]);
+    assert.deepEqual(stored("GET", "/a?key=made-up#part"), ["GET", "/a"]);
+    assert.deepEqual(stored("GET", "http://user:word@other.example/p?q"), [
+      "GET",
+      "http://user:word@other.example/p",
+    ]);
+    assert.deepEqual(stored("", ""), ["", ""]);
+    assert.deepEqual(stored("G".repeat(33), `/${"a".repeat(2000)}?q`), [
+      "G".repeat(32),
+      `/${"a".repeat(1023)}`,
+    ]);
+    assert.deepEqual(
+      stored("G\u{1B}T", "/a b\u{7F}\u{9B}\u{202E}\u{1F600}\n/c"),
+      ["G?T", "/a?b?????/c"],
+    );
+  });
+});
+
+test("opening a database that lacks the method and path columns adds them, and its rows read back with neither", () => {
+  const directory = mkdtempSync(path.join(tmpdir(), "cog-columns-"));
+  const columns = (state: State): string[] =>
+    state.db
+      .prepare("SELECT name FROM pragma_table_info('access_logs')")
+      .all()
+      .map((column) => String(column.name));
+  try {
+    const legacy = new State(directory);
+    try {
+      insertLog(legacy, "kept", Date.now());
+      legacy.db.exec(
+        "ALTER TABLE access_logs DROP COLUMN method; ALTER TABLE access_logs DROP COLUMN path",
+      );
+      assert.equal(columns(legacy).at(-1), "outcome");
+    } finally {
+      legacy.close();
+    }
+    const reopened = new State(directory);
+    try {
+      assert.deepEqual(columns(reopened).slice(-3), [
+        "outcome",
+        "method",
+        "path",
+      ]);
+      const [row] = reopened.logs("instance");
+      assert.deepEqual([row?.id, row?.method, row?.path], ["kept", null, null]);
+    } finally {
+      reopened.close();
+    }
+    const again = new State(directory);
+    again.close();
+  } finally {
+    rmSync(directory, { recursive: true, force: true });
+  }
+});
+
+test("a database whose columns another process adds first still opens", () => {
+  const directory = mkdtempSync(path.join(tmpdir(), "cog-columns-"));
+  try {
+    const legacy = new State(directory);
+    legacy.db.exec(
+      "ALTER TABLE access_logs DROP COLUMN method; ALTER TABLE access_logs DROP COLUMN path",
+    );
+    legacy.close();
+    const exec = Reflect.get(DatabaseSync.prototype, "exec");
+    let raced = false;
+    spyOn(DatabaseSync.prototype, "exec").mockImplementation(function (
+      this: DatabaseSync,
+      sql: string,
+    ) {
+      if (sql === "BEGIN IMMEDIATE" && !raced) {
+        raced = true;
+        const other = new DatabaseSync(path.join(directory, "state.sqlite"));
+        try {
+          exec.call(
+            other,
+            "ALTER TABLE access_logs ADD COLUMN method TEXT; ALTER TABLE access_logs ADD COLUMN path TEXT",
+          );
+        } finally {
+          other.close();
+        }
+      }
+      exec.call(this, sql);
+    });
+    const state = new State(directory);
+    try {
+      assert.ok(raced);
+      assert.deepEqual(
+        state.db
+          .prepare("SELECT name FROM pragma_table_info('access_logs')")
+          .all()
+          .map((column) => String(column.name))
+          .slice(-2),
+        ["method", "path"],
+      );
+    } finally {
+      state.close();
+    }
   } finally {
     rmSync(directory, { recursive: true, force: true });
   }
@@ -758,6 +896,8 @@ test("every table still takes this build's writes after a later build has added 
       allowed: true,
       reason: "pool",
       revision: 0,
+      method: "GET",
+      target: "/",
     });
     state.savePoolAccount({
       name: "alpha",
