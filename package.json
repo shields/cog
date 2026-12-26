@@ -15,7 +15,7 @@
     "eslint-plugin-unicorn": "81.0.2",
     "jiti": "2.7.0",
     "typescript": "6.0.3",
-    "typescript-eslint": "8.73.0",
+    "typescript-eslint": "8.77.0",
     "wrangler": "4.177.0"
   },
   "optionalDependencies": {
