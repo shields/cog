@@ -723,18 +723,72 @@ test("saved pool accounts that have no stored estimate read as estimated, and th
   }
 });
 
+test("every table still takes this build's writes after a later build has added a column to it", () => {
+  withState((state) => {
+    const tables = state.db
+      .prepare("SELECT name FROM sqlite_schema WHERE type = 'table'")
+      .all()
+      .map((table) => String(table.name));
+    assert.deepEqual(tables.toSorted(compareCodeUnits), [
+      "access_logs",
+      "grants",
+      "instances",
+      "policy_events",
+      "pool_accounts",
+      "pool_hold_estimates",
+      "tailscale_nodes",
+    ]);
+    for (const table of tables) {
+      state.db.exec(`ALTER TABLE ${table} ADD COLUMN later TEXT`);
+    }
+    const instance = state.register("lima:work", "/tmp/work.sock", "tester");
+    state.update(
+      instance.name,
+      0,
+      { "shields/dotfiles": { read: true, pushCogBranches: false } },
+      "tester",
+    );
+    state.beginTailscale(instance.id, "key-1");
+    state.logDecision({
+      id: "request-1",
+      instanceId: instance.id,
+      repository: null,
+      operation: "model.claude",
+      refs: [],
+      allowed: true,
+      reason: "pool",
+      revision: 0,
+    });
+    state.savePoolAccount({
+      name: "alpha",
+      fingerprint: "mark-alpha",
+      heldUntil: 5,
+      holdEstimated: 0,
+      cause: "limit",
+      buckets: "[]",
+    });
+    assert.equal(state.logs(instance.id).length, 1);
+    assert.equal(state.events(instance.id).length, 2);
+    assert.deepEqual(Object.keys(state.grants(instance.id)), [
+      "shields/dotfiles",
+    ]);
+    assert.equal(state.tailscaleNode(instance.name)?.keyId, "key-1");
+    assert.equal(state.poolAccounts()[0]?.holdEstimated, 0);
+  });
+});
+
 test("a stored estimate that is not 0 or 1 is still read, as one that no saved row has", () => {
   const directory = mkdtempSync(path.join(tmpdir(), "cog-state-"));
   const state = new State(directory);
   try {
     state.db.exec(`
-      INSERT INTO pool_accounts VALUES
+      INSERT INTO pool_accounts(name, fingerprint, held_until, cause, buckets) VALUES
         ('a-huge', 'm', 7, 'limit', '[]'), ('b-two', 'm', 7, 'limit', '[]'),
         ('c-half', 'm', 7, 'limit', '[]'), ('d-blank', 'm', 7, 'limit', '[]'),
         ('e-text', 'm', 7, 'limit', '[]'), ('f-blob', 'm', 7, 'limit', '[]'),
         ('g-zero', 'm', 7, 'limit', '[]'), ('h-one', 'm', 7, 'limit', '[]'),
         ('i-none', 'm', 7, 'limit', '[]'), ('j-other-end', 'm', 7, 'limit', '[]');
-      INSERT INTO pool_hold_estimates VALUES
+      INSERT INTO pool_hold_estimates(name, held_until, estimated) VALUES
         ('a-huge', 7, 4611686018427387904), ('b-two', 7, 2), ('c-half', 7, 0.5),
         ('d-blank', 7, ''), ('e-text', 7, 'abc'), ('f-blob', 7, x'00'),
         ('g-zero', 7, 0), ('h-one', 7, 1), ('j-other-end', 8, 0);
@@ -820,7 +874,7 @@ test("a saved hold that no safe integer holds is still read, and the next rewrit
   const state = new State(directory);
   try {
     state.db.exec(
-      "INSERT INTO pool_accounts VALUES ('alpha', 'mark-alpha', 4611686018427387904, 'limit', '[]'), ('bravo', 'mark-bravo', 7, 'limit', '[]')",
+      "INSERT INTO pool_accounts(name, fingerprint, held_until, cause, buckets) VALUES ('alpha', 'mark-alpha', 4611686018427387904, 'limit', '[]'), ('bravo', 'mark-bravo', 7, 'limit', '[]')",
     );
     assert.deepEqual(
       state
