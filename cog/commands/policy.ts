@@ -108,6 +108,17 @@ export async function logs(
   await printLogs(gateway, gateway.findInstance(lookup), mode, options);
 }
 
+// A row's refs are a guest's text, and JSON leaves unescaped what a terminal
+// may act on, such as a C1 control or a bidirectional override. A JSON escape
+// is one UTF-16 code unit, so the pattern has no u flag.
+function asciiJson(value: object): string {
+  return JSON.stringify(value).replaceAll(
+    /[^ -~]/g,
+    (unit) =>
+      String.raw`\u${(unit.codePointAt(0) ?? 0).toString(16).padStart(4, "0")}`,
+  );
+}
+
 export async function printLogs(
   gateway: Pick<Control, "logs">,
   instance: Instance,
@@ -122,7 +133,7 @@ export async function printLogs(
     for (const entry of entries) {
       const pending = entry.kind === "request" && unfinished.has(entry.id);
       if (pending ? entry.durationMs !== null : !seen.has(entry.id)) {
-        options.emit(JSON.stringify({ ...entry, vm: instance.name }));
+        options.emit(asciiJson({ ...entry, vm: instance.name }));
         if (entry.kind === "request") {
           if (entry.durationMs === null) {
             unfinished.add(entry.id);

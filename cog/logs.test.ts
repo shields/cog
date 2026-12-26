@@ -26,6 +26,7 @@ interface Printed {
   outcome: string;
   upstreamStatus: number | null;
   durationMs: number | null;
+  refs: string[];
 }
 
 function nothing(): void {
@@ -53,13 +54,13 @@ function setup() {
     path.join(directory, "t1.sock"),
     "tester",
   );
-  const start = (id: string): void => {
+  const start = (id: string, refs: string[] = []): void => {
     control.state.logDecision({
       id,
       instanceId: instance.id,
       repository: null,
       operation: "model.claude",
-      refs: [],
+      refs,
       allowed: true,
       reason: "granted",
       revision: 0,
@@ -188,4 +189,17 @@ test("logs print the oldest first", async () => {
     requests(lines).map(({ id }) => id),
     ["c", "a", "b"],
   );
+});
+
+test("logs print a character of a ref that a terminal may act on as a JSON escape", async () => {
+  const { start, context } = setup();
+  const refs = ["refs/heads/cog/x\u{7F}\u{9B}2J\u{202E}\u{1F600}\\\u{9B}"];
+  start("a", refs);
+  const lines: string[] = [];
+  await logs(["t1"], context, {
+    emit: (line) => lines.push(line),
+    pause: () => Promise.reject(new Error("no pause")),
+  });
+  assert.match(lines.join(""), /^[ -~]+$/u);
+  assert.deepEqual(requests(lines)[0]?.refs, refs);
 });
