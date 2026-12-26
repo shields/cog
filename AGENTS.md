@@ -162,6 +162,13 @@ build` type-checks and compiles `build/cog`. Both it and `install.sh` compile
   the HTTPS-over-Unix-socket server. `gateway/control.ts` is what the commands
   that administer it share (locations, health, sync, register and its
   rollback, disable, grant, revoke and the policy document).
+  - Every `INSERT` in `gateway/state.ts` names its columns, and a column added
+    to a table must be nullable or have a default: `install.sh`'s rollback
+    restores the previous build, which then writes to the newer schema. A row
+    that the previous build inserts, or rewrites with `INSERT OR REPLACE`, has
+    NULL or the default there, so that value must be safe to read. The build
+    that adds a column must be installed over one that names its columns, or a
+    rollback restores a build whose inserts fail.
   - `gateway/gateway.sb` must keep its `network-outbound` rule for the literal
     `admin.sock`: `Control.daemonListening`, which `cog gateway serve` uses to
     refuse a second daemon, connects there, and Bun reports a connect that the

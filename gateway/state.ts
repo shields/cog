@@ -426,7 +426,9 @@ export class State {
     changes: object,
   ): void {
     this.db
-      .prepare("INSERT INTO policy_events VALUES (?, ?, ?, ?, ?, ?, ?)")
+      .prepare(
+        "INSERT INTO policy_events(id, created_at, actor, instance_id, old_revision, new_revision, changes) VALUES (?, ?, ?, ?, ?, ?, ?)",
+      )
       .run(
         randomUUID(),
         Date.now(),
@@ -450,7 +452,7 @@ export class State {
   }): void {
     this.db
       .prepare(
-        "INSERT INTO access_logs VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, NULL, ?)",
+        "INSERT INTO access_logs(id, created_at, instance_id, repository, operation, refs, allowed, reason, revision, outcome) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
       )
       .run(
         input.id,
@@ -574,7 +576,9 @@ export class State {
 
   savePoolAccount(account: SavedAccount): void {
     this.db
-      .prepare("INSERT OR REPLACE INTO pool_accounts VALUES (?, ?, ?, ?, ?)")
+      .prepare(
+        "INSERT OR REPLACE INTO pool_accounts(name, fingerprint, held_until, cause, buckets) VALUES (?, ?, ?, ?, ?)",
+      )
       .run(
         account.name,
         account.fingerprint,
@@ -583,7 +587,9 @@ export class State {
         account.buckets,
       );
     this.db
-      .prepare("INSERT OR REPLACE INTO pool_hold_estimates VALUES (?, ?, ?)")
+      .prepare(
+        "INSERT OR REPLACE INTO pool_hold_estimates(name, held_until, estimated) VALUES (?, ?, ?)",
+      )
       .run(account.name, account.heldUntil, account.holdEstimated);
   }
 
