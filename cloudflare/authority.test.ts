@@ -263,6 +263,7 @@ test("ungranted repository reads are anonymous, audited, and revoked with the VM
       "git.push",
       "graphql.read",
       "identity.read",
+      "pull.create",
     ] as const) {
       assert.deepEqual(
         await state.allow(instance.id, { repository, operation, refs: [] }),
@@ -282,6 +283,31 @@ test("ungranted repository reads are anonymous, audited, and revoked with the VM
     }),
     { allowed: false, reason: "VM access has been revoked" },
   );
+});
+
+test("a read-only grant allows neither a push nor a pull request", async () => {
+  const state = authority();
+  await state.installAuthorization(authorization());
+  const instance = await state.register("work", "owner");
+  await state.update(
+    instance.id,
+    0,
+    { "shields/dotfiles": { read: true, pushCogBranches: false } },
+    "owner",
+  );
+  for (const [operation, reason] of [
+    ["git.push", "cog-branch pushes are not granted for this repository"],
+    ["pull.create", "pull requests are not granted for this repository"],
+  ] as const) {
+    assert.deepEqual(
+      await state.allow(instance.id, {
+        repository: "shields/dotfiles",
+        operation,
+        refs: [],
+      }),
+      { allowed: false, reason },
+    );
+  }
 });
 
 test("revoking a grant removes credentials while preserving anonymous reads", async () => {

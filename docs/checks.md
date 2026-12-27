@@ -51,9 +51,14 @@ public repository. Then check:
   `cog grant t1 OWNER/REPO` and complete authorization if prompted.
   Check that `gh run list` and `gh run view --log` work.
   A push to `cog/VM-ID/check` now succeeds, including a forced update,
-  a push of more than 1 MiB and a push from a `--depth 1` clone. A push to
-  `main`, a branch deletion, a PR write, and a read of an ungranted private
-  repository fail. `cog logs t1` on the Mac records each decision.
+  a push of more than 1 MiB and a push from a `--depth 1` clone. The `curl`
+  command of those instructions opens a pull request from `cog/VM-ID/check`; if
+  GitHub answers `Resource not accessible by integration`, the app lacks the
+  Pull requests write permission or the installation's owner has not approved
+  it. A push to `main`, a branch deletion, a pull request whose head is `main`
+  or whose base is `cog/VM-ID/check`, a comment on a pull request, and a read of
+  an ungranted private repository fail. `cog logs t1` on the Mac records each
+  decision. Close the pull request and delete its branch at GitHub afterwards.
 - `cog grant t1 OTHER/REPO` adds a grant while the VM runs; revoking it with
   `cog revoke t1 OTHER/REPO` takes effect on the next request.
 - Replacing an expiring access token happens on the Mac on demand. After a

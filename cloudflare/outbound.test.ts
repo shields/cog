@@ -446,7 +446,7 @@ test("unsupported writes and foreign refs are denied before forwarding", async (
   let drained = 0;
   for (const [request, status, type, body] of [
     [
-      new Request("https://api.github.com/repos/shields/dotfiles/pulls", {
+      new Request("https://api.github.com/repos/shields/dotfiles/issues", {
         method: "POST",
         body: "{}",
       }),
@@ -693,6 +693,82 @@ test("GraphQL reads retain their body and mutations are denied", async () => {
     },
   );
   assert.equal(denied.status, 403);
+});
+
+test("a pull request from the VM's own branch is forwarded as the body the Worker built, and no other is", async () => {
+  const events: string[] = [];
+  const head = `cog/${instanceId}/one`;
+  const url = "https://api.github.com/repos/shields/dotfiles/pulls";
+  const forwarded: unknown[] = [];
+  const opened = await handleOutbound(
+    new Request(url, {
+      method: "POST",
+      headers: {
+        authorization: "Bearer guest",
+        "content-type": "application/json; charset=utf-7",
+      },
+      body: `{"head":"main","draft":true,"title":"T","base":"main","head":"${head}"}`,
+    }),
+    instanceId,
+    authority(events),
+    async (request) => {
+      forwarded.push({
+        method: request.method,
+        url: request.url,
+        authorization: request.headers.get("authorization"),
+        type: request.headers.get("content-type"),
+        body: await request.text(),
+      });
+      return Response.json({ number: 7 }, { status: 201 });
+    },
+  );
+  assert.equal(opened.status, 201);
+  assert.deepEqual(forwarded, [
+    {
+      method: "POST",
+      url,
+      authorization: "Bearer upstream-secret",
+      type: "application/json",
+      body: JSON.stringify({ title: "T", head, base: "main", draft: true }),
+    },
+  ]);
+  assert.deepEqual(events, ["allow:pull.create", "finish:completed:201"]);
+
+  const good = { title: "T", head, base: "main" };
+  for (const [method, target, body, reason] of [
+    [
+      "POST",
+      url,
+      { ...good, head: "main" },
+      `pull request head is outside this VM's cog namespace; allowed namespace: cog/${instanceId}/*`,
+    ],
+    [
+      "POST",
+      url,
+      { ...good, head_repo: "shields/dotfiles" },
+      "a pull request may set only title, head, base, body and draft",
+    ],
+    [
+      "POST",
+      "https://api.github.com/repos/shields/other/pulls",
+      good,
+      "repository is not granted to this VM",
+    ],
+    ["PUT", `${url}/1/merge`, {}, "unsupported GitHub API operation"],
+    ["PATCH", `${url}/1`, {}, "unsupported GitHub API operation"],
+  ] as const) {
+    const denied: string[] = [];
+    const response = await handleOutbound(
+      new Request(target, { method, body: JSON.stringify(body) }),
+      instanceId,
+      authority(denied),
+      () => {
+        throw new Error("a denied pull request reached GitHub");
+      },
+    );
+    assert.equal(response.status, 403, reason);
+    assert.equal(denied.at(-2), `deny:${reason}`);
+  }
 });
 
 test("a trailing dot on a GitHub host is denied, not forwarded", async () => {

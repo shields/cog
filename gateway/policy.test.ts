@@ -28,6 +28,7 @@ import {
   parseGrants,
   parsePushCommands,
   PolicyError,
+  pullRequest,
   requireNoGetOrHeadBody,
   rewriteLinks,
   type Classification,
@@ -801,26 +802,21 @@ test("REST reads can be anonymous and API writes have no classification", () => 
     authorize({ read: true, pushCogBranches: false }, read.operation);
   });
   assert.equal(authorize(null, read.operation), "anonymous");
-  assert.throws(() => {
-    classify(
-      {
-        host: "api.github.com",
-        method: "POST",
-        target: "/repos/shields/dotfiles/git/refs",
-      },
-      id,
+  for (const [method, target] of [
+    ["POST", "/repos/shields/dotfiles/git/refs"],
+    ["POST", "/repos/shields/dotfiles/issues"],
+    ["POST", "/repos/shields/dotfiles/issues/1/comments"],
+    ["PATCH", "/repos/shields/dotfiles/pulls/1"],
+    ["POST", "/repos/shields/dotfiles/pulls/1/reviews"],
+    ["PUT", "/repos/shields/dotfiles/pulls/1/merge"],
+    ["PUT", "/repos/shields/dotfiles/pulls/1/update-branch"],
+  ] as const) {
+    assert.throws(
+      () => classify({ host: "api.github.com", method, target }, id),
+      { name: "PolicyError", message: "unsupported GitHub API operation" },
+      `${method} ${target}`,
     );
-  }, /unsupported/);
-  assert.throws(() => {
-    classify(
-      {
-        host: "api.github.com",
-        method: "POST",
-        target: "/repos/shields/dotfiles/pulls",
-      },
-      id,
-    );
-  }, /unsupported/);
+  }
   assert.throws(() => {
     authorize({ read: true, pushCogBranches: false }, "git.push");
   }, /not granted/);
@@ -902,6 +898,7 @@ test("anonymous access covers repository reads without granting writes or identi
     "git.push",
     "graphql.read",
     "identity.read",
+    "pull.create",
   ] as const) {
     assert.throws(() => authorize(null, operation), /not granted/);
   }
@@ -1431,6 +1428,23 @@ test("a body is inspected exactly when classify reads it", () => {
     ["api.github.com", "POST", "/api/graphql", null],
     ["api.github.com", "POST", "/graphql.json", null],
     ["api.github.com", "POST", "/graphqlx", null],
+    ["api.github.com", "POST", "/repos/shields/dotfiles/pulls", "pull"],
+    ["api.github.com", "POST", "/repos/shields/dotfiles/pulls?", "pull"],
+    ["api.github.com", "POST", "/repos/shields/dotfiles/pulls#x", "pull"],
+    ["api.github.com", "POST", "/repos/shields/dotfiles/x/../pulls", "pull"],
+    ["api.github.com", "POST", "/repos/shields/dotfiles/pulls?draft=1", null],
+    ["api.github.com", "POST", "/repos/shields/dotfiles/pulls/", null],
+    ["api.github.com", "POST", "/repos/shields/dotfiles/pulls/1", null],
+    ["api.github.com", "POST", "/repos/shields/dotfiles/pulls/1/merge", null],
+    ["api.github.com", "POST", "/repos/shields/dotfiles/Pulls", null],
+    ["api.github.com", "POST", "/repos/shields/dotfiles/%70ulls", null],
+    ["api.github.com", "POST", "/repos/shields/dotfiles/issues", null],
+    ["api.github.com", "POST", "/repos/shields/pulls", null],
+    ["api.github.com", "POST", "/repositories/1/pulls", null],
+    ["api.github.com", "PUT", "/repos/shields/dotfiles/pulls", null],
+    ["api.github.com", "PATCH", "/repos/shields/dotfiles/pulls", null],
+    ["api.github.com", "GET", "/repos/shields/dotfiles/pulls", null],
+    ["github.com", "POST", "/repos/shields/dotfiles/pulls", null],
     ["api.github.com", "POST", receivePackPath, null],
     ["github.com.", "POST", receivePackPath, null],
     ["uploads.github.com", "POST", "/graphql", null],
@@ -1475,4 +1489,213 @@ test("a push without an inspected body is denied", () => {
       message: "Git push commands were not inspected",
     },
   );
+});
+
+test("a pull request without an inspected body is denied", () => {
+  assert.throws(
+    () =>
+      classify(
+        {
+          host: "api.github.com",
+          method: "POST",
+          target: "/repos/shields/dotfiles/pulls",
+        },
+        id,
+      ),
+    { name: "PolicyError", message: "unsupported GitHub API operation" },
+  );
+});
+
+const pullBody = (fields: unknown): Buffer =>
+  Buffer.from(JSON.stringify(fields));
+const openPull = (body: Uint8Array): Classification =>
+  classify(
+    {
+      host: "api.github.com",
+      method: "POST",
+      target: "/repos/Shields/Dotfiles/pulls",
+      body,
+    },
+    id,
+  );
+
+test("a pull request from the VM's own branch is classified with its head, and needs the push grant", () => {
+  const head = `cog/${id}/fix`;
+  assert.deepEqual(
+    openPull(
+      pullBody({ title: "Fix", head, base: "main", body: "", draft: true }),
+    ),
+    {
+      repository: "shields/dotfiles",
+      operation: "pull.create",
+      refs: [`refs/heads/${head}`],
+    },
+  );
+  assert.equal(
+    authorize({ read: true, pushCogBranches: true }, "pull.create"),
+    "authenticated",
+  );
+  assert.throws(
+    () => authorize({ read: true, pushCogBranches: false }, "pull.create"),
+    {
+      name: "PolicyError",
+      message: "pull requests are not granted for this repository",
+    },
+  );
+});
+
+test("the pull request sent upstream holds only what was checked, one member of each name", () => {
+  const head = `cog/${id}/fix`;
+  const decoded = (text: string): unknown =>
+    JSON.parse(
+      Buffer.from(pullRequest(Buffer.from(text), id).body).toString(),
+    ) as unknown;
+  assert.deepEqual(
+    decoded(
+      `{"head":"cog/${id}/other","title":"Fix","base":"main","head":"${head}"}`,
+    ),
+    { title: "Fix", head, base: "main" },
+  );
+  const rebuilt = Buffer.from(
+    pullRequest(
+      pullBody({ draft: false, body: "B", base: "b", head, title: "T" }),
+      id,
+    ).body,
+  ).toString();
+  assert.equal(
+    rebuilt,
+    JSON.stringify({ title: "T", head, base: "b", body: "B", draft: false }),
+  );
+  assert.throws(
+    () =>
+      pullRequest(
+        Buffer.from(
+          `{"title":"T","base":"main","head":"${head}","head":"main"}`,
+        ),
+        id,
+      ),
+    /outside this VM's cog namespace/,
+  );
+});
+
+test("a pull request with another head, another field or another shape is denied", () => {
+  const head = `cog/${id}/fix`;
+  const good = { title: "T", head, base: "main" };
+  for (const other of [
+    "main",
+    "cog/fix",
+    `cog/${id}`,
+    `cog/${id.replace("0", "1")}/fix`,
+    `Cog/${id}/fix`,
+    `shields:${head}`,
+    `refs/heads/${head}`,
+    `heads/${head}`,
+    ` ${head}`,
+  ]) {
+    assert.throws(
+      () => openPull(pullBody({ ...good, head: other })),
+      {
+        name: "PolicyError",
+        message: `pull request head is outside this VM's cog namespace; allowed namespace: cog/${id}/*`,
+      },
+      other,
+    );
+  }
+  for (const other of [
+    `cog/${id}/`,
+    `cog/${id}/../../main`,
+    `cog/${id}/fix:main`,
+    `cog/${id}/a b`,
+    `cog/${id}/fix\n`,
+    `cog/${id}/fix\u{D800}`,
+  ]) {
+    assert.throws(
+      () => openPull(pullBody({ ...good, head: other })),
+      {
+        name: "PolicyError",
+        message: "pull request head is not a valid Git ref name",
+      },
+      other,
+    );
+  }
+  for (const base of ["main", "release/1.0", "feature/cog/x", "cogs/x"]) {
+    assert.equal(
+      openPull(pullBody({ ...good, base })).operation,
+      "pull.create",
+    );
+  }
+  for (const base of [
+    `cog/${id}/base`,
+    "cog/11111111-89ab-4cde-8fab-0123456789ab/base",
+    "cog/x",
+    `refs/heads/cog/${id}/base`,
+    `heads/cog/${id}/base`,
+    `\u{DC00}cog/${id}/base`,
+    "refs/heads/main",
+    "heads/main",
+    "",
+    " main",
+    "main ",
+    "main\n",
+    "shields:main",
+    "a..b",
+    "main.lock",
+  ]) {
+    assert.throws(
+      () => openPull(pullBody({ ...good, base })),
+      {
+        name: "PolicyError",
+        message: "pull request base must be a branch outside the cog namespace",
+      },
+      base,
+    );
+  }
+  for (const extra of [
+    { head_repo: "shields/dotfiles" },
+    { issue: 1 },
+    { maintainer_can_modify: true },
+    { Head: "main" },
+    { labels: ["automerge"] },
+  ]) {
+    assert.throws(
+      () => openPull(pullBody({ ...good, ...extra })),
+      /may set only title, head, base, body and draft/,
+      JSON.stringify(extra),
+    );
+  }
+  assert.throws(
+    () =>
+      openPull(
+        Buffer.from(
+          `{"title":"T","head":"${head}","base":"main","__proto__":{"issue":1}}`,
+        ),
+      ),
+    /may set only/,
+  );
+  for (const wrong of [
+    { title: 1 },
+    { title: undefined },
+    { head: [head] },
+    { base: null },
+    { base: undefined },
+    { body: null },
+    { body: 1 },
+    { draft: "true" },
+    { draft: null },
+  ]) {
+    assert.throws(
+      () => openPull(pullBody({ ...good, ...wrong })),
+      /needs title, head and base as strings/,
+      JSON.stringify(wrong),
+    );
+  }
+  for (const [text, message] of [
+    ["", /invalid pull request JSON/],
+    [`${JSON.stringify(good)}x`, /invalid pull request JSON/],
+    ["null", /invalid pull request$/],
+    [`[${JSON.stringify(good)}]`, /invalid pull request$/],
+    ['"text"', /invalid pull request$/],
+  ] as const) {
+    assert.throws(() => openPull(Buffer.from(text)), message, text);
+  }
 });

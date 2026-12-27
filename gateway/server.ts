@@ -49,6 +49,7 @@ import {
   isBlockedResponseHeader,
   isHealthCheck,
   PolicyError,
+  pullRequest,
   requireIdentityEncoding,
   requireNoGetOrHeadBody,
   rewriteLinks,
@@ -1432,19 +1433,32 @@ export class Gateway {
           respondReady(response);
           settlement = { upstreamStatus: 200, outcome: "completed" };
         } else {
+          const headers = requestHeaders(
+            request.headers,
+            token,
+            host,
+            classification.operation === "git.read" && method === "POST",
+          );
+          let upstreamBody = body;
+          if (classification.operation === "pull.create") {
+            const rebuilt = Buffer.from(
+              pullRequest(body.buffered, instanceId).body,
+            );
+            headers["content-type"] = "application/json";
+            // requestHeaders copied the guest's Content-Length, which frames
+            // the body that the guest sent and would leave the rest of this
+            // one on a connection that every VM shares.
+            headers["content-length"] = rebuilt.length;
+            upstreamBody = { buffered: rebuilt, remaining: body.remaining };
+          }
           settlement = await this.forward(
             request,
             response,
             host,
             target,
-            requestHeaders(
-              request.headers,
-              token,
-              host,
-              classification.operation === "git.read" && method === "POST",
-            ),
+            headers,
             classification,
-            body,
+            upstreamBody,
           );
         }
       } else {

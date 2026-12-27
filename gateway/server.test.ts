@@ -853,6 +853,221 @@ test("a POST with a query string that the policy refuses is denied without its b
   assert.equal(incoming.length, 0);
 });
 
+test("a pull request from the VM's own branch reaches GitHub as the body the gateway built, and no other does", async () => {
+  const seen: unknown[] = [];
+  const { socket, instance, state } = await startGateway({
+    handler: (request, response) => {
+      const chunks: Buffer[] = [];
+      request.on("data", (chunk: Buffer) => {
+        chunks.push(chunk);
+      });
+      request.on("end", () => {
+        seen.push({
+          method: request.method,
+          target: request.url,
+          authorization: request.headers.authorization,
+          type: request.headers["content-type"],
+          length: request.headers["content-length"],
+          transferEncoding: request.headers["transfer-encoding"],
+          body: Buffer.concat(chunks).toString(),
+        });
+        response
+          .writeHead(201, { "content-type": "application/json" })
+          .end('{"number":7}');
+      });
+    },
+  });
+  const head = `cog/${instance.id}/one`;
+  const target = "/repos/shields/dotfiles/pulls";
+  const opened = await send(
+    socket,
+    "POST",
+    target,
+    Buffer.from(
+      `{"head":"main","draft":true,"title":"T","base":"main","head":"${head}"}`,
+    ),
+    "api.github.com",
+    { "content-type": "application/json; charset=utf-7" },
+  );
+  assert.equal(opened.status, 201);
+  assert.equal(opened.body, '{"number":7}');
+  const shorter = JSON.stringify({
+    title: "T",
+    head,
+    base: "main",
+    draft: true,
+  });
+  assert.deepEqual(seen, [
+    {
+      method: "POST",
+      target,
+      authorization: "Bearer ghu_secret",
+      type: "application/json",
+      length: String(shorter.length),
+      transferEncoding: undefined,
+      body: shorter,
+    },
+  ]);
+  const [row] = state.logs(instance.id);
+  assert.equal(row?.repository, "shields/dotfiles");
+  assert.equal(row.operation, "pull.create");
+  assert.deepEqual(row.refs, [`refs/heads/${head}`]);
+  assert.equal(row.allowed, true);
+  assert.equal(row.upstreamStatus, 201);
+
+  const good = { title: "T", head, base: "main" };
+  // Each byte that is not UTF-8 is sent as U+FFFD, which is three, and a
+  // chunked body has no length of its own.
+  const invalid = Buffer.concat([
+    Buffer.from(`{"base":"main","head":"${head}","title":"`),
+    Buffer.alloc(10, 0xff),
+    Buffer.from('"}'),
+  ]);
+  const longer = JSON.stringify({ ...good, title: "\u{FFFD}".repeat(10) });
+  for (const body of [
+    invalid,
+    [invalid.subarray(0, 20), invalid.subarray(20)],
+  ]) {
+    seen.length = 0;
+    assert.equal(
+      (await send(socket, "POST", target, body, "api.github.com")).status,
+      201,
+    );
+    assert.equal(
+      (
+        await send(
+          socket,
+          "GET",
+          "/repos/shields/dotfiles",
+          [],
+          "api.github.com",
+        )
+      ).status,
+      201,
+    );
+    assert.deepEqual(
+      seen.map((request) => {
+        const {
+          method,
+          length,
+          transferEncoding,
+          body: sent,
+        } = request as {
+          method: string;
+          length: string | undefined;
+          transferEncoding: string | undefined;
+          body: string;
+        };
+        return { method, length, transferEncoding, sent };
+      }),
+      [
+        {
+          method: "POST",
+          length: String(Buffer.byteLength(longer)),
+          transferEncoding: undefined,
+          sent: longer,
+        },
+        {
+          method: "GET",
+          length: undefined,
+          transferEncoding: undefined,
+          sent: "",
+        },
+      ],
+    );
+  }
+  seen.length = 1;
+  for (const [method, path, body, headers, reason] of [
+    [
+      "POST",
+      target,
+      { ...good, head: "main" },
+      {},
+      `pull request head is outside this VM's cog namespace; allowed namespace: cog/${instance.id}/*`,
+    ],
+    [
+      "POST",
+      target,
+      { ...good, issue: 1 },
+      {},
+      "a pull request may set only title, head, base, body and draft",
+    ],
+    [
+      "POST",
+      target,
+      { ...good, base: `cog/${instance.id}/two` },
+      {},
+      "pull request base must be a branch outside the cog namespace",
+    ],
+    [
+      "POST",
+      target,
+      good,
+      { "content-encoding": "gzip" },
+      "encoded request bodies are unsupported",
+    ],
+    [
+      "POST",
+      "/repos/shields/other/pulls",
+      good,
+      {},
+      "repository is not granted to this VM",
+    ],
+    ["PUT", `${target}/1/merge`, {}, {}, "unsupported GitHub API operation"],
+    ["PATCH", `${target}/1`, {}, {}, "unsupported GitHub API operation"],
+    [
+      "POST",
+      `${target}/1/comments`,
+      good,
+      {},
+      "unsupported GitHub API operation",
+    ],
+  ] as const) {
+    const refused = await send(
+      socket,
+      method,
+      path,
+      Buffer.from(JSON.stringify(body)),
+      "api.github.com",
+      headers,
+    );
+    assert.equal(refused.status, 403, reason);
+    assert.equal(state.logs(instance.id)[0]?.reason, reason);
+  }
+  const large = await send(
+    socket,
+    "POST",
+    target,
+    Buffer.from(JSON.stringify({ ...good, body: "x".repeat(1_048_576) })),
+    "api.github.com",
+  );
+  assert.equal(large.status, 403);
+  assert.equal(
+    state.logs(instance.id)[0]?.reason,
+    "request prefix is too large",
+  );
+
+  state.update(
+    "lima:work",
+    1,
+    { "shields/dotfiles": { read: true, pushCogBranches: false } },
+    "tester",
+  );
+  const readOnly = await send(
+    socket,
+    "POST",
+    target,
+    Buffer.from(JSON.stringify(good)),
+    "api.github.com",
+  );
+  assert.equal(readOnly.status, 403);
+  assert.equal(
+    state.logs(instance.id)[0]?.reason,
+    "pull requests are not granted for this repository",
+  );
+  assert.equal(seen.length, 1);
+});
+
 test("a GraphQL body past the inspection limit is denied while it is being read", async () => {
   const { socket, instance, incoming, state } = await startGateway();
   const refused = await send(

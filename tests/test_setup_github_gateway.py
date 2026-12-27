@@ -108,6 +108,21 @@ def test_managed_push_instructions(guest: Path) -> None:
     )
     assert claude.stat().st_mode & 0o777 == codex.stat().st_mode & 0o777 == 0o644
 
+    curl = guest / "lib/curl"
+    _ = curl.write_text('#!/bin/sh\nfor url; do :; done\necho "$url"\ncat\n')
+    curl.chmod(0o755)
+    command = [line for line in instructions.splitlines() if line.startswith("    ")]
+    opened = run(guest, "bash", "-c", "\n".join(command))
+    assert opened.returncode == 0, opened.stderr
+    url, _, body = opened.stdout.partition("\n")
+    assert url == "https://api.github.com/repos/OWNER/REPO/pulls"
+    assert json.loads(body) == {
+        "title": "TITLE",
+        "body": "BODY",
+        "base": "main",
+        "head": f"cog/{vm_id}/NAME",
+    }
+
     invalid = run(guest, "bash", str(installer), "cloudflare")
     assert invalid.returncode != 0
     assert "expected the VM instance ID" in invalid.stderr
