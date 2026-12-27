@@ -306,8 +306,25 @@ codex`. `add` runs `codex login` in a `SECRETS/.codex-login-XXXXXXXX`
   `cog cloud config` and the admin token file written by `cloudflare/deploy.sh`.
   It refuses redirects and does not depend on the checkout.
   `gateway/policy.ts` defines both built-in grant profiles. `pushCogBranches`
-  enables pushes in a persisted grant. `cog new` reads public repositories
-  anonymously and grants read-only access to a private checkout.
+  enables pushes and the opening of a pull request in a persisted grant.
+  `cog new` reads public repositories anonymously and grants read-only access
+  to a private checkout.
+- `pullRequest` in `gateway/policy.ts` checks the one GitHub API write that a
+  VM may make, `POST /repos/OWNER/REPO/pulls` (operation `pull.create`), and
+  builds the body that both backends send in place of the guest's.
+  docs/github-access.md, "Pull requests", describes it. The rules for changing
+  it:
+  - Never forward the guest's bytes on this route. GitHub may read them
+    differently from `JSON.parse`, and a member that the check did not see,
+    such as `issue` or `head_repo`, does something else.
+  - `gateway/server.ts` copies the guest's `Content-Length` and `Content-Type`
+    for every GitHub request, so this route replaces both; the length of the
+    guest's body is not the length of the one sent.
+  - The base stays a branch that no VM can push to. A VM that owned the base
+    would get its pull request marked as merged by pushing to it.
+  - A change to what the route accepts needs the same change in
+    `guest/install-push-instructions.sh`, which tells the agents how to call
+    it.
 - `gateway/proxy.ts` is the proxy for the Claude Code that runs on the Mac,
   which `cog proxy` (`cog/commands/proxy.ts`) administers;
   docs/claude-on-the-mac.md describes it. The rules for changing it:

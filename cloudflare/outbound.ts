@@ -21,6 +21,7 @@ import {
   isHealthCheck,
   namesGitHubHost,
   PolicyError,
+  pullRequest,
   requireIdentityEncoding,
   requireNoGetOrHeadBody,
   rewriteLinks,
@@ -180,6 +181,7 @@ function upstreamRequest(
   url: URL,
   token: Secret | null,
   forwardEncoding: boolean,
+  rebuilt: Uint8Array<ArrayBuffer> | null,
 ): Request {
   const headers = new Headers();
   for (const name of forwardedHeaders) {
@@ -200,10 +202,13 @@ function upstreamRequest(
         : `Bearer ${token.reveal()}`,
     );
   }
+  if (rebuilt !== null) {
+    headers.set("content-type", "application/json");
+  }
   return new Request(url.href, {
     method: request.method,
     headers,
-    body: initBody(request),
+    body: rebuilt ?? initBody(request),
     redirect: "manual",
   });
 }
@@ -310,6 +315,9 @@ export async function handleOutbound(
           ? null
           : allowed.token,
         classification.operation === "git.read" && request.method === "POST",
+        classification.operation === "pull.create"
+          ? pullRequest(body ?? new Uint8Array(), instanceId).body
+          : null,
       ),
     );
     await authority.finish(

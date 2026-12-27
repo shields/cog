@@ -39,6 +39,7 @@ export type Operation =
   | "api.read"
   | "identity.read"
   | "graphql.read"
+  | "pull.create"
   | "public.read"
   | "model.claude"
   | "model.fireworks"
@@ -89,6 +90,7 @@ const webHost = /^github\.com\.*$/i;
 const githubHost = /^(?:api\.)?github\.com\.*$/i;
 const webRoute = /^\/([A-Za-z0-9_.-]+)\/([A-Za-z0-9_.-]+)(?:\/|$)/;
 const restRoute = /^\/repos\/([A-Za-z0-9_.-]+)\/([A-Za-z0-9_.-]+)(?:\/|$)/;
+const pullsRoute = /^\/repos\/([A-Za-z0-9_.-]+)\/([A-Za-z0-9_.-]+)\/pulls$/;
 const repositoryIdLink =
   /<https:\/\/api\.github\.com\/repositories\/\d+(?=[/?>])/g;
 const decoder = new TextDecoder();
@@ -263,10 +265,14 @@ export function requireIdentityEncoding(
 
 // The names that git check-ref-format rejects for a ref that begins with refs/.
 // The cog-namespace test is a prefix test, which admits
-// refs/heads/cog/ID/../../main.
+// refs/heads/cog/ID/../../main. A lone surrogate, which a JSON string can hold,
+// has no UTF-8 form, and parsers differ on the character they read for it.
 export function isValidRefName(ref: string): boolean {
-  return !/[\0-\u{20}\u{7F}~^:?*[\\]|\.\.|@\{|\/\/|\/$|\.$|\/\.|\.lock(?:\/|$)/u.test(
-    ref,
+  return (
+    ref.isWellFormed() &&
+    !/[\0-\u{20}\u{7F}~^:?*[\\]|\.\.|@\{|\/\/|\/$|\.$|\/\.|\.lock(?:\/|$)/u.test(
+      ref,
+    )
   );
 }
 
@@ -525,6 +531,76 @@ export function graphqlRepository(body: Uint8Array): string {
   return [...repositories][0] ?? "";
 }
 
+const pullRequestFields = new Set(["title", "head", "base", "body", "draft"]);
+
+// The body to send upstream is built here and is never the guest's bytes,
+// which GitHub's parser could read differently from this one: which of two
+// members of one name counts, for example.
+export function pullRequest(
+  body: Uint8Array,
+  instanceId: string,
+): { ref: string; body: Uint8Array<ArrayBuffer> } {
+  let input: unknown;
+  try {
+    input = JSON.parse(decoder.decode(body)) as unknown;
+  } catch {
+    throw new PolicyError("invalid pull request JSON");
+  }
+  if (!input || typeof input !== "object" || Array.isArray(input)) {
+    throw new PolicyError("invalid pull request");
+  }
+  if (Object.keys(input).some((name) => !pullRequestFields.has(name))) {
+    throw new PolicyError(
+      "a pull request may set only title, head, base, body and draft",
+    );
+  }
+  const {
+    title,
+    head,
+    base,
+    body: text,
+    draft,
+  } = input as Record<string, unknown>;
+  if (
+    typeof title !== "string" ||
+    typeof head !== "string" ||
+    typeof base !== "string" ||
+    (text !== undefined && typeof text !== "string") ||
+    (draft !== undefined && typeof draft !== "boolean")
+  ) {
+    throw new PolicyError(
+      "a pull request needs title, head and base as strings, and takes body as a string and draft as a boolean",
+    );
+  }
+  const ref = `refs/heads/${head}`;
+  if (!ref.startsWith(cogPrefix(instanceId))) {
+    throw new PolicyError(
+      `pull request head is outside this VM's cog namespace; allowed namespace: cog/${instanceId}/*`,
+    );
+  }
+  if (!isValidRefName(ref)) {
+    throw new PolicyError("pull request head is not a valid Git ref name");
+  }
+  // A VM that could push to the base would get its pull request marked as
+  // merged by pushing the head's commits there, and would write the files
+  // that GitHub reads from the base, such as CODEOWNERS. Git reads heads/NAME
+  // and refs/heads/NAME as the branch NAME too.
+  if (
+    /^(?:cog|heads|refs)\//.test(base) ||
+    !isValidRefName(`refs/heads/${base}`)
+  ) {
+    throw new PolicyError(
+      "pull request base must be a branch outside the cog namespace",
+    );
+  }
+  return {
+    ref,
+    body: encoder.encode(
+      JSON.stringify({ title, head, base, body: text, draft }),
+    ),
+  };
+}
+
 export function namesGitHubHost(hostname: string): boolean {
   return githubHost.test(hostname);
 }
@@ -547,7 +623,7 @@ export function requireNoGetOrHeadBody(
   }
 }
 
-export type InspectedBody = "push" | "graphql";
+export type InspectedBody = "push" | "graphql" | "pull";
 
 // The gateway and the Worker both ask this which body to buffer for a target,
 // so each buffers a body exactly when classify() reads it.
@@ -579,7 +655,13 @@ export function inspectedBody(
       ? "push"
       : null;
   }
-  return url.pathname === "/graphql" ? "graphql" : null;
+  if (url.pathname === "/graphql") {
+    return "graphql";
+  }
+  const pulls = pullsRoute.exec(url.pathname);
+  return pulls && isRepository(`${pulls[1] ?? ""}/${pulls[2] ?? ""}`)
+    ? "pull"
+    : null;
 }
 
 export function classify(
@@ -668,6 +750,14 @@ export function classify(
   if (url.pathname === "/user" && method === "GET" && !url.search) {
     return { repository: null, operation: "identity.read", refs: [] };
   }
+  const pulls = pullsRoute.exec(url.pathname);
+  if (pulls && method === "POST" && !url.search && request.body) {
+    return {
+      repository: normalizeRepository(`${pulls[1] ?? ""}/${pulls[2] ?? ""}`),
+      operation: "pull.create",
+      refs: [pullRequest(request.body, instanceId).ref],
+    };
+  }
   const match = restRoute.exec(url.pathname);
   if (match && (method === "GET" || method === "HEAD")) {
     return {
@@ -733,6 +823,9 @@ export function authorize(grant: Grant | null, operation: Operation): Access {
     throw new PolicyError(
       "cog-branch pushes are not granted for this repository",
     );
+  }
+  if (operation === "pull.create" && !grant.pushCogBranches) {
+    throw new PolicyError("pull requests are not granted for this repository");
   }
   return "authenticated";
 }

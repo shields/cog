@@ -119,7 +119,7 @@ WRITE_METHODS = spellings("post") + spellings("put") + spellings("patch") + spel
 prefix_rule(
     pattern = [GH, "api", ["-X", "--method"], WRITE_METHODS],
     decision = "forbidden",
-    justification = "The user performs all GitHub writes. Use gh api for reads only.",
+    justification = "Use gh api for reads only.",
     match = ["gh api -X POST repos/example/repo/issues", "gh api --method DELETE repos/example/repo/git/refs/heads/x", "/usr/bin/gh api -X PUT repos/example/repo/contents/file", "gh api -X post repos/example/repo/issues", "gh api --method Delete repos/example/repo/issues/1"],
     not_match = ["gh api repos/example/repo/issues", "gh api -X GET repos/example/repo/issues", "gh api -X get repos/example/repo/issues", "gh pr list"],
 )

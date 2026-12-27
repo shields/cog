@@ -253,6 +253,6 @@ export async function grant(
     );
   say(`policy revision ${String(revision)}`);
   say(
-    `cog: ${name} can now ${profile === "cog" ? "read and push cog branches on" : "read"} ${repositories.join(", ")}.`,
+    `cog: ${name} can now ${profile === "cog" ? "read, push cog branches and open pull requests on" : "read"} ${repositories.join(", ")}.`,
   );
 }

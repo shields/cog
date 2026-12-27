@@ -219,8 +219,8 @@ A VM holds no real Claude, Codex or GitHub credential. It sends the placeholder
 login to `api.anthropic.com` is refused with 403 while the mapping is installed.
 
 In a throwaway VM, Claude Code and Codex run with no sandbox and no prompts. A
-guest may push only to `cog/VM-ID/*`, and the gateway checks every GitHub API
-call.
+guest may push only to `cog/VM-ID/*` and open pull requests from those
+branches, and the gateway checks every GitHub API call.
 
 Not protected: the internet, which the agents need; anything with root in the
 VM, which can delete the filter and the hosts mapping; direct connections to

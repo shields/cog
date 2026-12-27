@@ -89,7 +89,8 @@ repositories anonymously and grants read-only access to a private repository.
 Credentials stay on the Mac. new clones the repository in the VM at
 ~/src/github.com/OWNER/REPO (${dotfilesRepo} is already in ${base}), and opens
 the shell there. --no-repo skips repository selection. To enable pushes to
-cog/VM-ID/*, run cog grant NAME OWNER/REPO --profile cog on the Mac.
+cog/VM-ID/* and pull requests from those branches, run cog grant NAME OWNER/REPO
+--profile cog on the Mac.
 
 new gives the VM no Claude credential: its Claude Code reaches Anthropic through
 the gateway, which uses an account from the pool that cog account add claude

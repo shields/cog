@@ -34,9 +34,21 @@ branch with `git switch -c cog/VM-ID/fix-login`. Before every push, fetch the
 latest tip of your base branch from its remote and rebase your work onto that
 commit. For the first push, use `git push -u origin HEAD`.
 The gateway rejects other pushes, branch deletions, and pushes to
-repositories the user has not granted push access to. It also rejects GitHub
-writes such as creating a pull request, so tell the user which branch you
-pushed.
+repositories the user has not granted push access to.
+To open a pull request from a branch you pushed, post to the REST API with
+curl, since `gh pr create` and `gh api` writes are refused here:
+
+    jq -n --arg title TITLE --arg body BODY --arg base main \
+      --arg head cog/VM-ID/NAME '$ARGS.named' |
+      curl -sS --fail-with-body --json @- \
+        https://api.github.com/repos/OWNER/REPO/pulls
+
+The gateway accepts only `title`, `head`, `base`, `body` and `draft` there.
+`head` must be one of your `cog/VM-ID/` branches, `base` a branch outside
+`cog/`, and `draft` a boolean, which takes `--argjson draft true`. The gateway
+rejects every other GitHub write, such as editing, commenting on or merging a
+pull request. Tell the user which branch you pushed and the URL of a pull
+request you opened.
 EOF
 {
     printf '%s\n' "additional_developer_instructions = '''"

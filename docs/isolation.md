@@ -127,7 +127,9 @@ such file and keep their sandboxed, prompting behavior.
   `plugins` off in `/etc/codex/requirements.toml`. The Cloudflare image does not
   run it.
 - Both backends tell agents their exact `cog/VM-ID/*` namespace and instruct
-  them to fetch and rebase onto the updated base branch before every push. The
+  them to fetch and rebase onto the updated base branch before every push.
+  They also give the `curl` command that opens a pull request, the one GitHub
+  API write that the gateway allows, since the `gh` rules above refuse it. The
   instructions survive re-provisioning in Claude Code's
   `/etc/claude-code/CLAUDE.md` and Codex's `/etc/codex/requirements.toml`. On
   Cloudflare, dotfiles' `wt` refuses to create a worktree because the gateway

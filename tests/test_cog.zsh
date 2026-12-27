@@ -1725,6 +1725,7 @@ EXTRA_ENV=()
 run_cog grant t1 shields/other
 assert_eq "github adds an additional repository" 0 "$RC"
 assert_eq "github grants the cog profile" '{"shields/other":{"read":true,"pushCogBranches":true}}' "$(instance_query t1 .grants)"
+assert_contains "grant says what the cog profile allows" "read, push cog branches and open pull requests on shields/other" "$OUT"
 run_cog grant t1 shields/other shields/dotfiles --profile read
 assert_eq "grant accepts multiple repositories" 0 "$RC"
 assert_contains "grant reports a single policy revision for both repositories" "policy revision 2" "$OUT"
